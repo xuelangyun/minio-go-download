@@ -88,6 +88,7 @@ export const DownloadsPage: React.FC = () => {
 
   const curStatus = liveRun?.status ?? detail?.run.status ?? '';
   const totalSpeed = liveRun?.total_speed_mbps ?? 0;
+  const avgSpeed = liveRun?.avg_speed_mbps ?? 0;
   const completedItems = liveRun?.completed_items ?? detail?.run.completed_items ?? 0;
   const skippedEmpty = liveRun?.skipped_empty_items ?? detail?.run.skipped_empty_items ?? 0;
   const failedItems = liveRun?.failed_items ?? detail?.run.failed_items ?? 0;
@@ -218,11 +219,16 @@ export const DownloadsPage: React.FC = () => {
           <Row gutter={[16, 12]}>
             <Col xs={12} md={6}>
               <Statistic
-                title="当前总瞬时速率 (目标 400 MB/s)"
+                title="当前总速率 (4s 平滑 / 目标 400 MB/s)"
                 value={totalSpeed.toFixed(1)}
                 suffix="MB/s"
                 valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
               />
+              {avgSpeed > 0 ? (
+                <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 2 }} className="tabular-nums">
+                  本次会话均速：{avgSpeed.toFixed(1)} MB/s
+                </div>
+              ) : null}
             </Col>
             <Col xs={12} md={6}>
               <Statistic

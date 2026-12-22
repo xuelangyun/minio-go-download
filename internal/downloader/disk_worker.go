@@ -42,13 +42,11 @@ type DiskWorker struct {
 	fileSem        chan struct{}
 
 	// 热路径原子计数器（不触碰 SQLite）
-	writtenBytes    atomic.Int64
-	lastSampleBytes atomic.Int64
-	lastSampleTime  atomic.Int64
-	speedMBpsBits   atomic.Uint64
-	activeFiles     atomic.Int32
-	assignedItems   atomic.Int64
-	completedItems  atomic.Int64
+	writtenBytes   atomic.Int64
+	speedMeter     *speedMeter
+	activeFiles    atomic.Int32
+	assignedItems  atomic.Int64
+	completedItems atomic.Int64
 }
 
 // NewDiskWorker 创建单盘独立工作器。
@@ -87,8 +85,7 @@ func NewDiskWorker(
 		fileSem:       make(chan struct{}, concurrency),
 	}
 	w.writtenBytes.Store(diskRec.WrittenBytes)
-	w.lastSampleBytes.Store(diskRec.WrittenBytes)
-	w.lastSampleTime.Store(time.Now().UnixNano())
+	w.speedMeter = newSpeedMeter(defaultSpeedWindow, time.Now(), diskRec.WrittenBytes)
 	w.assignedItems.Store(diskRec.AssignedItems)
 	w.completedItems.Store(diskRec.CompletedItems)
 
@@ -174,20 +171,10 @@ func (w *DiskWorker) StateSnapshot() (state, mountPoint, dataRoot, lastErr strin
 	return w.state, w.mountPoint, w.dataRoot, w.lastError
 }
 
-// SampleTelemetry 计算最近窗口瞬时速率并输出强类型 DiskTelemetry。
-func (w *DiskWorker) SampleTelemetry() model.DiskTelemetry {
-	nowNano := time.Now().UnixNano()
+// SampleTelemetry 计算 4 秒滑动窗口平滑速率并输出强类型 DiskTelemetry。
+func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
+	// 先紧贴统一采样时刻读取累计字节，避免后续 OS 剩余空间系统调用拉偏时间跨度
 	curBytes := w.writtenBytes.Load()
-	prevBytes := w.lastSampleBytes.Swap(curBytes)
-	prevNano := w.lastSampleTime.Swap(nowNano)
-
-	var speedMBps float64
-	if dt := float64(nowNano-prevNano) / 1e9; dt > 0.05 {
-		delta := curBytes - prevBytes
-		if delta > 0 {
-			speedMBps = float64(delta) / (1024.0 * 1024.0) / dt
-		}
-	}
 
 	w.mu.Lock()
 	state := w.state
@@ -206,6 +193,13 @@ func (w *DiskWorker) SampleTelemetry() model.DiskTelemetry {
 		}
 	}
 	w.mu.Unlock()
+
+	var speedMBps float64
+	if state == model.DiskStateOnline {
+		speedMBps = w.speedMeter.Sample(now, curBytes)
+	} else {
+		w.speedMeter.Reset(now, curBytes)
+	}
 
 	var freeBytes int64
 	if state == model.DiskStateOnline || state == model.DiskStateFull {

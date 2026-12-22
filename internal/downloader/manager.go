@@ -60,6 +60,7 @@ type activeRun struct {
 	disconnectWaitSec int
 	totalItems        int64
 	expectedBytes     int64
+	sessionStartBytes int64
 	startedAt         time.Time
 
 	mu              sync.Mutex
@@ -415,6 +416,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string) error {
 		disconnectWaitSec: detail.Run.DisconnectWaitSec,
 		totalItems:        detail.Run.TotalItems,
 		expectedBytes:     detail.Run.ExpectedBytes,
+		sessionStartBytes: detail.Run.DownloadedBytes,
 		startedAt:         time.Now(),
 		status:            model.RunStatusRunning,
 		workers:           make(map[string]*DiskWorker),
@@ -669,19 +671,24 @@ func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
 	}
 	ar.mu.Unlock()
 
+	now := time.Now()
 	diskTels := make([]model.DiskTelemetry, 0, len(workers))
 	var totalSpeed float64
 	for _, w := range workers {
-		dt := w.SampleTelemetry()
+		dt := w.SampleTelemetry(now)
 		totalSpeed += dt.SpeedMBps
 		diskTels = append(diskTels, dt)
 	}
 
 	dlBytes := ar.downloadedBytes.Load()
-	elapsedSec := time.Since(ar.startedAt).Seconds()
+	sessionBytes := dlBytes - ar.sessionStartBytes
+	if sessionBytes < 0 {
+		sessionBytes = 0
+	}
+	elapsedSec := now.Sub(ar.startedAt).Seconds()
 	var avgSpeed float64
-	if elapsedSec > 0.2 && dlBytes > 0 {
-		avgSpeed = float64(dlBytes) / (1024.0 * 1024.0) / elapsedSec
+	if elapsedSec >= 1.0 && sessionBytes > 0 {
+		avgSpeed = float64(sessionBytes) / (1024.0 * 1024.0) / elapsedSec
 	}
 
 	var etaSec int64 = -1

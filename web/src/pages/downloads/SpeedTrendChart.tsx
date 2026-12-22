@@ -36,10 +36,10 @@ export const SpeedTrendChart: React.FC<SpeedTrendChartProps> = ({ history, disks
 
     const labels = history.map((h) => h.label);
     const totalSeries: echarts.SeriesOption = {
-      name: '总写入速率',
+      name: '总速率 (4s平滑)',
       type: 'line',
       showSymbol: false,
-      smooth: true,
+      smooth: false,
       lineStyle: { width: 2.5, color: '#1677ff' },
       areaStyle: { color: 'rgba(22, 119, 255, 0.10)' },
       data: history.map((h) => h.totalSpeed),
@@ -56,7 +56,7 @@ export const SpeedTrendChart: React.FC<SpeedTrendChartProps> = ({ history, disks
       name: d.label,
       type: 'line',
       showSymbol: false,
-      smooth: true,
+      smooth: false,
       lineStyle: { width: 1.5 },
       data: history.map((h) => h.diskSpeeds[d.disk_uuid] ?? 0),
     }));
@@ -89,7 +89,7 @@ export const SpeedTrendChart: React.FC<SpeedTrendChartProps> = ({ history, disks
   }, [history, disks]);
 
   return (
-    <Card size="small" title="实时写入吞吐曲线（最近 60 秒 / 500ms 采样）">
+    <Card size="small" title="实时写入吞吐曲线（最近 60 秒 / 4s 滑动窗口平滑）">
       <div ref={containerRef} style={{ width: '100%', height: 210 }} />
     </Card>
   );
