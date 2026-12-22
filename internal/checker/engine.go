@@ -45,8 +45,10 @@ type Engine struct {
 	store       *sqlite.Store
 
 	mu         sync.RWMutex
+	starting   bool
 	activeJob  *model.CheckJobSummary
 	cancelFunc context.CancelFunc
+	jobDone    chan struct{}
 }
 
 // NewEngine 创建 MinIO 核查并发引擎。
@@ -146,24 +148,38 @@ func (e *Engine) StartJob(ctx context.Context, req model.StartCheckJobRequest) (
 		req.StaleDays = 7
 	}
 
+	// 仅在内存态占位防重，避免持锁执行 PG/MinIO/SQLite I/O 阻塞 SSE ActiveJobSnapshot
 	e.mu.Lock()
 	if e.activeJob != nil {
+		activeID := e.activeJob.CheckJobID
 		e.mu.Unlock()
-		return model.CheckJobSummary{}, fmt.Errorf("已有正在运行的核查任务 (%s)，请先等待完成或优雅停止", e.activeJob.CheckJobID)
+		return model.CheckJobSummary{}, fmt.Errorf("已有正在运行的核查任务 (%s)，请先等待完成或优雅停止", activeID)
 	}
+	if e.starting {
+		e.mu.Unlock()
+		return model.CheckJobSummary{}, fmt.Errorf("核查任务正在初始化启动中，请稍候重试")
+	}
+	e.starting = true
+	e.mu.Unlock()
 
-	// 启动前先验证 PG 与 MinIO 可用并刷新桶缓存
+	started := false
+	defer func() {
+		if !started {
+			e.mu.Lock()
+			e.starting = false
+			e.mu.Unlock()
+		}
+	}()
+
+	// 无锁执行启动前网络与存储初始化
 	pool, err := e.pgClient.Pool(ctx)
 	if err != nil {
-		e.mu.Unlock()
 		return model.CheckJobSummary{}, err
 	}
 	if err := adp.EnsureCheckTable(ctx, pool); err != nil {
-		e.mu.Unlock()
 		return model.CheckJobSummary{}, fmt.Errorf("确保核查表结构失败: %w", err)
 	}
 	if _, err := e.minioClient.RefreshBuckets(ctx); err != nil {
-		e.mu.Unlock()
 		return model.CheckJobSummary{}, fmt.Errorf("刷新 MinIO 桶列表失败: %w", err)
 	}
 
@@ -185,41 +201,71 @@ func (e *Engine) StartJob(ctx context.Context, req model.StartCheckJobRequest) (
 	}
 	if err := e.store.CreateCheckJob(ctx, job); err != nil {
 		cancel()
-		e.mu.Unlock()
 		return model.CheckJobSummary{}, err
 	}
 
+	doneCh := make(chan struct{})
+	e.mu.Lock()
+	e.starting = false
 	e.activeJob = &job
 	e.cancelFunc = cancel
+	e.jobDone = doneCh
+	started = true
 	e.mu.Unlock()
 
-	go e.runLoop(jobCtx, adp, req, job.CheckJobID)
+	go e.runLoop(jobCtx, adp, req, job.CheckJobID, doneCh)
 	return job, nil
 }
 
 // StopJob 优雅停止当前正在运行的核查任务（等待在途批次提交 PG 后退出）。
 func (e *Engine) StopJob(jobID string) error {
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	if e.activeJob == nil {
+	active := e.activeJob
+	cancel := e.cancelFunc
+	e.mu.RUnlock()
+	if active == nil {
 		return fmt.Errorf("当前没有运行中的核查任务")
 	}
-	if jobID != "" && e.activeJob.CheckJobID != jobID {
+	if jobID != "" && active.CheckJobID != jobID {
 		return fmt.Errorf("核查任务 %s 未在运行中", jobID)
 	}
-	if e.cancelFunc != nil {
-		e.cancelFunc()
+	if cancel != nil {
+		cancel()
 	}
 	return nil
 }
 
-// StopAll 在服务优雅停机时中止在途核查任务。
+// defaultStopAllTimeout 停机等待在途核查批量 Upsert 与 SQLite 落库的默认超时（高于单批 30s 写超时）。
+const defaultStopAllTimeout = 35 * time.Second
+
+// StopAll 在服务优雅停机时中止在途核查任务，并等待最后一批 PG/SQLite 落库完成。
 func (e *Engine) StopAll() {
+	e.StopAllWithTimeout(defaultStopAllTimeout)
+}
+
+// StopAllWithTimeout 中止在途核查任务并在超时前等待其完成优雅收尾；返回 true 表示已彻底退出。
+func (e *Engine) StopAllWithTimeout(timeout time.Duration) bool {
 	e.mu.RLock()
 	cancel := e.cancelFunc
+	done := e.jobDone
 	e.mu.RUnlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -235,22 +281,39 @@ func selectAdapter(datasetType string) (DatasetAdapter, error) {
 }
 
 // runLoop 双连接流式游标 + Worker Pool + 批量 Upsert 执行循环。
-func (e *Engine) runLoop(ctx context.Context, adp DatasetAdapter, req model.StartCheckJobRequest, jobID string) {
+func (e *Engine) runLoop(ctx context.Context, adp DatasetAdapter, req model.StartCheckJobRequest, jobID string, doneCh chan struct{}) {
 	finalStatus := model.CheckJobCompleted
 	finalErr := ""
 
 	defer func() {
+		// 先在锁内更新终态并拷出快照，锁外落库 SQLite，再清理状态并通知 StopAll 等待者
+		var cp model.CheckJobSummary
+		hasSnapshot := false
 		e.mu.Lock()
 		if e.activeJob != nil && e.activeJob.CheckJobID == jobID {
 			e.activeJob.Status = finalStatus
 			e.activeJob.LastError = finalErr
 			e.activeJob.FinishedAt = time.Now().Format(time.RFC3339)
-			cp := *e.activeJob
-			_ = e.store.UpdateCheckJobProgress(context.Background(), cp)
-			e.activeJob = nil
-			e.cancelFunc = nil
+			cp = *e.activeJob
+			hasSnapshot = true
 		}
 		e.mu.Unlock()
+
+		if hasSnapshot {
+			_ = e.store.UpdateCheckJobProgress(context.Background(), cp)
+		}
+
+		e.mu.Lock()
+		if e.activeJob != nil && e.activeJob.CheckJobID == jobID {
+			e.activeJob = nil
+			e.cancelFunc = nil
+			e.jobDone = nil
+		}
+		e.mu.Unlock()
+
+		if doneCh != nil {
+			close(doneCh)
+		}
 	}()
 
 	pool, err := e.pgClient.Pool(ctx)
@@ -307,7 +370,13 @@ func (e *Engine) runLoop(ctx context.Context, adp DatasetAdapter, req model.Star
 		go func() {
 			defer workerWG.Done()
 			for target := range targetCh {
+				if ctx.Err() != nil {
+					continue
+				}
 				rec := inspectSingleEpisode(ctx, rawMinio, adp, target, bucketLookup)
+				if ctx.Err() != nil && rec.CheckStatus == "error" {
+					continue
+				}
 				resultCh <- rec
 			}
 		}()
@@ -328,6 +397,8 @@ func (e *Engine) runLoop(ctx context.Context, adp DatasetAdapter, req model.Star
 			err := adp.BatchUpsert(writeCtx, pool, batch)
 			cancel()
 
+			var cp model.CheckJobSummary
+			hasSnapshot := false
 			e.mu.Lock()
 			if e.activeJob != nil {
 				if err != nil {
@@ -350,10 +421,13 @@ func (e *Engine) runLoop(ctx context.Context, adp DatasetAdapter, req model.Star
 						e.activeJob.ErrorCount++
 					}
 				}
-				cp := *e.activeJob
-				_ = e.store.UpdateCheckJobProgress(context.Background(), cp)
+				cp = *e.activeJob
+				hasSnapshot = true
 			}
 			e.mu.Unlock()
+			if hasSnapshot {
+				_ = e.store.UpdateCheckJobProgress(context.Background(), cp)
+			}
 			batch = batch[:0]
 		}
 

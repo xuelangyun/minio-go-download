@@ -351,16 +351,17 @@ func (s *Store) UpsertDownloadRunDisk(ctx context.Context, d model.DownloadRunDi
 	return err
 }
 
-// SyncDownloadRunStats 根据明细表聚合刷新批次与各绑定盘计数。
-func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastError string, finished bool) error {
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+type runAggregateStats struct {
+	completed       int64
+	skipped         int64
+	failed          int64
+	downloadedBytes int64
+}
 
-	var completed, skipped, failed, downloadedBytes int64
-	err = tx.QueryRowContext(ctx, `
+// queryAndSyncRunDisksTx 在事务内从明细表聚合批次计数并同步刷新 download_run_disks。
+func queryAndSyncRunDisksTx(ctx context.Context, tx *sql.Tx, runID string) (runAggregateStats, error) {
+	var agg runAggregateStats
+	if err := tx.QueryRowContext(ctx, `
 		SELECT
 			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
@@ -368,28 +369,11 @@ func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastErr
 			COALESCE(SUM(actual_bytes), 0)
 		FROM download_run_items
 		WHERE run_id = ?
-	`, runID).Scan(&completed, &skipped, &failed, &downloadedBytes)
-	if err != nil {
-		return err
+	`, runID).Scan(&agg.completed, &agg.skipped, &agg.failed, &agg.downloadedBytes); err != nil {
+		return runAggregateStats{}, err
 	}
 
-	finishedAt := ""
-	if finished {
-		finishedAt = nowRFC3339()
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		UPDATE download_runs
-		SET status = ?, completed_items = ?, skipped_empty_items = ?, failed_items = ?,
-			downloaded_bytes = ?, last_error = ?,
-			finished_at = CASE WHEN ? != '' THEN ? ELSE finished_at END
-		WHERE run_id = ?
-	`, status, completed, skipped, failed, downloadedBytes, lastError, finishedAt, finishedAt, runID)
-	if err != nil {
-		return err
-	}
-
-	_, err = tx.ExecContext(ctx, `
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE download_run_disks
 		SET
 			assigned_items = (
@@ -410,7 +394,37 @@ func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastErr
 				WHERE i.run_id = download_run_disks.run_id AND i.assigned_disk_uuid = download_run_disks.disk_uuid
 			)
 		WHERE run_id = ?
-	`, runID)
+	`, runID); err != nil {
+		return runAggregateStats{}, err
+	}
+	return agg, nil
+}
+
+// SyncDownloadRunStats 根据明细表聚合刷新批次与各绑定盘计数。
+func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastError string, finished bool) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	agg, err := queryAndSyncRunDisksTx(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+
+	finishedAt := ""
+	if finished {
+		finishedAt = nowRFC3339()
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE download_runs
+		SET status = ?, completed_items = ?, skipped_empty_items = ?, failed_items = ?,
+			downloaded_bytes = ?, last_error = ?,
+			finished_at = CASE WHEN ? != '' THEN ? ELSE finished_at END
+		WHERE run_id = ?
+	`, status, agg.completed, agg.skipped, agg.failed, agg.downloadedBytes, lastError, finishedAt, finishedAt, runID)
 	if err != nil {
 		return err
 	}
@@ -495,7 +509,7 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 	return items, nil
 }
 
-// ResetInterruptedRuns 进程重启后将异常残留的 RUNNING 批次转为 PAUSED，避免状态假死。
+// ResetInterruptedRuns 进程重启后将异常残留的 RUNNING 批次转为 PAUSED，并从明细表重新聚合批次与各盘汇总统计。
 func (s *Store) ResetInterruptedRuns(ctx context.Context) error {
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -503,9 +517,36 @@ func (s *Store) ResetInterruptedRuns(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// 先收集所有未终结或存在 DOWNLOADING 残留明细的批次 ID，避免重启后列表与进度停留在旧快照
+	rows, err := tx.QueryContext(ctx, `
+		SELECT DISTINCT run_id FROM (
+			SELECT run_id FROM download_runs WHERE status IN ('RUNNING', 'PLANNING', 'PAUSED', 'PAUSED_WAIT_DISK')
+			UNION
+			SELECT run_id FROM download_run_items WHERE status = 'DOWNLOADING'
+		)
+	`)
+	if err != nil {
+		return err
+	}
+	affectedRuns := make([]string, 0)
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		affectedRuns = append(affectedRuns, rid)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE download_run_items
-		SET status = 'PENDING', updated_at = ?
+		SET status = 'PENDING', file_count = 0, actual_bytes = 0, updated_at = ?
 		WHERE status = 'DOWNLOADING'
 	`, nowRFC3339()); err != nil {
 		return err
@@ -517,5 +558,20 @@ func (s *Store) ResetInterruptedRuns(ctx context.Context) error {
 	`); err != nil {
 		return err
 	}
+
+	for _, rid := range affectedRuns {
+		agg, err := queryAndSyncRunDisksTx(ctx, tx, rid)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE download_runs
+			SET completed_items = ?, skipped_empty_items = ?, failed_items = ?, downloaded_bytes = ?
+			WHERE run_id = ?
+		`, agg.completed, agg.skipped, agg.failed, agg.downloadedBytes, rid); err != nil {
+			return err
+		}
+	}
+
 	return tx.Commit()
 }
