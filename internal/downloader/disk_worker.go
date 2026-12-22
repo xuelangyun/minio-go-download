@@ -42,6 +42,9 @@ type DiskWorker struct {
 	fileSem        chan struct{}
 
 	// 热路径原子计数器（不触碰 SQLite）
+	// transferBytes 单调累加实际传输流量供速率计算；writtenBytes 记录有效落盘进度（失败重试时回滚）。
+	started        atomic.Bool
+	transferBytes  atomic.Int64
 	writtenBytes   atomic.Int64
 	speedMeter     *speedMeter
 	activeFiles    atomic.Int32
@@ -85,7 +88,8 @@ func NewDiskWorker(
 		fileSem:       make(chan struct{}, concurrency),
 	}
 	w.writtenBytes.Store(diskRec.WrittenBytes)
-	w.speedMeter = newSpeedMeter(defaultSpeedWindow, time.Now(), diskRec.WrittenBytes)
+	w.transferBytes.Store(0)
+	w.speedMeter = newSpeedMeter(defaultSpeedWindow, time.Now(), 0)
 	w.assignedItems.Store(diskRec.AssignedItems)
 	w.completedItems.Store(diskRec.CompletedItems)
 
@@ -94,6 +98,11 @@ func NewDiskWorker(
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 	}
 	return w
+}
+
+// TryMarkStarted 幂等标记当前盘工作协程已启动，杜绝同一盘被重复启动双事件循环。
+func (w *DiskWorker) TryMarkStarted() bool {
+	return w.started.CompareAndSwap(false, true)
 }
 
 // Enqueue 追加改派或重试的 episode 到本盘队列并唤醒工作协程。
@@ -109,6 +118,45 @@ func (w *DiskWorker) Enqueue(items ...model.DownloadRunItemView) {
 	}
 	w.mu.Unlock()
 	w.signalNotify()
+}
+
+// RequeueLocal 将原已归属本盘的失败项重新放回队列并唤醒，不重复增加本盘 assignedItems。
+func (w *DiskWorker) RequeueLocal(items ...model.DownloadRunItemView) {
+	if len(items) == 0 {
+		return
+	}
+	w.mu.Lock()
+	for _, it := range items {
+		w.queue = append(w.queue, it)
+		w.taskGroupSet[it.TaskGroup] = struct{}{}
+	}
+	w.mu.Unlock()
+	w.signalNotify()
+}
+
+// DecrementAssigned 扣减本盘归属条目数（用于将非在线盘的失败项改派到其他健康盘时对齐计数）。
+func (w *DiskWorker) DecrementAssigned(n int64) {
+	if n <= 0 {
+		return
+	}
+	addClampedAtomic(&w.assignedItems, -n)
+}
+
+// addClampedAtomic 对原子整型执行增量更新并将下限钳制在 0，防止并发回滚出现负值。
+func addClampedAtomic(counter *atomic.Int64, delta int64) int64 {
+	if delta == 0 {
+		return counter.Load()
+	}
+	for {
+		cur := counter.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if counter.CompareAndSwap(cur, next) {
+			return next
+		}
+	}
 }
 
 // DrainPendingItems 取出当前盘全部未完成条目（用于超时切盘或满盘改派）。
@@ -173,7 +221,8 @@ func (w *DiskWorker) StateSnapshot() (state, mountPoint, dataRoot, lastErr strin
 
 // SampleTelemetry 计算 4 秒滑动窗口平滑速率并输出强类型 DiskTelemetry。
 func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
-	// 先紧贴统一采样时刻读取累计字节，避免后续 OS 剩余空间系统调用拉偏时间跨度
+	// 先紧贴统一采样时刻读取单调传输字节与有效落盘字节，避免后续 OS 剩余空间系统调用拉偏时间跨度
+	curTransfer := w.transferBytes.Load()
 	curBytes := w.writtenBytes.Load()
 
 	w.mu.Lock()
@@ -196,9 +245,9 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 
 	var speedMBps float64
 	if state == model.DiskStateOnline {
-		speedMBps = w.speedMeter.Sample(now, curBytes)
+		speedMBps = w.speedMeter.Sample(now, curTransfer)
 	} else {
-		w.speedMeter.Reset(now, curBytes)
+		w.speedMeter.Reset(now, curTransfer)
 	}
 
 	var freeBytes int64
@@ -323,8 +372,11 @@ func (w *DiskWorker) executeItem(ctx context.Context, item model.DownloadRunItem
 		Tuning:       tuning,
 		FileSem:      w.fileSem,
 		OnBytes: func(delta int64) {
-			w.writtenBytes.Add(delta)
-			w.run.downloadedBytes.Add(delta)
+			if delta > 0 {
+				w.transferBytes.Add(delta)
+			}
+			addClampedAtomic(&w.writtenBytes, delta)
+			addClampedAtomic(&w.run.downloadedBytes, delta)
 		},
 		OnFileActive: func(delta int32) {
 			w.activeFiles.Add(delta)

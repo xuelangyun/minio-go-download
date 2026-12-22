@@ -294,14 +294,63 @@ func (m *Manager) RetryOnlineDisk(ctx context.Context, runID, diskUUID string) e
 	return nil
 }
 
-// RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING 并自动恢复运行。
+// RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING 并自动重新入队或恢复运行。
 func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.RetryFailedResult, error) {
-	cnt, err := m.store.RequeueFailedItems(ctx, runID)
+	items, err := m.store.RequeueFailedItemsWithViews(ctx, runID)
 	if err != nil {
 		return model.RetryFailedResult{}, err
 	}
-	if cnt > 0 {
-		_ = m.ResumeRun(ctx, runID)
+	cnt := int64(len(items))
+	if cnt == 0 {
+		return model.RetryFailedResult{RetriedCount: 0}, nil
+	}
+
+	m.mu.RLock()
+	ar, running := m.activeRuns[runID]
+	m.mu.RUnlock()
+
+	if !running {
+		if err := m.startRunByID(ctx, runID); err != nil {
+			return model.RetryFailedResult{RetriedCount: cnt}, err
+		}
+		return model.RetryFailedResult{RetriedCount: cnt}, nil
+	}
+
+	// 运行中批次：同步扣减内存失败计数，将健康盘归属项直接重新入队，非在线盘项交由重分配逻辑改派
+	addClampedAtomic(&ar.failedItems, -cnt)
+
+	var needReassign []model.DownloadRunItemView
+	requeuedOnline := 0
+
+	ar.mu.Lock()
+	for _, it := range items {
+		if it.AssignedDiskUUID != "" {
+			if w, exists := ar.workers[it.AssignedDiskUUID]; exists {
+				st, _, _, _ := w.StateSnapshot()
+				if st == model.DiskStateOnline {
+					w.RequeueLocal(it)
+					requeuedOnline++
+					continue
+				}
+				w.DecrementAssigned(1)
+			}
+		}
+		it.AssignedDiskUUID = ""
+		needReassign = append(needReassign, it)
+	}
+	if len(needReassign) > 0 {
+		ar.unassignedQueue = append(ar.unassignedQueue, needReassign...)
+	}
+	if requeuedOnline > 0 && ar.status == model.RunStatusPausedWaitDisk && len(ar.unassignedQueue) == 0 {
+		ar.status = model.RunStatusRunning
+		ar.lastError = ""
+	}
+	ar.mu.Unlock()
+
+	if len(needReassign) > 0 {
+		_ = m.attachNewDisksAndReassign(ctx, runID)
+	} else {
+		_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
 	}
 	return model.RetryFailedResult{RetriedCount: cnt}, nil
 }
@@ -440,45 +489,84 @@ func (m *Manager) startRunByID(ctx context.Context, runID string) error {
 	}
 
 	tuning := m.runtimeCfg.Get().DownloadTuning
+	var offlineRelocated []model.DownloadRunItemView
+	knownDisks := make(map[string]struct{}, len(detail.Disks))
+
 	for _, d := range detail.Disks {
+		knownDisks[d.DiskUUID] = struct{}{}
 		reserve := tuning.DefaultReserveBytes
 		conc := tuning.DefaultDiskConcurrency
+		online := false
 		if rv, ok := regMap[d.DiskUUID]; ok {
 			reserve = rv.ReserveBytes
 			conc = rv.MaxConcurrency
-			if rv.Online {
+			if rv.Online && rv.Enabled {
 				d.MountPoint = rv.MountPoint
 				d.DataRoot = rv.DataRoot
 				d.RuntimeState = model.DiskStateOnline
+				online = true
 			} else {
 				d.RuntimeState = model.DiskStateOffline
 			}
+		} else {
+			d.RuntimeState = model.DiskStateOffline
 		}
-		w := NewDiskWorker(ar, d, reserve, conc, itemsByDisk[d.DiskUUID])
+
+		diskItems := itemsByDisk[d.DiskUUID]
+		if !online {
+			// 原绑定盘离线或停用：将名下待下载条目抽离改派，避免塞入 OFFLINE worker 导致永久卡死
+			_ = m.store.UpdateDownloadRunDiskState(ctx, runID, d.DiskUUID, d.MountPoint, d.DataRoot, model.DiskStateOffline)
+			if len(diskItems) > 0 {
+				if d.AssignedItems >= int64(len(diskItems)) {
+					d.AssignedItems -= int64(len(diskItems))
+				} else {
+					d.AssignedItems = 0
+				}
+				for _, it := range diskItems {
+					it.AssignedDiskUUID = ""
+					offlineRelocated = append(offlineRelocated, it)
+				}
+				diskItems = nil
+			}
+		}
+
+		w := NewDiskWorker(ar, d, reserve, conc, diskItems)
 		ar.workers[d.DiskUUID] = w
 		ar.workerOrder = append(ar.workerOrder, d.DiskUUID)
 	}
 
-	// 将任何原盘离线但仍挂在它名下的条目和未分配条目尝试重新分配到在线盘
+	// 处理归属到未知盘 UUID 的孤儿待执行项
+	for du, list := range itemsByDisk {
+		if _, exists := knownDisks[du]; exists {
+			continue
+		}
+		for _, it := range list {
+			it.AssignedDiskUUID = ""
+			offlineRelocated = append(offlineRelocated, it)
+		}
+	}
+	if len(offlineRelocated) > 0 {
+		ar.unassignedQueue = append(ar.unassignedQueue, offlineRelocated...)
+	}
+
+	// 并发防重：若同时有另一个恢复请求已启动该批次，则取消本地构造对象并转走热重分配
 	m.mu.Lock()
+	if _, exists := m.activeRuns[runID]; exists {
+		m.mu.Unlock()
+		cancel()
+		return m.attachNewDisksAndReassign(ctx, runID)
+	}
 	m.activeRuns[runID] = ar
 	m.mu.Unlock()
 
 	_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
 
-	// 若存在未分配项，先尝试挂入当前所有新插在线盘并分配
+	// 若存在未分配或离线盘抽离项，先尝试挂入当前所有在线 SSD 并改派（无盘可用时自动挂起 PAUSED_WAIT_DISK）
 	if len(ar.unassignedQueue) > 0 {
 		_ = m.attachNewDisksAndReassign(ctx, runID)
 	}
 
-	for _, du := range ar.workerOrder {
-		w := ar.workers[du]
-		ar.wg.Add(1)
-		go func(worker *DiskWorker) {
-			defer ar.wg.Done()
-			worker.Run(runCtx)
-		}(w)
-	}
+	ar.startAllWorkers()
 	ar.checkCompletion(ctx)
 	return nil
 }
@@ -498,6 +586,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 
 	ar.mu.Lock()
 	// 1. 尝试恢复已有离线盘或绑定新插在线盘
+	var newlyAdded []*DiskWorker
 	for _, rv := range regViews {
 		if !rv.Enabled || !rv.Online {
 			continue
@@ -520,11 +609,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 		w := NewDiskWorker(ar, newDisk, rv.ReserveBytes, rv.MaxConcurrency, nil)
 		ar.workers[rv.DiskUUID] = w
 		ar.workerOrder = append(ar.workerOrder, rv.DiskUUID)
-		ar.wg.Add(1)
-		go func(worker *DiskWorker) {
-			defer ar.wg.Done()
-			worker.Run(ar.runCtx)
-		}(w)
+		newlyAdded = append(newlyAdded, w)
 	}
 
 	pending := make([]model.DownloadRunItemView, len(ar.unassignedQueue))
@@ -532,10 +617,42 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 	ar.unassignedQueue = ar.unassignedQueue[:0]
 	ar.mu.Unlock()
 
+	for _, w := range newlyAdded {
+		ar.startWorker(w)
+	}
+
 	if len(pending) > 0 {
 		ar.reassignItemsFromDisk(ctx, "", pending, "换盘恢复重分配")
 	}
 	return nil
+}
+
+// startWorker 幂等启动单个 DiskWorker 协程，避免同一盘重复启动双事件循环。
+func (ar *activeRun) startWorker(w *DiskWorker) {
+	if w == nil || !w.TryMarkStarted() {
+		return
+	}
+	ar.wg.Add(1)
+	go func(worker *DiskWorker) {
+		defer ar.wg.Done()
+		worker.Run(ar.runCtx)
+	}(w)
+}
+
+// startAllWorkers 幂等启动当前批次已挂载的全部 DiskWorker 协程。
+func (ar *activeRun) startAllWorkers() {
+	ar.mu.Lock()
+	workers := make([]*DiskWorker, 0, len(ar.workerOrder))
+	for _, du := range ar.workerOrder {
+		if w, ok := ar.workers[du]; ok {
+			workers = append(workers, w)
+		}
+	}
+	ar.mu.Unlock()
+
+	for _, w := range workers {
+		ar.startWorker(w)
+	}
 }
 
 func (ar *activeRun) stopWorkers() {

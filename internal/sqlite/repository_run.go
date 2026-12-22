@@ -420,16 +420,79 @@ func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastErr
 
 // RequeueFailedItems 将批次内全部 FAILED 项重置为 PENDING 以便重跑。
 func (s *Store) RequeueFailedItems(ctx context.Context, runID string) (int64, error) {
-	res, err := s.writeDB.ExecContext(ctx, `
-		UPDATE download_run_items
-		SET status = 'PENDING', error_msg = '', retry_count = 0, updated_at = ?
-		WHERE run_id = ? AND status = 'FAILED'
-	`, nowRFC3339(), runID)
+	items, err := s.RequeueFailedItemsWithViews(ctx, runID)
 	if err != nil {
 		return 0, err
 	}
-	aff, _ := res.RowsAffected()
-	return aff, nil
+	return int64(len(items)), nil
+}
+
+// RequeueFailedItemsWithViews 在单事务内将批次全部 FAILED 项重置为 PENDING 并返回重置后的明细视图。
+func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) ([]model.DownloadRunItemView, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
+			i.task_group, i.sub_task_group, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
+			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
+			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
+			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
+			i.reassign_count, i.error_msg, i.updated_at
+		FROM download_run_items i
+		LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		LEFT JOIN registered_disks rd ON rd.disk_uuid = i.assigned_disk_uuid
+		WHERE i.run_id = ? AND i.status = 'FAILED'
+		ORDER BY i.id ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+
+	now := nowRFC3339()
+	items := make([]model.DownloadRunItemView, 0)
+	for rows.Next() {
+		var it model.DownloadRunItemView
+		if err := rows.Scan(
+			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
+			&it.TaskGroup, &it.SubTaskGroup, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
+			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
+			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
+			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
+		); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		it.Status = model.ItemStatusPending
+		it.ErrorMsg = ""
+		it.RetryCount = 0
+		it.UpdatedAt = now
+		items = append(items, it)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return items, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_items
+		SET status = 'PENDING', error_msg = '', retry_count = 0, updated_at = ?
+		WHERE run_id = ? AND status = 'FAILED'
+	`, now, runID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // ResetInterruptedRuns 进程重启后将异常残留的 RUNNING 批次转为 PAUSED，避免状态假死。

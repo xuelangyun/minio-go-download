@@ -1,7 +1,6 @@
 package downloader
 
 import (
-	"bufio"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -111,11 +110,28 @@ func TransferEpisodeAtomic(
 		return EpisodeTransferResult{}, fmt.Errorf("创建 .staging 目录失败: %w", err)
 	}
 
-	// 失败时清理本条 .staging 残片，确保正式目录与暂存区干净
+	// 失败或中止时清理本条 .staging 残片，并回滚本条已上报的无效进度字节，避免已写字节虚高
+	rawOnBytes := opts.OnBytes
+	var episodeReported atomic.Int64
+	if rawOnBytes != nil {
+		opts.OnBytes = func(delta int64) {
+			if delta == 0 {
+				return
+			}
+			episodeReported.Add(delta)
+			rawOnBytes(delta)
+		}
+	}
+
 	committed := false
 	defer func() {
 		if !committed {
 			_ = os.RemoveAll(disk.ToOSSafePath(stagingDir))
+			if rawOnBytes != nil {
+				if rem := episodeReported.Swap(0); rem > 0 {
+					rawOnBytes(-rem)
+				}
+			}
 		}
 	}()
 
@@ -247,19 +263,38 @@ func downloadSingleFileWithRetry(
 			}
 		}
 
+		attemptOpts := opts
+		var attemptReported atomic.Int64
+		if opts.OnBytes != nil {
+			outerOnBytes := opts.OnBytes
+			attemptOpts.OnBytes = func(delta int64) {
+				if delta == 0 {
+					return
+				}
+				attemptReported.Add(delta)
+				outerOnBytes(delta)
+			}
+		}
+
 		var written int64
 		var err error
-		if opts.Tuning.EnableMultiRange &&
-			expectedSize >= opts.Tuning.MultiRangeThresholdBytes &&
-			opts.Tuning.MultiRangeParts > 1 &&
+		if attemptOpts.Tuning.EnableMultiRange &&
+			expectedSize >= attemptOpts.Tuning.MultiRangeThresholdBytes &&
+			attemptOpts.Tuning.MultiRangeParts > 1 &&
 			!isSinglePartMD5ETag(etag) {
 			// 大文件可选多 Range 分段并发 WriteAt（预分配后并发写不同偏移）
-			written, err = downloadMultiRangeFile(ctx, opts, bucket, key, expectedSize, dstFile)
+			written, err = downloadMultiRangeFile(ctx, attemptOpts, bucket, key, expectedSize, dstFile)
 		} else {
-			written, err = downloadStreamSequential(ctx, opts, bucket, key, expectedSize, etag, dstFile)
+			written, err = downloadStreamSequential(ctx, attemptOpts, bucket, key, expectedSize, etag, dstFile)
 		}
 		if err == nil {
 			return written, nil
+		}
+		// 单次尝试失败时立即回滚本次写入的有效进度字节，避免重试累加导致进度超过 100%
+		if opts.OnBytes != nil {
+			if rep := attemptReported.Swap(0); rep > 0 {
+				opts.OnBytes(-rep)
+			}
 		}
 		lastErr = err
 
@@ -302,9 +337,8 @@ func downloadStreamSequential(
 		_ = disk.PreallocateFile(f, expectedSize)
 	}
 
-	wBufPtr := acquireWriteBuf()
-	defer releaseWriteBuf(wBufPtr)
-	bw := bufio.NewWriterSize(f, len(*wBufPtr))
+	bw, wbIdx := acquireBufWriter(f, opts.Tuning.WriteBufferBytes, expectedSize)
+	defer releaseBufWriter(bw, wbIdx)
 
 	checkMD5 := isSinglePartMD5ETag(etag)
 	var srcReader io.Reader = obj
