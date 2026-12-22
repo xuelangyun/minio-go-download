@@ -1,4 +1,4 @@
--- 1. 全局运行时配置表（覆盖 config.yaml 默认值）
+-- 1. 全局运行时配置表（所有运行时配置统一由 SQLite 持久化控制）
 CREATE TABLE IF NOT EXISTS app_settings (
   setting_key   TEXT PRIMARY KEY,              -- 配置键，如 pg_config / minio_config / download_tuning
   setting_value TEXT NOT NULL,                 -- 强类型 JSON 序列化值

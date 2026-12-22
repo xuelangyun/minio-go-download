@@ -43,19 +43,14 @@ func (t *telemetrySampler) SampleFrame() model.TelemetryFrame {
 
 func main() {
 	var (
-		configPath string
 		dataDir    string
 		listenAddr string
 	)
-	flag.StringVar(&configPath, "config", "config.yaml", "配置文件路径（可选，不存在时使用默认配置）")
-	flag.StringVar(&dataDir, "data-dir", "", "本地运行数据目录（存放 downloader.db 与日志，覆盖 config.yaml）")
-	flag.StringVar(&listenAddr, "addr", "", "HTTP 监听地址覆盖（如 0.0.0.0:8080）")
+	flag.StringVar(&dataDir, "data-dir", ".", "本地运行数据目录（存放 downloader.db 与日志）")
+	flag.StringVar(&listenAddr, "addr", "", "HTTP 监听地址覆盖（默认 0.0.0.0:8080）")
 	flag.Parse()
 
-	baseCfg, err := config.LoadFromFile(configPath)
-	if err != nil {
-		log.Fatalf("加载配置失败: %v", err)
-	}
+	baseCfg := config.DefaultConfig()
 	if dataDir != "" {
 		baseCfg.Server.DataDir = dataDir
 	}

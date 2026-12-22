@@ -72,8 +72,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
             go build -trimpath -ldflags="-s -w" \
             -o dist/minio-downloader-linux-amd64 ./cmd/server
-          cp config.yaml dist/config.example.yaml
-          (cd dist && sha256sum minio-downloader-windows-amd64.exe minio-downloader-linux-amd64 config.example.yaml > SHA256SUMS.txt)
+          (cd dist && sha256sum minio-downloader-windows-amd64.exe minio-downloader-linux-amd64 > SHA256SUMS.txt)
           ls -lh dist/
 
       - name: Prepare release metadata
@@ -116,7 +115,6 @@ jobs:
           files: |
             dist/minio-downloader-windows-amd64.exe
             dist/minio-downloader-linux-amd64
-            dist/config.example.yaml
             dist/SHA256SUMS.txt
 
       - name: Prune old auto releases (keep latest 3)

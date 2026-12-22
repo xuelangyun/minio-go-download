@@ -2,8 +2,6 @@ package config
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"minio-downloader/internal/model"
@@ -23,26 +21,10 @@ func (s *memSettingsStore) UpsertSetting(_ context.Context, key string, value st
 	return nil
 }
 
-func TestLoadFromFileAndRuntimeUpdate(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.yaml")
-	yamlContent := `
-server:
-  port: 9090
-minio:
-  endpoint: "http://10.20.100.10:9000/"
-`
-	if err := os.WriteFile(cfgPath, []byte(yamlContent), 0o644); err != nil {
-		t.Fatalf("写入临时配置失败: %v", err)
-	}
-
-	cfg, err := LoadFromFile(cfgPath)
-	if err != nil {
-		t.Fatalf("加载配置失败: %v", err)
-	}
-	if cfg.Server.Port != 9090 {
-		t.Fatalf("期望端口 9090，实际 %d", cfg.Server.Port)
-	}
+func TestSQLiteSeedAndRuntimeUpdate(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MinIO.Endpoint = "http://10.20.100.10:9000/"
+	NormalizeConfig(&cfg)
 	if cfg.MinIO.Endpoint != "10.20.100.10:9000" || cfg.MinIO.UseSSL {
 		t.Fatalf("MinIO 地址规范化异常: %+v", cfg.MinIO)
 	}
@@ -51,6 +33,13 @@ minio:
 	rm, err := NewRuntimeManager(context.Background(), cfg, store)
 	if err != nil {
 		t.Fatalf("初始化 RuntimeManager 失败: %v", err)
+	}
+
+	// 首次初始化后，三组默认配置均应已持久化至 SQLite 存储
+	for _, key := range []string{KeyPGConfig, KeyMinioConfig, KeyDownloadTuning} {
+		if _, ok := store.data[key]; !ok {
+			t.Fatalf("默认配置 %s 未自动写入存储", key)
+		}
 	}
 
 	masked := rm.GetMaskedView()
@@ -75,5 +64,15 @@ minio:
 	}
 	if updated.PG.Host != "127.0.0.1" || updated.DownloadTuning.DefaultDiskConcurrency != 4 {
 		t.Fatalf("配置更新未生效: %+v", updated)
+	}
+
+	// 模拟进程重启：重新用 DefaultConfig + 已有 store 构造，应以 SQLite 持久化的值为准
+	rmRestarted, err := NewRuntimeManager(context.Background(), DefaultConfig(), store)
+	if err != nil {
+		t.Fatalf("重启加载配置失败: %v", err)
+	}
+	got := rmRestarted.Get()
+	if got.PG.Host != "127.0.0.1" || got.DownloadTuning.DefaultDiskConcurrency != 4 {
+		t.Fatalf("重启后未能从 SQLite 恢复配置: %+v", got)
 	}
 }

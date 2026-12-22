@@ -29,7 +29,7 @@ type RuntimeManager struct {
 	store SettingsStore
 }
 
-// NewRuntimeManager 创建运行时配置管理器并从 SQLite 合并覆盖项。
+// NewRuntimeManager 创建运行时配置管理器，从 SQLite 加载配置并在首次启动时写入默认项。
 func NewRuntimeManager(ctx context.Context, base AppConfig, store SettingsStore) (*RuntimeManager, error) {
 	NormalizeConfig(&base)
 	m := &RuntimeManager{
@@ -37,15 +37,15 @@ func NewRuntimeManager(ctx context.Context, base AppConfig, store SettingsStore)
 		store: store,
 	}
 	if store != nil {
-		if err := m.loadOverrides(ctx); err != nil {
+		if err := m.loadOrSeed(ctx); err != nil {
 			return nil, err
 		}
 	}
 	return m, nil
 }
 
-// loadOverrides 从持久化存储加载覆盖配置。
-func (m *RuntimeManager) loadOverrides(ctx context.Context) error {
+// loadOrSeed 从 SQLite 读取已保存配置，若对应键尚不存在则自动落库默认值。
+func (m *RuntimeManager) loadOrSeed(ctx context.Context) error {
 	if raw, ok, err := m.store.GetSetting(ctx, KeyPGConfig); err != nil {
 		return err
 	} else if ok && strings.TrimSpace(raw) != "" {
@@ -53,7 +53,14 @@ func (m *RuntimeManager) loadOverrides(ctx context.Context) error {
 		if err := json.Unmarshal([]byte(raw), &pg); err == nil {
 			m.cfg.PG = pg
 		}
+	} else {
+		if b, err := json.Marshal(m.cfg.PG); err != nil {
+			return err
+		} else if err := m.store.UpsertSetting(ctx, KeyPGConfig, string(b)); err != nil {
+			return err
+		}
 	}
+
 	if raw, ok, err := m.store.GetSetting(ctx, KeyMinioConfig); err != nil {
 		return err
 	} else if ok && strings.TrimSpace(raw) != "" {
@@ -61,7 +68,14 @@ func (m *RuntimeManager) loadOverrides(ctx context.Context) error {
 		if err := json.Unmarshal([]byte(raw), &mc); err == nil {
 			m.cfg.MinIO = mc
 		}
+	} else {
+		if b, err := json.Marshal(m.cfg.MinIO); err != nil {
+			return err
+		} else if err := m.store.UpsertSetting(ctx, KeyMinioConfig, string(b)); err != nil {
+			return err
+		}
 	}
+
 	if raw, ok, err := m.store.GetSetting(ctx, KeyDownloadTuning); err != nil {
 		return err
 	} else if ok && strings.TrimSpace(raw) != "" {
@@ -69,7 +83,14 @@ func (m *RuntimeManager) loadOverrides(ctx context.Context) error {
 		if err := json.Unmarshal([]byte(raw), &dt); err == nil {
 			m.cfg.DownloadTuning = dt
 		}
+	} else {
+		if b, err := json.Marshal(m.cfg.DownloadTuning); err != nil {
+			return err
+		} else if err := m.store.UpsertSetting(ctx, KeyDownloadTuning, string(b)); err != nil {
+			return err
+		}
 	}
+
 	NormalizeConfig(&m.cfg)
 	return nil
 }

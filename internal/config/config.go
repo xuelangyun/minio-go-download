@@ -1,11 +1,7 @@
 package config
 
 import (
-	"errors"
-	"os"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 
 	"minio-downloader/internal/model"
 )
@@ -13,12 +9,12 @@ import (
 // MaskPlaceholder 敏感凭证脱敏展示占位符。
 const MaskPlaceholder = "******"
 
-// AppConfig 系统完整启动配置结构。
+// AppConfig 系统完整运行时配置结构（统一由 SQLite app_settings 持久化控制）。
 type AppConfig struct {
-	Server         model.ServerConfig          `yaml:"server"`          // HTTP 服务与数据目录配置
-	PG             model.PgConnectionConfig    `yaml:"pg"`              // PostgreSQL 连接配置
-	MinIO          model.MinioConnectionConfig `yaml:"minio"`           // MinIO 连接配置
-	DownloadTuning model.DownloadTuningConfig  `yaml:"download_tuning"` // 全局下载调优配置
+	Server         model.ServerConfig          // HTTP 服务与数据目录配置
+	PG             model.PgConnectionConfig    // PostgreSQL 连接配置
+	MinIO          model.MinioConnectionConfig // MinIO 连接配置
+	DownloadTuning model.DownloadTuningConfig  // 全局下载调优配置
 }
 
 // DefaultConfig 返回内建默认配置（与实测环境对齐）。
@@ -56,26 +52,6 @@ func DefaultConfig() AppConfig {
 			MaxRetries:               3,
 		},
 	}
-}
-
-// LoadFromFile 读取 config.yaml 并与默认值合并；文件不存在时直接返回默认配置。
-func LoadFromFile(path string) (AppConfig, error) {
-	cfg := DefaultConfig()
-	if strings.TrimSpace(path) == "" {
-		return cfg, nil
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return cfg, nil
-		}
-		return cfg, err
-	}
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return cfg, err
-	}
-	NormalizeConfig(&cfg)
-	return cfg, nil
 }
 
 // NormalizeConfig 校验并修正配置边界值与默认值。
