@@ -162,10 +162,10 @@ export const SettingsPage: React.FC = () => {
           default_disk_concurrency: v.disk_concurrency ?? 3,
           default_disconnect_wait_sec: v.disconnect_wait_sec ?? 30,
           enable_multi_range: Boolean(v.enable_multi_range),
-          multi_range_threshold_bytes: Math.round((v.multi_range_threshold_mb ?? 64) * MB),
-          multi_range_parts: v.multi_range_parts ?? 2,
-          write_buffer_bytes: Math.round((v.write_buffer_mb ?? 4) * MB),
-          max_retries: v.max_retries ?? 3,
+          multi_range_threshold_bytes: Math.round((v.multi_range_threshold_mb ?? 256) * MB),
+          multi_range_parts: v.multi_range_parts ?? 4,
+          write_buffer_bytes: Math.round((v.write_buffer_mb ?? 8) * MB),
+          max_retries: v.max_retries ?? 5,
         },
       });
       message.success('配置已持久化到 SQLite 并热更新生效');

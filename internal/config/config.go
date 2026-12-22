@@ -46,10 +46,10 @@ func DefaultConfig() AppConfig {
 			DefaultDiskConcurrency:   3,
 			DefaultDisconnectWaitSec: 30,
 			EnableMultiRange:         false,
-			MultiRangeThresholdBytes: 64 * 1024 * 1024,
-			MultiRangeParts:          2,
-			WriteBufferBytes:         4 * 1024 * 1024,
-			MaxRetries:               3,
+			MultiRangeThresholdBytes: 256 * 1024 * 1024,
+			MultiRangeParts:          4,
+			WriteBufferBytes:         8 * 1024 * 1024,
+			MaxRetries:               5,
 		},
 	}
 }
