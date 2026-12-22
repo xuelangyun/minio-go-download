@@ -93,17 +93,17 @@ export const SettingsPage: React.FC = () => {
   }, [loadSettings]);
 
   const handleTestPG = async () => {
-    const v = form.getFieldsValue();
+    const v = form.getFieldsValue(true);
     setTestingPg(true);
     try {
       const res = await testPgConnection({
-        host: v.pg_host,
-        port: v.pg_port,
-        database: v.pg_database,
-        user: v.pg_user,
-        password: v.pg_password,
-        ssl_mode: v.pg_ssl_mode,
-        max_conns: v.pg_max_conns,
+        host: (v.pg_host ?? '').trim(),
+        port: v.pg_port ?? 5432,
+        database: (v.pg_database ?? '').trim(),
+        user: (v.pg_user ?? '').trim(),
+        password: v.pg_password ?? '',
+        ssl_mode: (v.pg_ssl_mode ?? '').trim() || 'disable',
+        max_conns: v.pg_max_conns ?? 10,
       });
       setPgResult(res);
       if (res.ok) message.success(`PG 连接成功 (${res.latency_ms} ms)`);
@@ -116,15 +116,15 @@ export const SettingsPage: React.FC = () => {
   };
 
   const handleTestMinio = async () => {
-    const v = form.getFieldsValue();
+    const v = form.getFieldsValue(true);
     setTestingMinio(true);
     try {
       const res = await testMinioConnection({
-        endpoint: v.minio_endpoint,
-        access_key: v.minio_access_key,
-        secret_key: v.minio_secret_key,
-        use_ssl: v.minio_use_ssl,
-        region: v.minio_region,
+        endpoint: (v.minio_endpoint ?? '').trim(),
+        access_key: (v.minio_access_key ?? '').trim(),
+        secret_key: v.minio_secret_key ?? '',
+        use_ssl: Boolean(v.minio_use_ssl),
+        region: (v.minio_region ?? '').trim(),
       });
       setMinioResult(res);
       if (res.ok) message.success(`MinIO 连接成功，可见 ${res.buckets.length} 个桶`);
@@ -142,19 +142,19 @@ export const SettingsPage: React.FC = () => {
     try {
       await updateSettings({
         pg: {
-          host: v.pg_host.trim(),
-          port: v.pg_port,
-          database: v.pg_database.trim(),
-          user: v.pg_user.trim(),
-          password: v.pg_password,
-          ssl_mode: v.pg_ssl_mode.trim() || 'disable',
-          max_conns: v.pg_max_conns,
+          host: (v.pg_host ?? '').trim(),
+          port: v.pg_port ?? 5432,
+          database: (v.pg_database ?? '').trim(),
+          user: (v.pg_user ?? '').trim(),
+          password: v.pg_password ?? '',
+          ssl_mode: (v.pg_ssl_mode ?? '').trim() || 'disable',
+          max_conns: v.pg_max_conns ?? 10,
         },
         minio: {
-          endpoint: v.minio_endpoint.trim(),
-          access_key: v.minio_access_key.trim(),
-          secret_key: v.minio_secret_key,
-          use_ssl: v.minio_use_ssl,
+          endpoint: (v.minio_endpoint ?? '').trim(),
+          access_key: (v.minio_access_key ?? '').trim(),
+          secret_key: v.minio_secret_key ?? '',
+          use_ssl: Boolean(v.minio_use_ssl),
           region: (v.minio_region ?? '').trim(),
         },
         download_tuning: {
@@ -216,6 +216,12 @@ export const SettingsPage: React.FC = () => {
               </Form.Item>
             </Col>
           </Row>
+          <Form.Item name="pg_ssl_mode" hidden>
+            <Input />
+          </Form.Item>
+          <Form.Item name="pg_max_conns" hidden>
+            <InputNumber />
+          </Form.Item>
           {pgResult ? (
             <Alert
               type={pgResult.ok ? 'success' : 'error'}
