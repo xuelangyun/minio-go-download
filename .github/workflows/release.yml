@@ -1,0 +1,132 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-pipeline
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Embedded Web & Cross-Compile Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js (latest stable LTS)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "lts/*"
+          check-latest: true
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Setup Go (latest stable)
+        uses: actions/setup-go@v7
+        with:
+          go-version: "stable"
+          check-latest: true
+          cache: true
+          cache-dependency-path: "go.sum"
+
+      - name: Show toolchain versions
+        run: |
+          go version
+          node -v
+          npm -v
+
+      - name: Build React + TypeScript frontend
+        working-directory: web
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm run build
+
+      - name: Sync web/dist into Go embed directory
+        run: |
+          rm -rf internal/webembed/dist/*
+          cp -r web/dist/* internal/webembed/dist/
+
+      - name: Run Go tests and static checks
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Cross-compile Windows & Linux binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" \
+            -o dist/minio-downloader-windows-amd64.exe ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags="-s -w" \
+            -o dist/minio-downloader-linux-amd64 ./cmd/server
+          cp config.yaml dist/config.example.yaml
+          (cd dist && sha256sum minio-downloader-windows-amd64.exe minio-downloader-linux-amd64 config.example.yaml > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Prepare release metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            RELEASE_NAME="${GITHUB_REF_NAME}"
+            IS_AUTO="false"
+            if [[ "${TAG_NAME}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            SHORT_SHA="${GITHUB_SHA::7}"
+            RAW_SUBJECT="$(git log -1 --pretty=%s | tr -d '\r\n')"
+            COMMIT_SUBJECT="${RAW_SUBJECT:0:72}"
+            TAG_NAME="build-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+            RELEASE_NAME="build-${GITHUB_RUN_NUMBER} (${SHORT_SHA}) - ${COMMIT_SUBJECT}"
+            IS_AUTO="true"
+            PRERELEASE="false"
+          fi
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "release_name=${RELEASE_NAME}"
+            echo "is_auto=${IS_AUTO}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          files: |
+            dist/minio-downloader-windows-amd64.exe
+            dist/minio-downloader-linux-amd64
+            dist/config.example.yaml
+            dist/SHA256SUMS.txt
+
+      - name: Prune old auto releases (keep latest 3)
+        if: steps.meta.outputs.is_auto == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OLD_TAGS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '[.[] | select(.tag_name | startswith("build-"))] | sort_by(.created_at) | reverse | .[3:] | .[].tag_name')
+          for tag in $OLD_TAGS; do
+            echo "清理旧自动发布及标签: $tag"
+            gh release delete "$tag" --yes --cleanup-tag || true
+          done
