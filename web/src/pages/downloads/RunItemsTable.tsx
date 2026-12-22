@@ -1,0 +1,215 @@
+import React from 'react';
+import { Button, Input, Select, Space, Table, Tag, Tooltip, message } from 'antd';
+import { RedoOutlined, ReloadOutlined } from '@ant-design/icons';
+import type { ColumnsType } from 'antd/es/table';
+import { fetchDownloadRunItems, retryFailedRunItems } from '../../api/downloadApi';
+import type { DownloadRunDisk, DownloadRunItemView } from '../../types/download';
+import { BytesText } from '../../components/BytesText';
+import { StatusTag } from '../../components/StatusTag';
+
+/** 批次明细表属性 */
+export interface RunItemsTableProps {
+  /** 批次 ID */
+  runId: string;
+  /** 绑定磁盘列表（用于下拉筛选） */
+  disks: DownloadRunDisk[];
+  /** 重试失败触发后的刷新回调 */
+  onRetried: () => void;
+}
+
+/** 支持按状态/所属 SSD/关键字筛选与一键重试失败项的下载明细表 */
+export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRetried }) => {
+  const [items, setItems] = React.useState<DownloadRunItemView[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(50);
+  const [status, setStatus] = React.useState('');
+  const [diskUuid, setDiskUuid] = React.useState('');
+  const [keyword, setKeyword] = React.useState('');
+  const [loading, setLoading] = React.useState(false);
+  const [retrying, setRetrying] = React.useState(false);
+
+  const loadItems = React.useCallback(async () => {
+    if (!runId) return;
+    setLoading(true);
+    try {
+      const res = await fetchDownloadRunItems(runId, {
+        page,
+        page_size: pageSize,
+        status,
+        disk_uuid: diskUuid,
+        keyword,
+      });
+      setItems(res.items);
+      setTotal(res.total);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载批次明细失败');
+    } finally {
+      setLoading(false);
+    }
+  }, [runId, page, pageSize, status, diskUuid, keyword]);
+
+  React.useEffect(() => {
+    setPage(1);
+  }, [runId]);
+
+  React.useEffect(() => {
+    void loadItems();
+  }, [loadItems]);
+
+  const handleRetryFailed = async () => {
+    setRetrying(true);
+    try {
+      const res = await retryFailedRunItems(runId);
+      message.success(`已将 ${res.retried_count} 条失败记录重新加入下载队列`);
+      onRetried();
+      await loadItems();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '重试失败项失败');
+    } finally {
+      setRetrying(false);
+    }
+  };
+
+  const columns: ColumnsType<DownloadRunItemView> = [
+    { title: 'episode_id', dataIndex: 'episode_id', key: 'episode_id', width: 210, ellipsis: true },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      key: 'status',
+      width: 110,
+      render: (s: string) => <StatusTag status={s} />,
+    },
+    {
+      title: '所属 SSD',
+      dataIndex: 'assigned_disk_label',
+      key: 'assigned_disk_label',
+      width: 130,
+      ellipsis: true,
+      render: (lbl: string, row) =>
+        lbl ? (
+          <Tag color={row.reassign_count > 0 ? 'orange' : 'blue'}>
+            {lbl}
+            {row.reassign_count > 0 ? ` (切盘x${row.reassign_count})` : ''}
+          </Tag>
+        ) : (
+          <Tag>待分配</Tag>
+        ),
+    },
+    { title: '本地相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 260, ellipsis: true },
+    {
+      title: '文件数',
+      dataIndex: 'file_count',
+      key: 'file_count',
+      width: 80,
+      render: (v: number) => <span className="tabular-nums">{v}</span>,
+    },
+    {
+      title: '实际 / 预估大小',
+      key: 'size',
+      width: 170,
+      render: (_, row) => (
+        <span className="tabular-nums">
+          <BytesText bytes={row.actual_bytes} /> / <BytesText bytes={row.expected_bytes} />
+        </span>
+      ),
+    },
+    {
+      title: '错误信息',
+      dataIndex: 'error_msg',
+      key: 'error_msg',
+      ellipsis: true,
+      render: (err: string) =>
+        err ? (
+          <Tooltip title={err}>
+            <span style={{ color: '#cf1322' }}>{err}</span>
+          </Tooltip>
+        ) : (
+          '-'
+        ),
+    },
+  ];
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+        <Space wrap>
+          <Select
+            size="small"
+            allowClear
+            placeholder="全部状态"
+            style={{ width: 135 }}
+            value={status || undefined}
+            options={[
+              { label: '排队中 (PENDING)', value: 'PENDING' },
+              { label: '下载中 (DOWNLOADING)', value: 'DOWNLOADING' },
+              { label: '已完成 (COMPLETED)', value: 'COMPLETED' },
+              { label: '空目录跳过', value: 'SKIPPED_EMPTY' },
+              { label: '失败 (FAILED)', value: 'FAILED' },
+            ]}
+            onChange={(v) => {
+              setStatus(v ?? '');
+              setPage(1);
+            }}
+          />
+          <Select
+            size="small"
+            allowClear
+            placeholder="全部 SSD"
+            style={{ width: 160 }}
+            value={diskUuid || undefined}
+            options={disks.map((d) => ({ label: d.label, value: d.disk_uuid }))}
+            onChange={(v) => {
+              setDiskUuid(v ?? '');
+              setPage(1);
+            }}
+          />
+          <Input.Search
+            size="small"
+            allowClear
+            placeholder="搜索 episode_id / 路径 / 错误"
+            style={{ width: 240 }}
+            onSearch={(v) => {
+              setKeyword(v);
+              setPage(1);
+            }}
+          />
+        </Space>
+
+        <Space>
+          <Button
+            size="small"
+            icon={<RedoOutlined />}
+            loading={retrying}
+            onClick={() => void handleRetryFailed()}
+          >
+            一键重试失败项
+          </Button>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => void loadItems()}>
+            刷新明细
+          </Button>
+        </Space>
+      </div>
+
+      <Table
+        size="small"
+        rowKey="id"
+        loading={loading}
+        columns={columns}
+        dataSource={items}
+        scroll={{ x: 1120 }}
+        pagination={{
+          current: page,
+          pageSize,
+          total,
+          showSizeChanger: true,
+          showTotal: (t) => `共 ${t.toLocaleString()} 条`,
+          onChange: (p, s) => {
+            setPage(p);
+            setPageSize(s);
+          },
+        }}
+      />
+    </div>
+  );
+};

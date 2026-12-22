@@ -1,0 +1,187 @@
+/** 盘根目录身份标识文件结构 */
+export interface DiskIdentityFile {
+  /** 磁盘唯一 UUID */
+  disk_uuid: string;
+  /** 备注名 */
+  label: string;
+  /** 数据子目录 */
+  data_subdir: string;
+  /** 首次注册时间 */
+  created_at: string;
+  /** 应用签名 */
+  app_signature: string;
+}
+
+/** OS 扫描到的挂载卷 */
+export interface DetectedVolume {
+  /** 挂载点路径 */
+  mount_point: string;
+  /** 设备名或卷标 */
+  device_name: string;
+  /** 文件系统类型 */
+  file_system: string;
+  /** 驱动器类型 */
+  drive_type: string;
+  /** 总容量字节 */
+  total_bytes: number;
+  /** 可用容量字节 */
+  free_bytes: number;
+  /** 是否受保护系统盘 */
+  is_system_disk: boolean;
+  /** 系统盘保护说明 */
+  system_reason: string;
+  /** 是否只读挂载 */
+  is_read_only: boolean;
+  /** 根目录身份文件 */
+  identity: DiskIdentityFile | null;
+  /** 匹配到的已注册 UUID */
+  registered_uuid: string;
+  /** 本次扫描是否触发自动重绑 */
+  auto_rebound: boolean;
+}
+
+/** 已注册 SSD 实时在线视图 */
+export interface RegisteredDiskView {
+  /** 磁盘 UUID */
+  disk_uuid: string;
+  /** 备注名称 */
+  label: string;
+  /** 挂载点 */
+  mount_point: string;
+  /** 数据子目录 */
+  data_subdir: string;
+  /** 安全预留空间字节 */
+  reserve_bytes: number;
+  /** 单盘并发写流数 */
+  max_concurrency: number;
+  /** 最近一次顺序写测速（MB/s） */
+  last_speed_mbps: number;
+  /** 是否启用参与调度 */
+  enabled: boolean;
+  /** 创建时间 */
+  created_at: string;
+  /** 更新时间 */
+  updated_at: string;
+  /** 实际数据根目录 */
+  data_root: string;
+  /** 是否在线可写 */
+  online: boolean;
+  /** 实时总容量 */
+  total_bytes: number;
+  /** 实时可用容量 */
+  free_bytes: number;
+  /** 扣除预留后的可用额度 */
+  usable_bytes: number;
+  /** 是否系统盘 */
+  is_system_disk: boolean;
+  /** 身份文件是否匹配 */
+  identity_valid: boolean;
+  /** 离线原因 */
+  offline_reason: string;
+}
+
+/** 注册磁盘或手动目录请求 */
+export interface RegisterDiskRequest {
+  /** 挂载点或目录路径 */
+  mount_point: string;
+  /** 备注名 */
+  label: string;
+  /** 数据子目录 */
+  data_subdir: string;
+  /** 预留空间字节 */
+  reserve_bytes: number;
+  /** 单盘并发数 */
+  max_concurrency: number;
+  /** 是否启用 */
+  enabled: boolean;
+  /** 是否允许覆盖已有身份文件 */
+  force_overwrite_identity: boolean;
+}
+
+/** 更新磁盘配置请求 */
+export interface UpdateDiskRequest {
+  /** 备注名 */
+  label: string;
+  /** 数据子目录 */
+  data_subdir: string;
+  /** 预留空间字节 */
+  reserve_bytes: number;
+  /** 单盘并发写流数 */
+  max_concurrency: number;
+  /** 是否启用 */
+  enabled: boolean;
+}
+
+/** 单盘测速请求 */
+export interface DiskBenchmarkRequest {
+  /** 测速写入总大小（MB） */
+  size_mb: number;
+}
+
+/** 单盘测速结果 */
+export interface DiskBenchmarkResult {
+  /** 磁盘 UUID */
+  disk_uuid: string;
+  /** 写入字节数 */
+  bytes_written: number;
+  /** 耗时毫秒 */
+  elapsed_ms: number;
+  /** 顺序写速率（MB/s） */
+  speed_mbps: number;
+  /** 是否触发 USB2.0 降速警告 */
+  usb2_warning: boolean;
+  /** 警告提示 */
+  warning_message: string;
+}
+
+/** 分盘预演请求 */
+export interface PlanDownloadRequest {
+  /** 目标清单 ID */
+  manifest_id: string;
+  /** 有序候选 SSD UUID 列表 */
+  disk_uuids: string[];
+  /** 可选覆盖预留空间 */
+  override_reserve_bytes: number;
+}
+
+/** 单盘预演汇总 */
+export interface DiskPlanSummary {
+  /** 磁盘 UUID */
+  disk_uuid: string;
+  /** 备注名 */
+  label: string;
+  /** 挂载点 */
+  mount_point: string;
+  /** 剩余字节 */
+  free_bytes: number;
+  /** 预留字节 */
+  reserve_bytes: number;
+  /** 可用额度 */
+  usable_bytes: number;
+  /** 分配条数 */
+  assigned_items: number;
+  /** 分配字节 */
+  assigned_bytes: number;
+  /** 整组落盘的分组列表 */
+  full_groups: string[];
+  /** 拆分到多盘的分组列表 */
+  split_groups: string[];
+}
+
+/** 二级亲和分盘预演报告 */
+export interface DownloadPlanPreview {
+  /** 清单 ID */
+  manifest_id: string;
+  /** 总条数 */
+  total_items: number;
+  /** 总预估字节 */
+  total_bytes: number;
+  /** 无法分配条目数 */
+  unassigned_items: number;
+  /** 缺口字节数 */
+  unassigned_bytes: number;
+  /** 整组同盘率（0~1） */
+  single_disk_group_rate: number;
+  /** 各盘预演详情 */
+  disk_plans: DiskPlanSummary[];
+}

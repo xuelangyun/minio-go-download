@@ -1,0 +1,42 @@
+package model
+
+// DiskTelemetry 单盘实时运行态遥测。
+type DiskTelemetry struct {
+	DiskUUID           string  `json:"disk_uuid"`            // 磁盘 UUID
+	Label              string  `json:"label"`                // 磁盘备注名
+	MountPoint         string  `json:"mount_point"`          // 挂载点
+	RuntimeState       string  `json:"runtime_state"`        // ONLINE/WAITING_RECONNECT/OFFLINE/FULL
+	SpeedMBps          float64 `json:"speed_mbps"`           // 瞬时写入速率（MB/s）
+	FreeBytes          int64   `json:"free_bytes"`           // 实时剩余空间
+	ReserveBytes       int64   `json:"reserve_bytes"`        // 安全预留空间
+	WrittenBytes       int64   `json:"written_bytes"`        // 本批次累计已写字节
+	AssignedItems      int64   `json:"assigned_items"`       // 当前归属总条数
+	CompletedItems     int64   `json:"completed_items"`      // 已完成条数
+	ActiveFiles        int     `json:"active_files"`         // 当前并发写入文件数
+	ReconnectRemainSec int     `json:"reconnect_remain_sec"` // WAITING_RECONNECT 状态剩余等待秒数
+	LastError          string  `json:"last_error"`           // 最近错误提示
+}
+
+// ActiveRunTelemetry 当前运行下载批次的实时摘要。
+type ActiveRunTelemetry struct {
+	RunID             string          `json:"run_id"`              // 批次 ID
+	RunName           string          `json:"run_name"`            // 批次名称
+	Status            string          `json:"status"`              // 批次状态
+	TotalSpeedMBps    float64         `json:"total_speed_mbps"`    // 所有盘总瞬时速率（MB/s）
+	AvgSpeedMBps      float64         `json:"avg_speed_mbps"`      // 平均速率（MB/s）
+	TotalItems        int64           `json:"total_items"`         // 总条数
+	CompletedItems    int64           `json:"completed_items"`     // 已完成条数
+	SkippedEmptyItems int64           `json:"skipped_empty_items"` // 空目录跳过条数
+	FailedItems       int64           `json:"failed_items"`        // 失败条数
+	ExpectedBytes     int64           `json:"expected_bytes"`      // 预估总字节
+	DownloadedBytes   int64           `json:"downloaded_bytes"`    // 累计已写字节
+	ETASeconds        int64           `json:"eta_seconds"`         // 预计剩余秒数（-1 表示未知）
+	Disks             []DiskTelemetry `json:"disks"`               // 各盘遥测数组
+}
+
+// TelemetryFrame SSE 每 500ms 推送一次的顶层帧。
+type TelemetryFrame struct {
+	TimestampMs int64                `json:"timestamp_ms"` // 服务器毫秒时间戳
+	ActiveRuns  []ActiveRunTelemetry `json:"active_runs"`  // 当前活跃下载批次列表
+	ActiveCheck *CheckJobSummary     `json:"active_check"` // 当前活跃 PG 核查任务（无则为 nil）
+}

@@ -1,0 +1,11 @@
+dist/
+logs/
+downloader.db
+downloader.db-wal
+downloader.db-shm
+web/node_modules/
+web/dist/
+internal/webembed/dist/*
+!internal/webembed/dist/.gitkeep
+*.exe
+*.tmp

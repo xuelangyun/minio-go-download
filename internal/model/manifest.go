@@ -1,0 +1,54 @@
+package model
+
+// ManifestSummary SQLite 数据集清单摘要。
+type ManifestSummary struct {
+	ManifestID        string  `json:"manifest_id"`         // 清单 UUID
+	Name              string  `json:"name"`                // 清单名称
+	Description       string  `json:"description"`         // 备注说明
+	SourceSQL         string  `json:"source_sql"`          // 生成清单的原始 SQL
+	QuotaJSON         string  `json:"quota_json"`          // 截断配额 JSON 字符串
+	DatasetType       string  `json:"dataset_type"`        // 主数据集类型
+	TotalItems        int64   `json:"total_items"`         // 清单总 episode 数
+	TotalGroups       int64   `json:"total_groups"`        // 任务分组数
+	TotalExpectedSize int64   `json:"total_expected_size"` // 预估总字节大小
+	TotalDurationSec  float64 `json:"total_duration_sec"`  // 预估总时长（秒）
+	DuplicateSkipped  int64   `json:"duplicate_skipped"`   // 固化时去重跳过的重复记录数
+	RunCount          int64   `json:"run_count"`           // 关联历史下载批次数
+	CreatedAt         string  `json:"created_at"`          // 创建时间（RFC3339）
+	UpdatedAt         string  `json:"updated_at"`          // 更新时间（RFC3339）
+}
+
+// ManifestGroupStat 单个 task_group 在清单中的分布统计。
+type ManifestGroupStat struct {
+	TaskGroup     string  `json:"task_group"`     // 任务分组名
+	ItemCount     int64   `json:"item_count"`     // 组内 episode 条数
+	ExpectedBytes int64   `json:"expected_bytes"` // 组内预估总字节
+	DurationSec   float64 `json:"duration_sec"`   // 组内预估总时长（秒）
+}
+
+// ManifestDetail 清单详情及 task_group 分布汇总。
+type ManifestDetail struct {
+	ManifestSummary
+	Groups []ManifestGroupStat `json:"groups"` // 各任务分组统计列表
+}
+
+// ManifestItem 清单内单条不可变 episode 快照记录。
+type ManifestItem struct {
+	ID            int64   `json:"id"`              // 自增主键
+	ManifestID    string  `json:"manifest_id"`     // 所属清单 ID
+	EpisodeID     string  `json:"episode_id"`      // 业务 episode_id
+	Bucket        string  `json:"bucket"`          // 已解析的真实 MinIO 桶名
+	MinioPrefix   string  `json:"minio_prefix"`    // 已规范化的 MinIO 前缀（以 '/' 结尾）
+	TaskGroup     string  `json:"task_group"`      // 一级目录分组名与同盘亲和分组键
+	SubTaskGroup  string  `json:"sub_task_group"`  // 二级可选目录分组名（为空省略该层）
+	ExpectedSize  int64   `json:"expected_size"`   // 预估字节大小
+	DurationSec   float64 `json:"duration_sec"`    // 预估时长（秒）
+	DatasetType   string  `json:"dataset_type"`    // 数据格式标识
+	ExtraMetaJSON string  `json:"extra_meta_json"` // SQL 扩展列 JSON 字符串
+}
+
+// UpdateManifestRequest 修改清单名称与描述的请求体。
+type UpdateManifestRequest struct {
+	Name        string `json:"name"`        // 新清单名称
+	Description string `json:"description"` // 新备注描述
+}

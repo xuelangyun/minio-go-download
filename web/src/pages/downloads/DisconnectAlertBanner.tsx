@@ -1,0 +1,72 @@
+import React from 'react';
+import { Alert, Button, Space } from 'antd';
+import { ReloadOutlined, SwapOutlined } from '@ant-design/icons';
+import type { ActiveRunTelemetry } from '../../types/telemetry';
+
+/** 掉盘等待与无盘挂起全局告警条属性 */
+export interface DisconnectAlertBannerProps {
+  /** 当前监控的活跃批次遥测 */
+  run: ActiveRunTelemetry | null;
+  /** 立即切盘回调 */
+  onForceFailover: (diskUuid: string) => void;
+  /** 换盘后恢复重分配回调 */
+  onResumeRun: () => void;
+}
+
+/** 顶部全局高亮掉盘倒计时与无可用盘挂起告警条 */
+export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
+  run,
+  onForceFailover,
+  onResumeRun,
+}) => {
+  if (!run) return null;
+
+  const waitingDisks = (run.disks ?? []).filter((d) => d.runtime_state === 'WAITING_RECONNECT');
+  const isPausedWaitDisk = run.status === 'PAUSED_WAIT_DISK';
+
+  if (!isPausedWaitDisk && waitingDisks.length === 0) {
+    return null;
+  }
+
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {isPausedWaitDisk ? (
+        <Alert
+          type="error"
+          showIcon
+          banner
+          message="批次已挂起（PAUSED_WAIT_DISK）：当前无可用健康或足够容量的 SSD！"
+          description="请插入新的已注册 SSD（或清理释放空间）后，点击右侧按钮立即重分配并恢复下载。"
+          action={
+            <Button type="primary" danger icon={<ReloadOutlined />} onClick={onResumeRun}>
+              恢复并重分配
+            </Button>
+          }
+        />
+      ) : null}
+
+      {waitingDisks.map((d) => (
+        <Alert
+          key={d.disk_uuid}
+          type="warning"
+          showIcon
+          banner
+          message={`SSD「${d.label}」(${d.mount_point}) 检测到掉盘或 I/O 故障，正在等待原盘重连${
+            d.reconnect_remain_sec < 0 ? '（无限等待）' : `（剩余 ${d.reconnect_remain_sec} 秒）`
+          }`}
+          description={d.last_error || '重插原盘后将自动清理 .staging 残片并无缝续写，其他健康盘不受影响。'}
+          action={
+            <Button
+              size="small"
+              type="primary"
+              icon={<SwapOutlined />}
+              onClick={() => onForceFailover(d.disk_uuid)}
+            >
+              立即切到下一块盘
+            </Button>
+          }
+        />
+      ))}
+    </Space>
+  );
+};

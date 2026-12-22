@@ -1,0 +1,94 @@
+import { requestJson } from './http';
+import type { EmptyResult, PageResult } from '../types/common';
+import type { DownloadPlanPreview, PlanDownloadRequest } from '../types/disk';
+import type {
+  CreateDownloadRunRequest,
+  DownloadRunDetail,
+  DownloadRunItemView,
+  DownloadRunSummary,
+  ReassignResult,
+  RetryFailedResult,
+} from '../types/download';
+
+/** 执行二级亲和分盘 Dry-Run 预演 */
+export function planDownload(req: PlanDownloadRequest): Promise<DownloadPlanPreview> {
+  return requestJson<DownloadPlanPreview, PlanDownloadRequest>('/downloads/plan', 'POST', req);
+}
+
+/** 创建并启动新的独立下载执行批次 */
+export function createDownloadRun(req: CreateDownloadRunRequest): Promise<DownloadRunSummary> {
+  return requestJson<DownloadRunSummary, CreateDownloadRunRequest>('/downloads/runs', 'POST', req);
+}
+
+/** 分页查询下载批次列表 */
+export function fetchDownloadRuns(page: number, pageSize: number): Promise<PageResult<DownloadRunSummary>> {
+  const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+  return requestJson<PageResult<DownloadRunSummary>>(`/downloads/runs?${qs.toString()}`, 'GET');
+}
+
+/** 获取单批次详情与各绑定盘状态 */
+export function fetchDownloadRunDetail(runId: string): Promise<DownloadRunDetail> {
+  return requestJson<DownloadRunDetail>(`/downloads/runs/${encodeURIComponent(runId)}`, 'GET');
+}
+
+/** 分页筛选查询批次 episode 明细 */
+export function fetchDownloadRunItems(
+  runId: string,
+  params: {
+    page: number;
+    page_size: number;
+    status?: string;
+    disk_uuid?: string;
+    task_group?: string;
+    keyword?: string;
+  },
+): Promise<PageResult<DownloadRunItemView>> {
+  const qs = new URLSearchParams({
+    page: String(params.page),
+    page_size: String(params.page_size),
+  });
+  if (params.status) qs.set('status', params.status);
+  if (params.disk_uuid) qs.set('disk_uuid', params.disk_uuid);
+  if (params.task_group) qs.set('task_group', params.task_group);
+  if (params.keyword) qs.set('keyword', params.keyword);
+  return requestJson<PageResult<DownloadRunItemView>>(
+    `/downloads/runs/${encodeURIComponent(runId)}/items?${qs.toString()}`,
+    'GET',
+  );
+}
+
+/** 暂停下载批次 */
+export function pauseDownloadRun(runId: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/pause`, 'POST');
+}
+
+/** 恢复下载批次（含 PAUSED_WAIT_DISK 换盘后重分配） */
+export function resumeDownloadRun(runId: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/resume`, 'POST');
+}
+
+/** 取消下载批次 */
+export function cancelDownloadRun(runId: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/cancel`, 'POST');
+}
+
+/** 人工立即将掉线盘未完成项切盘改派 */
+export function forceFailoverDisk(runId: string, diskUuid: string): Promise<ReassignResult> {
+  return requestJson<ReassignResult>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/force-failover`,
+    'POST',
+  );
+}
+
+/** 人工重插盘后触发立即探测上线 */
+export function retryOnlineDisk(runId: string, diskUuid: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/retry-online`,
+    'POST',
+  );
+}
+
+/** 重试本批次全部 FAILED 项 */
+export function retryFailedRunItems(runId: string): Promise<RetryFailedResult> {
+  return requestJson<RetryFailedResult>(`/downloads/runs/${encodeURIComponent(runId)}/retry-failed`, 'POST');
+}

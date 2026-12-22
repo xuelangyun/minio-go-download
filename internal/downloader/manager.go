@@ -1,0 +1,712 @@
+package downloader
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+
+	"minio-downloader/internal/config"
+	"minio-downloader/internal/disk"
+	"minio-downloader/internal/manifest"
+	"minio-downloader/internal/minioext"
+	"minio-downloader/internal/model"
+	"minio-downloader/internal/scheduler"
+	"minio-downloader/internal/sqlite"
+)
+
+// Manager 协调多个下载执行批次（支持同 manifest 1:N 反复发起新批次）、掉盘切盘与优雅停机。
+type Manager struct {
+	store       *sqlite.Store
+	manifestSvc *manifest.Service
+	diskMgr     *disk.Manager
+	minioClient *minioext.Client
+	runtimeCfg  *config.RuntimeManager
+
+	mu         sync.RWMutex
+	activeRuns map[string]*activeRun
+}
+
+// NewManager 创建下载批次管理器。
+func NewManager(
+	store *sqlite.Store,
+	manifestSvc *manifest.Service,
+	diskMgr *disk.Manager,
+	minioClient *minioext.Client,
+	runtimeCfg *config.RuntimeManager,
+) *Manager {
+	return &Manager{
+		store:       store,
+		manifestSvc: manifestSvc,
+		diskMgr:     diskMgr,
+		minioClient: minioClient,
+		runtimeCfg:  runtimeCfg,
+		activeRuns:  make(map[string]*activeRun),
+	}
+}
+
+// activeRun 单个运行中或等待换盘中的下载批次内存态协调器。
+type activeRun struct {
+	mgr               *Manager
+	runID             string
+	runName           string
+	disconnectWaitSec int
+	totalItems        int64
+	expectedBytes     int64
+	startedAt         time.Time
+
+	mu              sync.Mutex
+	status          string
+	lastError       string
+	workers         map[string]*DiskWorker
+	workerOrder     []string
+	unassignedQueue []model.DownloadRunItemView
+	runCtx          context.Context
+	cancelFunc      context.CancelFunc
+	wg              sync.WaitGroup
+
+	completedItems    atomic.Int64
+	skippedEmptyItems atomic.Int64
+	failedItems       atomic.Int64
+	downloadedBytes   atomic.Int64
+}
+
+// PlanDownload 执行二级亲和分盘 Dry-Run 预演，不写数据库。
+func (m *Manager) PlanDownload(ctx context.Context, req model.PlanDownloadRequest) (model.DownloadPlanPreview, error) {
+	items, err := m.manifestSvc.GetAllItems(ctx, req.ManifestID)
+	if err != nil {
+		return model.DownloadPlanPreview{}, err
+	}
+	if len(items) == 0 {
+		return model.DownloadPlanPreview{}, fmt.Errorf("清单为空或不存在: %s", req.ManifestID)
+	}
+	candidates, err := m.buildCandidateDisks(ctx, req.DiskUUIDs, req.OverrideReserveBytes)
+	if err != nil {
+		return model.DownloadPlanPreview{}, err
+	}
+	out := scheduler.BuildAffinityPlan(req.ManifestID, items, candidates)
+	return out.Preview, nil
+}
+
+// CreateAndStartRun 基于指定 manifest_id 创建新的独立下载执行批次并立即异步启动。
+func (m *Manager) CreateAndStartRun(ctx context.Context, req model.CreateDownloadRunRequest) (model.DownloadRunSummary, error) {
+	items, err := m.manifestSvc.GetAllItems(ctx, req.ManifestID)
+	if err != nil {
+		return model.DownloadRunSummary{}, err
+	}
+	if len(items) == 0 {
+		return model.DownloadRunSummary{}, fmt.Errorf("清单为空或不存在: %s", req.ManifestID)
+	}
+	detail, err := m.manifestSvc.Detail(ctx, req.ManifestID)
+	if err != nil {
+		return model.DownloadRunSummary{}, err
+	}
+
+	candidates, err := m.buildCandidateDisks(ctx, req.DiskUUIDs, 0)
+	if err != nil {
+		return model.DownloadRunSummary{}, err
+	}
+	planOut := scheduler.BuildAffinityPlan(req.ManifestID, items, candidates)
+	if planOut.Preview.UnassignedItems > 0 && !req.AllowPartialStart {
+		return model.DownloadRunSummary{}, fmt.Errorf("所选 SSD 总可用空间不足，存在 %d 条无法分配的记录（缺口 %d 字节）；请勾选更多盘或确认允许部分启动",
+			planOut.Preview.UnassignedItems, planOut.Preview.UnassignedBytes)
+	}
+
+	runID := "run_" + uuid.NewString()
+	runName := strings.TrimSpace(req.RunName)
+	if runName == "" {
+		runName = fmt.Sprintf("%s_%s", detail.Name, time.Now().Format("0102_150405"))
+	}
+	waitSec := req.DisconnectWaitSec
+	if waitSec < -1 {
+		waitSec = m.runtimeCfg.Get().DownloadTuning.DefaultDisconnectWaitSec
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	runSummary := model.DownloadRunSummary{
+		RunID:             runID,
+		ManifestID:        req.ManifestID,
+		ManifestName:      detail.Name,
+		RunName:           runName,
+		Status:            model.RunStatusRunning,
+		DisconnectWaitSec: waitSec,
+		TotalItems:        planOut.Preview.TotalItems,
+		ExpectedBytes:     planOut.Preview.TotalBytes,
+		CreatedAt:         now,
+		StartedAt:         now,
+	}
+
+	planDiskMap := make(map[string]model.DiskPlanSummary, len(planOut.Preview.DiskPlans))
+	for _, dp := range planOut.Preview.DiskPlans {
+		planDiskMap[dp.DiskUUID] = dp
+	}
+
+	runDisks := make([]model.DownloadRunDisk, 0, len(candidates))
+	for _, c := range candidates {
+		dp := planDiskMap[c.DiskUUID]
+		runDisks = append(runDisks, model.DownloadRunDisk{
+			RunID:         runID,
+			DiskUUID:      c.DiskUUID,
+			Label:         c.Label,
+			MountPoint:    c.MountPoint,
+			DataRoot:      c.DataRoot,
+			PriorityOrder: c.PriorityOrder,
+			RuntimeState:  model.DiskStateOnline,
+			AssignedItems: dp.AssignedItems,
+			AssignedBytes: dp.AssignedBytes,
+		})
+	}
+
+	runItems := make([]model.DownloadRunItemView, 0, len(planOut.Assignments))
+	for _, a := range planOut.Assignments {
+		runItems = append(runItems, model.DownloadRunItemView{
+			RunID:            runID,
+			ManifestItemID:   a.Item.ID,
+			EpisodeID:        a.Item.EpisodeID,
+			Bucket:           a.Item.Bucket,
+			MinioPrefix:      a.Item.MinioPrefix,
+			TaskGroup:        a.Item.TaskGroup,
+			SubTaskGroup:     a.Item.SubTaskGroup,
+			DatasetType:      a.Item.DatasetType,
+			DurationSec:      a.Item.DurationSec,
+			ExtraMetaJSON:    a.Item.ExtraMetaJSON,
+			AssignedDiskUUID: a.AssignedDiskUUID,
+			LocalRelPath:     a.LocalRelPath,
+			Status:           model.ItemStatusPending,
+			ExpectedBytes:    a.Item.ExpectedSize,
+		})
+	}
+
+	if err := m.store.CreateDownloadRun(ctx, runSummary, runDisks, runItems); err != nil {
+		return model.DownloadRunSummary{}, err
+	}
+
+	if err := m.startRunByID(ctx, runID); err != nil {
+		return model.DownloadRunSummary{}, err
+	}
+	return runSummary, nil
+}
+
+// PauseRun 暂停指定下载批次。
+func (m *Manager) PauseRun(ctx context.Context, runID string) error {
+	m.mu.Lock()
+	ar, ok := m.activeRuns[runID]
+	if ok {
+		delete(m.activeRuns, runID)
+	}
+	m.mu.Unlock()
+
+	if ok {
+		ar.stopWorkers()
+	}
+	return m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusPaused, "", false)
+}
+
+// ResumeRun 恢复指定批次（同时支持 PAUSED_WAIT_DISK 换盘后自动绑定新在线 SSD 并重分配未分配项）。
+func (m *Manager) ResumeRun(ctx context.Context, runID string) error {
+	m.mu.RLock()
+	_, running := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if running {
+		// 若当前处于 PAUSED_WAIT_DISK，重新扫描所有启用在线 SSD 并尝试重新分配
+		return m.attachNewDisksAndReassign(ctx, runID)
+	}
+	return m.startRunByID(ctx, runID)
+}
+
+// CancelRun 取消下载批次并清理各绑定盘的 .staging/<run_id> 残片。
+func (m *Manager) CancelRun(ctx context.Context, runID string) error {
+	m.mu.Lock()
+	ar, ok := m.activeRuns[runID]
+	if ok {
+		delete(m.activeRuns, runID)
+	}
+	m.mu.Unlock()
+
+	if ok {
+		ar.stopWorkers()
+	}
+
+	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
+	if err == nil {
+		safeRun := disk.SanitizePathSegment(runID, 64)
+		for _, d := range detail.Disks {
+			_ = os.RemoveAll(disk.ToOSSafePath(filepath.Join(d.DataRoot, ".staging", safeRun)))
+		}
+	}
+	return m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusCancelled, "用户手动取消批次", true)
+}
+
+// ForceFailoverDisk 人工立即将处于等待重连的掉线盘未完成项改派到其他健康盘。
+func (m *Manager) ForceFailoverDisk(ctx context.Context, runID, diskUUID string) (model.ReassignResult, error) {
+	m.mu.RLock()
+	ar, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return model.ReassignResult{}, fmt.Errorf("下载批次未在运行中: %s", runID)
+	}
+	ar.mu.Lock()
+	w, exists := ar.workers[diskUUID]
+	ar.mu.Unlock()
+	if !exists {
+		return model.ReassignResult{}, fmt.Errorf("批次未绑定该磁盘: %s", diskUUID)
+	}
+
+	w.TriggerForceFailover()
+	// 稍等状态机完成改派汇总
+	time.Sleep(150 * time.Millisecond)
+
+	ar.mu.Lock()
+	unassigned := int64(len(ar.unassignedQueue))
+	status := ar.status
+	ar.mu.Unlock()
+
+	return model.ReassignResult{
+		ReassignedCount: 0,
+		UnassignedCount: unassigned,
+		RunStatus:       status,
+	}, nil
+}
+
+// RetryOnlineDisk 人工重插盘后触发立即探测并尝试恢复该盘上线。
+func (m *Manager) RetryOnlineDisk(ctx context.Context, runID, diskUUID string) error {
+	m.mu.RLock()
+	ar, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("下载批次未在运行中: %s", runID)
+	}
+	ar.mu.Lock()
+	w, exists := ar.workers[diskUUID]
+	ar.mu.Unlock()
+	if !exists {
+		return fmt.Errorf("批次未绑定该磁盘: %s", diskUUID)
+	}
+	w.TriggerRetryOnline()
+	return nil
+}
+
+// RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING 并自动恢复运行。
+func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.RetryFailedResult, error) {
+	cnt, err := m.store.RequeueFailedItems(ctx, runID)
+	if err != nil {
+		return model.RetryFailedResult{}, err
+	}
+	if cnt > 0 {
+		_ = m.ResumeRun(ctx, runID)
+	}
+	return model.RetryFailedResult{RetriedCount: cnt}, nil
+}
+
+// ActiveRunsTelemetry 采样全部活跃下载批次实时遥测（供 TelemetryHub 每 500ms 广播）。
+func (m *Manager) ActiveRunsTelemetry() []model.ActiveRunTelemetry {
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for _, r := range m.activeRuns {
+		runs = append(runs, r)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(runs, func(i, j int) bool {
+		return runs[i].startedAt.After(runs[j].startedAt)
+	})
+
+	out := make([]model.ActiveRunTelemetry, 0, len(runs))
+	for _, r := range runs {
+		out = append(out, r.sampleTelemetry())
+	}
+	return out
+}
+
+// Shutdown 在服务收到 SIGINT/SIGTERM 时优雅暂停所有运行中的下载批次并刷新 SQLite 统计。
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for id, r := range m.activeRuns {
+		runs = append(runs, r)
+		delete(m.activeRuns, id)
+	}
+	m.mu.Unlock()
+
+	for _, r := range runs {
+		r.stopWorkers()
+		_ = m.store.SyncDownloadRunStats(context.Background(), r.runID, model.RunStatusPaused, "服务优雅停机已暂停，重启后可恢复", false)
+	}
+}
+
+func (m *Manager) buildCandidateDisks(ctx context.Context, diskUUIDs []string, overrideReserve int64) ([]scheduler.CandidateDisk, error) {
+	if len(diskUUIDs) == 0 {
+		return nil, fmt.Errorf("请至少选择一块在线 SSD")
+	}
+	views, err := m.diskMgr.ListRegisteredDisks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	viewMap := make(map[string]model.RegisteredDiskView, len(views))
+	for _, v := range views {
+		viewMap[v.DiskUUID] = v
+	}
+
+	candidates := make([]scheduler.CandidateDisk, 0, len(diskUUIDs))
+	seen := make(map[string]struct{})
+	for idx, du := range diskUUIDs {
+		if _, dup := seen[du]; dup {
+			continue
+		}
+		seen[du] = struct{}{}
+		v, ok := viewMap[du]
+		if !ok {
+			return nil, fmt.Errorf("未找到已注册磁盘: %s", du)
+		}
+		if !v.Online || !v.Enabled {
+			return nil, fmt.Errorf("磁盘 %s (%s) 未启用或离线: %s", v.Label, v.MountPoint, v.OfflineReason)
+		}
+		reserve := v.ReserveBytes
+		if overrideReserve > 0 {
+			reserve = overrideReserve
+		}
+		usable := v.FreeBytes - reserve
+		if usable < 0 {
+			usable = 0
+		}
+		candidates = append(candidates, scheduler.CandidateDisk{
+			DiskUUID:      v.DiskUUID,
+			Label:         v.Label,
+			MountPoint:    v.MountPoint,
+			DataRoot:      v.DataRoot,
+			FreeBytes:     v.FreeBytes,
+			ReserveBytes:  reserve,
+			UsableBytes:   usable,
+			PriorityOrder: idx,
+		})
+	}
+	return candidates, nil
+}
+
+func (m *Manager) startRunByID(ctx context.Context, runID string) error {
+	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		return err
+	}
+	runnableItems, err := m.store.GetRunnableItems(ctx, runID)
+	if err != nil {
+		return err
+	}
+
+	// 读取最新磁盘在线视图（支持换盘后新增可用盘）
+	regViews, _ := m.diskMgr.ListRegisteredDisks(ctx)
+	regMap := make(map[string]model.RegisteredDiskView, len(regViews))
+	for _, rv := range regViews {
+		regMap[rv.DiskUUID] = rv
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	ar := &activeRun{
+		mgr:               m,
+		runID:             detail.Run.RunID,
+		runName:           detail.Run.RunName,
+		disconnectWaitSec: detail.Run.DisconnectWaitSec,
+		totalItems:        detail.Run.TotalItems,
+		expectedBytes:     detail.Run.ExpectedBytes,
+		startedAt:         time.Now(),
+		status:            model.RunStatusRunning,
+		workers:           make(map[string]*DiskWorker),
+		workerOrder:       make([]string, 0, len(detail.Disks)),
+		unassignedQueue:   make([]model.DownloadRunItemView, 0),
+		runCtx:            runCtx,
+		cancelFunc:        cancel,
+	}
+	ar.completedItems.Store(detail.Run.CompletedItems)
+	ar.skippedEmptyItems.Store(detail.Run.SkippedEmptyItems)
+	ar.failedItems.Store(detail.Run.FailedItems)
+	ar.downloadedBytes.Store(detail.Run.DownloadedBytes)
+
+	itemsByDisk := make(map[string][]model.DownloadRunItemView)
+	for _, it := range runnableItems {
+		if it.AssignedDiskUUID == "" {
+			ar.unassignedQueue = append(ar.unassignedQueue, it)
+		} else {
+			itemsByDisk[it.AssignedDiskUUID] = append(itemsByDisk[it.AssignedDiskUUID], it)
+		}
+	}
+
+	tuning := m.runtimeCfg.Get().DownloadTuning
+	for _, d := range detail.Disks {
+		reserve := tuning.DefaultReserveBytes
+		conc := tuning.DefaultDiskConcurrency
+		if rv, ok := regMap[d.DiskUUID]; ok {
+			reserve = rv.ReserveBytes
+			conc = rv.MaxConcurrency
+			if rv.Online {
+				d.MountPoint = rv.MountPoint
+				d.DataRoot = rv.DataRoot
+				d.RuntimeState = model.DiskStateOnline
+			} else {
+				d.RuntimeState = model.DiskStateOffline
+			}
+		}
+		w := NewDiskWorker(ar, d, reserve, conc, itemsByDisk[d.DiskUUID])
+		ar.workers[d.DiskUUID] = w
+		ar.workerOrder = append(ar.workerOrder, d.DiskUUID)
+	}
+
+	// 将任何原盘离线但仍挂在它名下的条目和未分配条目尝试重新分配到在线盘
+	m.mu.Lock()
+	m.activeRuns[runID] = ar
+	m.mu.Unlock()
+
+	_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
+
+	// 若存在未分配项，先尝试挂入当前所有新插在线盘并分配
+	if len(ar.unassignedQueue) > 0 {
+		_ = m.attachNewDisksAndReassign(ctx, runID)
+	}
+
+	for _, du := range ar.workerOrder {
+		w := ar.workers[du]
+		ar.wg.Add(1)
+		go func(worker *DiskWorker) {
+			defer ar.wg.Done()
+			worker.Run(runCtx)
+		}(w)
+	}
+	ar.checkCompletion(ctx)
+	return nil
+}
+
+func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) error {
+	m.mu.RLock()
+	ar, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("批次未处于活跃状态: %s", runID)
+	}
+
+	regViews, err := m.diskMgr.ListRegisteredDisks(ctx)
+	if err != nil {
+		return err
+	}
+
+	ar.mu.Lock()
+	// 1. 尝试恢复已有离线盘或绑定新插在线盘
+	for _, rv := range regViews {
+		if !rv.Enabled || !rv.Online {
+			continue
+		}
+		if w, exists := ar.workers[rv.DiskUUID]; exists {
+			w.TriggerRetryOnline()
+			continue
+		}
+		// 将新发现的在线 SSD 绑定到当前批次
+		newDisk := model.DownloadRunDisk{
+			RunID:         runID,
+			DiskUUID:      rv.DiskUUID,
+			Label:         rv.Label,
+			MountPoint:    rv.MountPoint,
+			DataRoot:      rv.DataRoot,
+			PriorityOrder: len(ar.workerOrder),
+			RuntimeState:  model.DiskStateOnline,
+		}
+		_ = m.store.UpsertDownloadRunDisk(ctx, newDisk)
+		w := NewDiskWorker(ar, newDisk, rv.ReserveBytes, rv.MaxConcurrency, nil)
+		ar.workers[rv.DiskUUID] = w
+		ar.workerOrder = append(ar.workerOrder, rv.DiskUUID)
+		ar.wg.Add(1)
+		go func(worker *DiskWorker) {
+			defer ar.wg.Done()
+			worker.Run(ar.runCtx)
+		}(w)
+	}
+
+	pending := make([]model.DownloadRunItemView, len(ar.unassignedQueue))
+	copy(pending, ar.unassignedQueue)
+	ar.unassignedQueue = ar.unassignedQueue[:0]
+	ar.mu.Unlock()
+
+	if len(pending) > 0 {
+		ar.reassignItemsFromDisk(ctx, "", pending, "换盘恢复重分配")
+	}
+	return nil
+}
+
+func (ar *activeRun) stopWorkers() {
+	if ar.cancelFunc != nil {
+		ar.cancelFunc()
+	}
+	ar.wg.Wait()
+}
+
+// reassignItemsFromDisk 将掉线盘或满盘的未完成项按亲和性与剩余空间改派到其他健康盘；无盘可用时挂起 PAUSED_WAIT_DISK。
+func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID string, items []model.DownloadRunItemView, reason string) {
+	if len(items) == 0 {
+		ar.checkCompletion(ctx)
+		return
+	}
+
+	ar.mu.Lock()
+	// 构建当前所有 ONLINE 盘的实时可用容量快照
+	quotas := make([]scheduler.RuntimeDiskQuota, 0, len(ar.workerOrder))
+	quotaFree := make(map[string]int64)
+	for _, du := range ar.workerOrder {
+		if du == fromDiskUUID {
+			continue
+		}
+		w := ar.workers[du]
+		st, mp, _, _ := w.StateSnapshot()
+		if st != model.DiskStateOnline {
+			continue
+		}
+		sp, err := disk.GetDiskSpace(mp)
+		if err != nil {
+			continue
+		}
+		usable := sp.FreeBytes - w.reserveBytes
+		if usable < 0 {
+			usable = 0
+		}
+		quotaFree[du] = usable
+		quotas = append(quotas, scheduler.RuntimeDiskQuota{
+			DiskUUID:      du,
+			PriorityOrder: w.priority,
+			UsableBytes:   usable,
+			PendingItems:  w.PendingCount(),
+		})
+	}
+
+	var leftover []model.DownloadRunItemView
+	for _, it := range items {
+		// 实时同步亲和标记与剩余额度
+		for i := range quotas {
+			quotas[i].UsableBytes = quotaFree[quotas[i].DiskUUID]
+			quotas[i].HasTaskGroup = ar.workers[quotas[i].DiskUUID].HasTaskGroup(it.TaskGroup)
+		}
+		targetUUID, ok := scheduler.PickReassignDisk(quotas, fromDiskUUID, it.ExpectedBytes)
+		if !ok {
+			it.AssignedDiskUUID = ""
+			it.Status = model.ItemStatusPending
+			leftover = append(leftover, it)
+			_ = ar.mgr.store.UpdateDownloadRunItemStatus(
+				ctx, it.ID, model.ItemStatusPending, "", it.LocalRelPath,
+				0, 0, it.RetryCount, it.ReassignCount, reason,
+			)
+			continue
+		}
+
+		it.AssignedDiskUUID = targetUUID
+		it.ReassignCount++
+		it.Status = model.ItemStatusPending
+		if quotaFree[targetUUID] >= it.ExpectedBytes {
+			quotaFree[targetUUID] -= it.ExpectedBytes
+		} else {
+			quotaFree[targetUUID] = 0
+		}
+		_ = ar.mgr.store.UpdateDownloadRunItemStatus(
+			ctx, it.ID, model.ItemStatusPending, targetUUID, it.LocalRelPath,
+			0, 0, it.RetryCount, it.ReassignCount, "",
+		)
+		ar.workers[targetUUID].Enqueue(it)
+	}
+
+	if len(leftover) > 0 {
+		ar.unassignedQueue = append(ar.unassignedQueue, leftover...)
+		ar.status = model.RunStatusPausedWaitDisk
+		ar.lastError = fmt.Sprintf("无可用健康/足够容量 SSD，%d 条记录挂起等待插入新盘 (%s)", len(leftover), reason)
+		_ = ar.mgr.store.SyncDownloadRunStats(ctx, ar.runID, model.RunStatusPausedWaitDisk, ar.lastError, false)
+	} else {
+		ar.status = model.RunStatusRunning
+		ar.lastError = ""
+		_ = ar.mgr.store.SyncDownloadRunStats(ctx, ar.runID, model.RunStatusRunning, "", false)
+	}
+	ar.mu.Unlock()
+}
+
+func (ar *activeRun) checkCompletion(ctx context.Context) {
+	ar.mu.Lock()
+	if len(ar.unassignedQueue) > 0 {
+		ar.mu.Unlock()
+		return
+	}
+	for _, du := range ar.workerOrder {
+		w := ar.workers[du]
+		st, _, _, _ := w.StateSnapshot()
+		if w.PendingCount() > 0 || st == model.DiskStateWaitingReconnect {
+			ar.mu.Unlock()
+			return
+		}
+	}
+
+	finalStatus := model.RunStatusCompleted
+	if ar.failedItems.Load() > 0 {
+		finalStatus = model.RunStatusPartialFailed
+	}
+	ar.status = finalStatus
+	cancel := ar.cancelFunc
+	ar.mu.Unlock()
+
+	_ = ar.mgr.store.SyncDownloadRunStats(context.Background(), ar.runID, finalStatus, "", true)
+	ar.mgr.mu.Lock()
+	delete(ar.mgr.activeRuns, ar.runID)
+	ar.mgr.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
+	ar.mu.Lock()
+	status := ar.status
+	order := append([]string(nil), ar.workerOrder...)
+	workers := make([]*DiskWorker, 0, len(order))
+	for _, du := range order {
+		workers = append(workers, ar.workers[du])
+	}
+	ar.mu.Unlock()
+
+	diskTels := make([]model.DiskTelemetry, 0, len(workers))
+	var totalSpeed float64
+	for _, w := range workers {
+		dt := w.SampleTelemetry()
+		totalSpeed += dt.SpeedMBps
+		diskTels = append(diskTels, dt)
+	}
+
+	dlBytes := ar.downloadedBytes.Load()
+	elapsedSec := time.Since(ar.startedAt).Seconds()
+	var avgSpeed float64
+	if elapsedSec > 0.2 && dlBytes > 0 {
+		avgSpeed = float64(dlBytes) / (1024.0 * 1024.0) / elapsedSec
+	}
+
+	var etaSec int64 = -1
+	speedForETA := totalSpeed
+	if speedForETA <= 0.1 {
+		speedForETA = avgSpeed
+	}
+	if speedForETA > 0.1 && ar.expectedBytes > dlBytes {
+		remMB := float64(ar.expectedBytes-dlBytes) / (1024.0 * 1024.0)
+		etaSec = int64(remMB / speedForETA)
+	}
+
+	return model.ActiveRunTelemetry{
+		RunID:             ar.runID,
+		RunName:           ar.runName,
+		Status:            status,
+		TotalSpeedMBps:    totalSpeed,
+		AvgSpeedMBps:      avgSpeed,
+		TotalItems:        ar.totalItems,
+		CompletedItems:    ar.completedItems.Load(),
+		SkippedEmptyItems: ar.skippedEmptyItems.Load(),
+		FailedItems:       ar.failedItems.Load(),
+		ExpectedBytes:     ar.expectedBytes,
+		DownloadedBytes:   dlBytes,
+		ETASeconds:        etaSec,
+		Disks:             diskTels,
+	}
+}

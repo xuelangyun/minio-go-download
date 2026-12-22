@@ -1,0 +1,290 @@
+import React from 'react';
+import {
+  Button,
+  Card,
+  Col,
+  Empty,
+  Popconfirm,
+  Row,
+  Select,
+  Space,
+  Statistic,
+  message,
+} from 'antd';
+import {
+  PauseCircleOutlined,
+  PlayCircleOutlined,
+  ReloadOutlined,
+  StopOutlined,
+} from '@ant-design/icons';
+import {
+  cancelDownloadRun,
+  fetchDownloadRunDetail,
+  fetchDownloadRuns,
+  forceFailoverDisk,
+  pauseDownloadRun,
+  resumeDownloadRun,
+  retryOnlineDisk,
+} from '../../api/downloadApi';
+import type { DownloadRunDetail, DownloadRunSummary } from '../../types/download';
+import { useAppStore } from '../../stores/appStore';
+import { useTelemetryStore } from '../../stores/telemetryStore';
+import { BytesText } from '../../components/BytesText';
+import { DurationText } from '../../components/DurationText';
+import { StatusTag } from '../../components/StatusTag';
+import { DisconnectAlertBanner } from './DisconnectAlertBanner';
+import { SpeedTrendChart } from './SpeedTrendChart';
+import { DiskStatusCard } from './DiskStatusCard';
+import { RunItemsTable } from './RunItemsTable';
+
+/** 页面 3：多盘下载实时监控大屏 */
+export const DownloadsPage: React.FC = () => {
+  const selectedRunId = useAppStore((s) => s.selectedRunId);
+  const openDownloadRun = useAppStore((s) => s.openDownloadRun);
+
+  const [runs, setRuns] = React.useState<DownloadRunSummary[]>([]);
+  const [detail, setDetail] = React.useState<DownloadRunDetail | null>(null);
+  const [loadingRuns, setLoadingRuns] = React.useState(false);
+
+  const activeRunId = selectedRunId || runs[0]?.run_id || '';
+  const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
+  const history = useTelemetryStore((s) => (activeRunId ? s.historyByRun[activeRunId] ?? [] : []));
+
+  const loadRuns = React.useCallback(async () => {
+    setLoadingRuns(true);
+    try {
+      const res = await fetchDownloadRuns(1, 50);
+      setRuns(res.items);
+      if (!selectedRunId && res.items.length > 0) {
+        openDownloadRun(res.items[0].run_id);
+      }
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '加载下载批次失败');
+    } finally {
+      setLoadingRuns(false);
+    }
+  }, [selectedRunId, openDownloadRun]);
+
+  const loadDetail = React.useCallback(async () => {
+    if (!activeRunId) {
+      setDetail(null);
+      return;
+    }
+    try {
+      const d = await fetchDownloadRunDetail(activeRunId);
+      setDetail(d);
+    } catch {
+      // 忽略瞬时刷新错误
+    }
+  }, [activeRunId]);
+
+  React.useEffect(() => {
+    void loadRuns();
+  }, [loadRuns]);
+
+  React.useEffect(() => {
+    void loadDetail();
+  }, [loadDetail]);
+
+  const curStatus = liveRun?.status ?? detail?.run.status ?? '';
+  const totalSpeed = liveRun?.total_speed_mbps ?? 0;
+  const completedItems = liveRun?.completed_items ?? detail?.run.completed_items ?? 0;
+  const skippedEmpty = liveRun?.skipped_empty_items ?? detail?.run.skipped_empty_items ?? 0;
+  const failedItems = liveRun?.failed_items ?? detail?.run.failed_items ?? 0;
+  const totalItems = liveRun?.total_items ?? detail?.run.total_items ?? 0;
+  const downloadedBytes = liveRun?.downloaded_bytes ?? detail?.run.downloaded_bytes ?? 0;
+  const expectedBytes = liveRun?.expected_bytes ?? detail?.run.expected_bytes ?? 0;
+  const etaSec = liveRun?.eta_seconds ?? -1;
+
+  const handlePause = async () => {
+    if (!activeRunId) return;
+    try {
+      await pauseDownloadRun(activeRunId);
+      message.info('已暂停下载批次');
+      await loadDetail();
+      await loadRuns();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '暂停失败');
+    }
+  };
+
+  const handleResume = async () => {
+    if (!activeRunId) return;
+    try {
+      await resumeDownloadRun(activeRunId);
+      message.success('已触发恢复/重分配');
+      await loadDetail();
+      await loadRuns();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '恢复失败');
+    }
+  };
+
+  const handleCancel = async () => {
+    if (!activeRunId) return;
+    try {
+      await cancelDownloadRun(activeRunId);
+      message.warning('已取消批次并清理 .staging 暂存残片');
+      await loadDetail();
+      await loadRuns();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '取消失败');
+    }
+  };
+
+  const handleForceFailover = async (diskUuid: string) => {
+    if (!activeRunId) return;
+    try {
+      await forceFailoverDisk(activeRunId, diskUuid);
+      message.info('已触发立即切盘改派');
+      await loadDetail();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '切盘失败');
+    }
+  };
+
+  const handleRetryOnline = async (diskUuid: string) => {
+    if (!activeRunId) return;
+    try {
+      await retryOnlineDisk(activeRunId, diskUuid);
+      message.info('已触发重插磁盘探测');
+      await loadDetail();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '探测失败');
+    }
+  };
+
+  return (
+    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+      <DisconnectAlertBanner
+        run={liveRun}
+        onForceFailover={(du) => void handleForceFailover(du)}
+        onResumeRun={() => void handleResume()}
+      />
+
+      <Card
+        size="small"
+        title={
+          <Space>
+            <span>下载批次选择：</span>
+            <Select
+              style={{ width: 340 }}
+              placeholder="暂无下载批次"
+              value={activeRunId || undefined}
+              options={runs.map((r) => ({
+                label: `${r.run_name} (${r.status})`,
+                value: r.run_id,
+              }))}
+              onChange={(id) => openDownloadRun(id)}
+            />
+            {curStatus ? <StatusTag status={curStatus} /> : null}
+          </Space>
+        }
+        extra={
+          <Space>
+            {curStatus === 'RUNNING' ? (
+              <Button icon={<PauseCircleOutlined />} onClick={() => void handlePause()}>
+                暂停
+              </Button>
+            ) : null}
+            {curStatus === 'PAUSED' || curStatus === 'PAUSED_WAIT_DISK' ? (
+              <Button type="primary" icon={<PlayCircleOutlined />} onClick={() => void handleResume()}>
+                {curStatus === 'PAUSED_WAIT_DISK' ? '恢复并重分配' : '恢复运行'}
+              </Button>
+            ) : null}
+            {curStatus === 'RUNNING' || curStatus === 'PAUSED' || curStatus === 'PAUSED_WAIT_DISK' ? (
+              <Popconfirm title="确认取消当前下载批次并清理 .staging 残片？" onConfirm={() => void handleCancel()}>
+                <Button danger icon={<StopOutlined />}>
+                  取消批次
+                </Button>
+              </Popconfirm>
+            ) : null}
+            <Button
+              icon={<ReloadOutlined />}
+              loading={loadingRuns}
+              onClick={() => {
+                void loadRuns();
+                void loadDetail();
+              }}
+            >
+              刷新
+            </Button>
+          </Space>
+        }
+      >
+        {!detail ? (
+          <Empty description="暂无下载批次，请先在「数据集清单库」选择一个清单发起下载批次" />
+        ) : (
+          <Row gutter={[16, 12]}>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="当前总瞬时速率 (目标 400 MB/s)"
+                value={totalSpeed.toFixed(1)}
+                suffix="MB/s"
+                valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="完成 / 总条数"
+                value={`${completedItems} / ${totalItems}`}
+                suffix={
+                  <span style={{ fontSize: 12, color: '#8c8c8c' }}>
+                    (空跳过 {skippedEmpty} / 失败 {failedItems})
+                  </span>
+                }
+                valueStyle={{ fontVariantNumeric: 'tabular-nums' }}
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="已写 / 预估字节"
+                formatter={() => (
+                  <span>
+                    <BytesText bytes={downloadedBytes} /> / <BytesText bytes={expectedBytes} />
+                  </span>
+                )}
+              />
+            </Col>
+            <Col xs={12} md={6}>
+              <Statistic
+                title="预计剩余时间 (ETA)"
+                formatter={() => <DurationText seconds={etaSec} />}
+              />
+            </Col>
+          </Row>
+        )}
+      </Card>
+
+      {detail ? (
+        <>
+          <SpeedTrendChart history={history} disks={liveRun?.disks ?? []} />
+
+          <Row gutter={[12, 12]}>
+            {detail.disks.map((d) => (
+              <Col key={d.disk_uuid} xs={24} md={12} lg={8}>
+                <DiskStatusCard
+                  runId={detail.run.run_id}
+                  fallbackDisk={d}
+                  onForceFailover={(du) => void handleForceFailover(du)}
+                  onRetryOnline={(du) => void handleRetryOnline(du)}
+                />
+              </Col>
+            ))}
+          </Row>
+
+          <Card size="small" title="Episode 下载执行明细">
+            <RunItemsTable
+              runId={detail.run.run_id}
+              disks={detail.disks}
+              onRetried={() => {
+                void loadDetail();
+                void loadRuns();
+              }}
+            />
+          </Card>
+        </>
+      ) : null}
+    </Space>
+  );
+};

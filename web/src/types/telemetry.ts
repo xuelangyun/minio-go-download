@@ -1,0 +1,71 @@
+import type { CheckJobSummary } from './checker';
+
+/** 单盘实时运行态遥测 */
+export interface DiskTelemetry {
+  /** 磁盘 UUID */
+  disk_uuid: string;
+  /** 磁盘备注名 */
+  label: string;
+  /** 挂载点 */
+  mount_point: string;
+  /** 运行状态枚举 */
+  runtime_state: string;
+  /** 瞬时写入速率（MB/s） */
+  speed_mbps: number;
+  /** 实时剩余空间字节 */
+  free_bytes: number;
+  /** 安全预留空间字节 */
+  reserve_bytes: number;
+  /** 本批次累计已写字节 */
+  written_bytes: number;
+  /** 归属总条数 */
+  assigned_items: number;
+  /** 已完成条数 */
+  completed_items: number;
+  /** 当前活跃并发写文件数 */
+  active_files: number;
+  /** WAITING_RECONNECT 剩余等待秒数（-1 无限等待） */
+  reconnect_remain_sec: number;
+  /** 最近错误 */
+  last_error: string;
+}
+
+/** 活跃下载批次实时摘要 */
+export interface ActiveRunTelemetry {
+  /** 批次 ID */
+  run_id: string;
+  /** 批次名称 */
+  run_name: string;
+  /** 批次状态 */
+  status: string;
+  /** 所有盘总瞬时速率（MB/s） */
+  total_speed_mbps: number;
+  /** 平均速率（MB/s） */
+  avg_speed_mbps: number;
+  /** 总条数 */
+  total_items: number;
+  /** 已完成条数 */
+  completed_items: number;
+  /** 空目录跳过条数 */
+  skipped_empty_items: number;
+  /** 失败条数 */
+  failed_items: number;
+  /** 预估总字节 */
+  expected_bytes: number;
+  /** 已下载字节 */
+  downloaded_bytes: number;
+  /** 预计剩余秒数（-1 未知） */
+  eta_seconds: number;
+  /** 各盘实时遥测 */
+  disks: DiskTelemetry[];
+}
+
+/** 500ms SSE 实时遥测顶层帧 */
+export interface TelemetryFrame {
+  /** 服务器毫秒时间戳 */
+  timestamp_ms: number;
+  /** 当前活跃下载批次 */
+  active_runs: ActiveRunTelemetry[];
+  /** 当前活跃 PG 核查任务 */
+  active_check: CheckJobSummary | null;
+}

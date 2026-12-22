@@ -1,0 +1,31 @@
+# MinIO 数据核查与多盘高速下载系统默认配置
+server:
+  host: "0.0.0.0"
+  port: 8080
+  data_dir: "."
+
+pg:
+  host: "10.20.100.10"
+  port: 5432
+  database: "minio_event"
+  user: "postgres"
+  password: "postgres@123"
+  ssl_mode: "disable"
+  max_conns: 10
+
+minio:
+  endpoint: "10.20.100.10:9000"
+  access_key: "minioadmin"
+  secret_key: "minioadmin@123"
+  use_ssl: false
+  region: ""
+
+download_tuning:
+  default_reserve_bytes: 5368709120
+  default_disk_concurrency: 3
+  default_disconnect_wait_sec: 30
+  enable_multi_range: false
+  multi_range_threshold_bytes: 67108864
+  multi_range_parts: 2
+  write_buffer_bytes: 4194304
+  max_retries: 3

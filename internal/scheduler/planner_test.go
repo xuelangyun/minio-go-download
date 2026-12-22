@@ -1,0 +1,58 @@
+package scheduler
+
+import (
+	"testing"
+
+	"minio-downloader/internal/model"
+)
+
+func TestBuildAffinityPlanWholeGroupAndOverflow(t *testing.T) {
+	items := []model.ManifestItem{
+		// Group A: 600 bytes (300 + 300) -> 完整落盘
+		{ID: 1, EpisodeID: "a1", TaskGroup: "group_a", ExpectedSize: 300},
+		{ID: 2, EpisodeID: "a2", TaskGroup: "group_a", ExpectedSize: 300},
+		// Group B: 900 bytes (500 + 400) -> 单盘最大 700 装不下整组，应按完整 episode 溢出到两块盘
+		{ID: 3, EpisodeID: "b1", TaskGroup: "group_b", ExpectedSize: 500},
+		{ID: 4, EpisodeID: "b2", TaskGroup: "group_b", ExpectedSize: 400},
+	}
+
+	candidates := []CandidateDisk{
+		{DiskUUID: "disk-1", Label: "SSD-1", UsableBytes: 700, PriorityOrder: 0},
+		{DiskUUID: "disk-2", Label: "SSD-2", UsableBytes: 700, PriorityOrder: 1},
+		{DiskUUID: "disk-3", Label: "SSD-3", UsableBytes: 700, PriorityOrder: 2},
+	}
+
+	out := BuildAffinityPlan("man_1", items, candidates)
+	if out.Preview.UnassignedItems != 0 {
+		t.Fatalf("空间充足不应出现未分配项，实际=%d", out.Preview.UnassignedItems)
+	}
+
+	// 验证 group_a 两条落在同一块盘
+	diskA1 := out.Assignments[0].AssignedDiskUUID
+	diskA2 := out.Assignments[1].AssignedDiskUUID
+	if diskA1 == "" || diskA1 != diskA2 {
+		t.Fatalf("group_a 应整组落在同一块盘: a1=%s a2=%s", diskA1, diskA2)
+	}
+
+	// 验证 group_b 完整分配且被标记拆分
+	if out.Assignments[2].AssignedDiskUUID == "" || out.Assignments[3].AssignedDiskUUID == "" {
+		t.Fatalf("group_b 溢出条目未完成分配: %+v", out.Assignments)
+	}
+	if out.Preview.SingleDiskGroupRate != 0.5 {
+		t.Fatalf("期望整组同盘率 0.5，实际=%.2f", out.Preview.SingleDiskGroupRate)
+	}
+}
+
+func TestBuildAffinityPlanInsufficientCapacity(t *testing.T) {
+	items := []model.ManifestItem{
+		{ID: 1, EpisodeID: "e1", TaskGroup: "g1", ExpectedSize: 600},
+		{ID: 2, EpisodeID: "e2", TaskGroup: "g1", ExpectedSize: 600},
+	}
+	candidates := []CandidateDisk{
+		{DiskUUID: "disk-1", Label: "SSD-1", UsableBytes: 700},
+	}
+	out := BuildAffinityPlan("man_2", items, candidates)
+	if out.Preview.UnassignedItems != 1 || out.Preview.UnassignedBytes != 600 {
+		t.Fatalf("缺口计算异常: items=%d bytes=%d", out.Preview.UnassignedItems, out.Preview.UnassignedBytes)
+	}
+}
