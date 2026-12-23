@@ -1,12 +1,70 @@
+:root {
+  color-scheme: light;
+  --surface-canvas: #f5f7fa;
+  --surface-elevated: #ffffff;
+  --surface-muted: #fafafa;
+  --surface-hover: #e6f4ff;
+  --surface-active: #e6f4ff;
+  --border-subtle: #f0f0f0;
+  --border-strong: #d9d9d9;
+  --border-active: #91caff;
+  --text-primary: rgba(0, 0, 0, 0.88);
+  --text-secondary: #595959;
+  --focus-ring: #1677ff;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --surface-canvas: #0f1419;
+  --surface-elevated: #141414;
+  --surface-muted: #1f1f1f;
+  --surface-hover: rgba(22, 119, 255, 0.22);
+  --surface-active: rgba(22, 119, 255, 0.26);
+  --border-subtle: #303030;
+  --border-strong: #424242;
+  --border-active: #1668dc;
+  --text-primary: rgba(255, 255, 255, 0.88);
+  --text-secondary: rgba(255, 255, 255, 0.65);
+  --focus-ring: #69b1ff;
+}
+
 html,
 body,
 #root {
   height: 100%;
   margin: 0;
   padding: 0;
-  background: #f5f7fa;
+  background: var(--surface-canvas);
+  color: var(--text-primary);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
     'Microsoft YaHei', sans-serif;
+}
+
+/* 键盘焦点可见性（确保与相邻背景满足高对比度要求） */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* 跳过导航直达主内容（仅键盘聚焦时显现） */
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 1200;
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #1677ff;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-200%);
+  transition: transform 0.15s ease;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
 }
 
 .tabular-nums {
@@ -29,11 +87,88 @@ body,
   overflow: hidden;
 }
 
+.app-header {
+  background: var(--surface-elevated);
+  padding: 0 18px;
+  height: 52px;
+  line-height: 52px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.app-header-title {
+  margin: 0;
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 1.4;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.app-content-main {
+  padding: 14px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.sidebar-card {
+  background: var(--surface-elevated);
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  padding: 10px;
+}
+
+.sidebar-item-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  width: 100%;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font: inherit;
+}
+
+.sidebar-col-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  width: 100%;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.sidebar-col-btn:hover {
+  background: var(--surface-hover);
+}
+
 .virtual-table-wrap {
-  border: 1px solid #e8e8e8;
+  border: 1px solid var(--border-strong);
   border-radius: 6px;
   overflow: auto;
-  background: #fff;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  background: var(--surface-elevated);
 }
 
 .virtual-table-header {
@@ -41,22 +176,22 @@ body,
   top: 0;
   z-index: 2;
   display: flex;
-  background: #fafafa;
-  border-bottom: 1px solid #e8e8e8;
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border-strong);
   font-weight: 600;
   font-size: 12px;
-  color: #333;
+  color: var(--text-primary);
 }
 
 .virtual-table-row {
   display: flex;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--border-subtle);
   font-size: 12px;
   align-items: center;
 }
 
 .virtual-table-row:hover {
-  background: #e6f4ff;
+  background: var(--surface-hover);
 }
 
 .virtual-table-cell {
@@ -66,4 +201,16 @@ body,
   white-space: nowrap;
   flex-shrink: 0;
   box-sizing: border-box;
+}
+
+/* 尊重操作系统减弱动效偏好（Modern Web Guidance Accessibility） */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

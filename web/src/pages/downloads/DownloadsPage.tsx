@@ -33,7 +33,6 @@ import { BytesText } from '../../components/BytesText';
 import { DurationText } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
-import { SpeedTrendChart } from './SpeedTrendChart';
 import { DiskStatusCard } from './DiskStatusCard';
 import { RunItemsTable } from './RunItemsTable';
 
@@ -48,7 +47,6 @@ export const DownloadsPage: React.FC = () => {
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
-  const history = useTelemetryStore((s) => (activeRunId ? s.historyByRun[activeRunId] ?? [] : []));
 
   const loadRuns = React.useCallback(async () => {
     setLoadingRuns(true);
@@ -85,6 +83,21 @@ export const DownloadsPage: React.FC = () => {
   React.useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
+
+  // 批次刚完成或退出 SSE 活跃列表时，自动重拉持久化详情与列表，避免状态停留在旧的 RUNNING
+  const prevLiveRunIdRef = React.useRef<string>('');
+  React.useEffect(() => {
+    const wasActiveSameRun = prevLiveRunIdRef.current !== '' && prevLiveRunIdRef.current === activeRunId;
+    if (liveRun) {
+      prevLiveRunIdRef.current = liveRun.run_id;
+    } else if (wasActiveSameRun) {
+      prevLiveRunIdRef.current = '';
+      void loadDetail();
+      void loadRuns();
+    } else {
+      prevLiveRunIdRef.current = '';
+    }
+  }, [activeRunId, liveRun, loadDetail, loadRuns]);
 
   const curStatus = liveRun?.status ?? detail?.run.status ?? '';
   const totalSpeed = liveRun?.total_speed_mbps ?? 0;
@@ -225,7 +238,7 @@ export const DownloadsPage: React.FC = () => {
                 valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
               />
               {avgSpeed > 0 ? (
-                <div style={{ fontSize: 12, color: '#8c8c8c', marginTop: 2 }} className="tabular-nums">
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }} className="tabular-nums">
                   本次会话均速：{avgSpeed.toFixed(1)} MB/s
                 </div>
               ) : null}
@@ -235,7 +248,7 @@ export const DownloadsPage: React.FC = () => {
                 title="完成 / 总条数"
                 value={`${completedItems} / ${totalItems}`}
                 suffix={
-                  <span style={{ fontSize: 12, color: '#8c8c8c' }}>
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     (空跳过 {skippedEmpty} / 失败 {failedItems})
                   </span>
                 }
@@ -264,8 +277,6 @@ export const DownloadsPage: React.FC = () => {
 
       {detail ? (
         <>
-          <SpeedTrendChart history={history} disks={liveRun?.disks ?? []} />
-
           <Row gutter={[12, 12]}>
             {detail.disks.map((d) => (
               <Col key={d.disk_uuid} xs={24} md={12} lg={8}>

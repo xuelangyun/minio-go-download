@@ -68,7 +68,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
           <span className="tabular-nums" style={{ fontSize: 22, fontWeight: 700, color: '#1677ff' }}>
             {speed.toFixed(1)} <span style={{ fontSize: 12, fontWeight: 400 }}>MB/s</span>
           </span>
-          <span className="tabular-nums" style={{ fontSize: 12, color: '#595959' }}>
+          <span className="tabular-nums" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
             并发流：{activeFiles} 路
           </span>
         </div>
@@ -85,7 +85,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
         </div>
 
         {freeBytes > 0 ? (
-          <div style={{ fontSize: 12, color: lowFreeWarn ? '#d46b08' : '#8c8c8c' }} className="tabular-nums">
+          <div style={{ fontSize: 12, color: lowFreeWarn ? '#fa8c16' : 'var(--text-secondary)' }} className="tabular-nums">
             实时剩余：<BytesText bytes={freeBytes} />（安全预留 <BytesText bytes={reserveBytes} />）
           </div>
         ) : null}

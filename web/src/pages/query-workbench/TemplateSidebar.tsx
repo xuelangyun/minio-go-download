@@ -48,33 +48,24 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, height: '100%' }}>
-      <div
-        style={{
-          background: '#fff',
-          borderRadius: 8,
-          border: '1px solid #f0f0f0',
-          padding: 10,
-        }}
-      >
+      <div className="sidebar-card">
         <div style={{ fontWeight: 600, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-          <FileTextOutlined />
+          <FileTextOutlined aria-hidden="true" />
           <span>SQL 模板库</span>
         </div>
         <List
           size="small"
           dataSource={templates}
-          style={{ maxHeight: 240, overflowY: 'auto' }}
+          style={{ maxHeight: 240, overflowY: 'auto', overscrollBehavior: 'contain' }}
           renderItem={(tpl) => {
             const active = tpl.template_id === selectedTemplateId;
             return (
               <List.Item
-                onClick={() => onSelectTemplate(tpl)}
                 style={{
-                  cursor: 'pointer',
                   padding: '6px 8px',
                   borderRadius: 6,
-                  background: active ? '#e6f4ff' : undefined,
-                  border: active ? '1px solid #91caff' : '1px solid transparent',
+                  background: active ? 'var(--surface-active)' : undefined,
+                  border: active ? '1px solid var(--border-active)' : '1px solid transparent',
                   marginBottom: 4,
                 }}
                 actions={
@@ -94,6 +85,7 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
                             type="text"
                             danger
                             size="small"
+                            aria-label={`删除自定义模板 ${tpl.name}`}
                             icon={<DeleteOutlined />}
                             onClick={(e) => e.stopPropagation()}
                           />
@@ -101,14 +93,17 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
                       ]
                 }
               >
-                <div style={{ minWidth: 0, width: '100%' }}>
-                  <Space size={4} style={{ width: '100%', justifyContent: 'space-between' }}>
-                    <Typography.Text ellipsis strong={active} style={{ fontSize: 12, maxWidth: 165 }}>
-                      {tpl.name}
-                    </Typography.Text>
-                    {tpl.is_builtin ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>内置</Tag> : null}
-                  </Space>
-                </div>
+                <button
+                  type="button"
+                  className="sidebar-item-btn"
+                  aria-current={active ? 'true' : undefined}
+                  onClick={() => onSelectTemplate(tpl)}
+                >
+                  <Typography.Text ellipsis strong={active} style={{ fontSize: 12, maxWidth: 165 }}>
+                    {tpl.name}
+                  </Typography.Text>
+                  {tpl.is_builtin ? <Tag color="blue" style={{ margin: 0, fontSize: 10 }}>内置</Tag> : null}
+                </button>
               </List.Item>
             );
           }}
@@ -116,11 +111,8 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
       </div>
 
       <div
+        className="sidebar-card"
         style={{
-          background: '#fff',
-          borderRadius: 8,
-          border: '1px solid #f0f0f0',
-          padding: 10,
           flex: 1,
           minHeight: 240,
           display: 'flex',
@@ -136,13 +128,14 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
           }}
         >
           <Space size={6}>
-            <DatabaseOutlined />
+            <DatabaseOutlined aria-hidden="true" />
             <span style={{ fontWeight: 600 }}>PG 表与字段</span>
           </Space>
           <Tooltip title="刷新表元数据">
             <Button
               size="small"
               type="text"
+              aria-label="刷新 PG 表元数据"
               icon={<ReloadOutlined spin={loadingTables} />}
               onClick={onRefreshTables}
             />
@@ -151,6 +144,7 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
 
         <Input
           size="small"
+          aria-label="筛选 PG 表名或字段名"
           placeholder="筛选表名或字段名..."
           allowClear
           value={tableFilter}
@@ -158,7 +152,7 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
           style={{ marginBottom: 8 }}
         />
 
-        <div style={{ flex: 1, overflowY: 'auto' }}>
+        <div style={{ flex: 1, overflowY: 'auto', overscrollBehavior: 'contain' }}>
           <Collapse
             size="small"
             ghost
@@ -166,40 +160,38 @@ export const TemplateSidebar: React.FC<TemplateSidebarProps> = ({
               key: tbl.name,
               label: (
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 4 }}>
-                  <Typography.Text
-                    ellipsis
-                    style={{ fontSize: 12, maxWidth: 145 }}
+                  <button
+                    type="button"
+                    className="sidebar-item-btn"
+                    style={{ width: 'auto', maxWidth: 145 }}
+                    title={`点击插入表名 public.${tbl.name}`}
                     onClick={(e) => {
                       e.stopPropagation();
                       onInsertToken(`public.${tbl.name}`);
                     }}
                   >
-                    {tbl.name}
-                  </Typography.Text>
+                    <Typography.Text ellipsis style={{ fontSize: 12, maxWidth: 145 }}>
+                      {tbl.name}
+                    </Typography.Text>
+                  </button>
                   <Typography.Text type="secondary" className="tabular-nums" style={{ fontSize: 11 }}>
                     ~{tbl.estimated_rows.toLocaleString()}
                   </Typography.Text>
                 </div>
               ),
               children: (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3, paddingLeft: 6 }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 2, paddingLeft: 6 }}>
                   {tbl.columns.map((col) => (
-                    <div
+                    <button
+                      type="button"
                       key={col.name}
+                      className="sidebar-col-btn"
                       onClick={() => onInsertToken(col.name)}
-                      style={{
-                        cursor: 'pointer',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 11,
-                        padding: '2px 4px',
-                        borderRadius: 4,
-                      }}
-                      title="点击插入字段名"
+                      title={`点击插入字段 ${col.name}`}
                     >
                       <span>{col.name}</span>
-                      <span style={{ color: '#8c8c8c' }}>{col.data_type}</span>
-                    </div>
+                      <span style={{ color: 'var(--text-secondary)' }}>{col.data_type}</span>
+                    </button>
                   ))}
                 </div>
               ),

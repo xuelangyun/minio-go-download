@@ -49,13 +49,14 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
     const vals = await form.validateFields();
     setSubmitting(true);
     try {
+      const mountPoint = (vals.mount_point ?? '').trim();
       await registerDisk({
-        mount_point: vals.mount_point.trim(),
-        label: vals.label.trim() || vals.mount_point.trim(),
-        data_subdir: vals.data_subdir.trim() || 'minio_data',
+        mount_point: mountPoint,
+        label: (vals.label ?? '').trim() || mountPoint,
+        data_subdir: (vals.data_subdir ?? '').trim() || 'minio_data',
         reserve_bytes: Math.round((vals.reserve_gb ?? 5) * GB_BYTES),
         max_concurrency: vals.max_concurrency ?? 3,
-        enabled: vals.enabled,
+        enabled: Boolean(vals.enabled),
         force_overwrite_identity: false,
       });
       message.success('手动目录已注册并写入身份文件');

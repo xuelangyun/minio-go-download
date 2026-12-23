@@ -50,7 +50,6 @@ web/src/
     ├── downloads/                     # 页面 3：多盘下载实时监控大屏
     │   ├── DownloadsPage.tsx
     │   ├── DisconnectAlertBanner.tsx  # 掉盘等待倒计时/无可用盘挂起顶部高亮告警条
-    │   ├── SpeedTrendChart.tsx        # ECharts 实时总速率与单盘速率折线（最近 60 秒）
     │   ├── DiskStatusCard.tsx         # 单盘速率、剩余水位、在线状态、立即切盘/重连按钮
     │   └── RunItemsTable.tsx          # 分页/筛选明细（支持查看错误原因与重试失败）
     ├── disks/                         # 页面 4：跨平台磁盘管理与测速
@@ -90,7 +89,6 @@ web/src/
   - 当任一绑定 SSD 处于 `WAITING_RECONNECT` 时，醒目显示盘名、剩余等待倒计时秒数，并提供「立即切到下一块盘」按钮；
   - 当批次处于 `PAUSED_WAIT_DISK` 时，红色常驻提示插入新 SSD 后点击「恢复并重分配」。
 - **概览 KPI 区**：当前总瞬时速率（`MB/s`，带 `400 MB/s` 目标刻度参考）、已完成 / 总条数（另注空目录跳过数、失败数）、已写字节 / 预估字节、预计剩余时间 ETA。
-- **实时速率曲线**：保留最近 120 个采样点（60 秒窗口），总速率与各盘曲线同图展示，便于直观观察是否某块 SSD 掉速或触及 USB2.0 瓶颈。
 - **多盘状态卡片网格**：每块 SSD 一张卡片，展示备注名、挂载点、在线状态标签、瞬时 `MB/s`、并发活跃文件数、剩余空间与 `5GB` 预留警戒条。
 - **底部明细表**：按状态（全部 / 进行中 / 已完成 / 空目录跳过 / 失败）、所属 SSD、`task_group` 过滤；支持一键「重试失败项」。
 
@@ -151,3 +149,34 @@ export interface QuotaOptions {
 - **细粒度 Zustand 选择器**：各 `DiskStatusCard` 使用 `useTelemetryStore((s) => s.diskByUuid[uuid])` 精确订阅单盘对象，避免 `500ms` 遥测帧刷新导致整个监控页面或 SQL 编辑器重渲染。
 - **大表虚拟滚动**：`PreviewResultGrid` 与 `RunItemsTable` 超过 100 行时使用 `@tanstack/react-virtual` 固定行高虚拟滚动，保持浏览器内存与帧率稳定。
 - **视觉规范**：使用等宽数字字体（`font-variant-numeric: tabular-nums`）展示速率、字节大小、进度与时长，防止每秒数值变化引发文字左右抖动。
+
+---
+
+## 四、Modern Web Guidance 前端工程规范（Baseline 2024+）
+
+参考 Google Chrome 官方 [Modern Web Guidance](https://developer.chrome.com/docs/modern-web-guidance)（MWG 1.0），本项目前端代码审查、组件新增与迭代重构必须遵循以下 5 项平台工程基线：
+
+### 1. Baseline 兼容目标与原生优先
+- **Baseline 目标**：本项目定位为桌面端运维控制台，Baseline 目标为 **Baseline 2024+（现代 Chromium / Edge / Firefox / Safari）**。
+- **平台原生优先**：能用标准 HTML/CSS/Web Platform API 实现的交互与布局，不额外引入重型 JS 依赖或手写脆弱的事件兼容层；引入 Newly Available 特性时必须保留无损渐进增强或降级路径。
+
+### 2. 性能、包体积与缓存策略（Performance / INP / LCP）
+- **按页代码分割**：`App.tsx` 中各业务页面使用 `React.lazy` + `<Suspense>` 懒加载，避免首屏一次性加载 CodeMirror 6 等大型模块。
+- **容器尺寸监听**：自适应面板优先使用原生 `ResizeObserver`（配合 `requestAnimationFrame` 合并重排），禁止仅靠 `window.addEventListener('resize')`（侧栏折叠不会触发 `window.resize`）。
+- **静态资源缓存与 bfcache**：`internal/webembed/embed.go` 对带内容哈希的 `/assets/*` 返回 `Cache-Control: public, max-age=31536000, immutable`；对 `index.html` 与 SPA 回退返回 `Cache-Control: no-cache`（**严禁使用 `no-store`**，以保留浏览器前进/后退缓存 bfcache）。
+
+### 3. 可访问性与原生 HTML 语义（Accessibility）
+- **原生交互元素**：所有可点击的列表项、插入操作、图标按钮必须使用原生 `<button type="button">`（或 Ant Design `<Button>`），禁止使用无键盘支持的 `<div onClick>` / `<span onClick>`；纯图标按钮必须补充 `aria-label`。
+- **地标与标题层级**：页面必须提供跳至主内容的 Skip Link（`#main-content`）、规范的 `<main>` 地标与真实 `<h1>` 标题（禁止用 `<span>`/`<div>` 伪装主标题）。
+- **虚拟表格 ARIA 语义**：`VirtualDataTable` 等基于 `<div>` 的虚拟滚动表必须声明 `role="table"`、`role="rowgroup"`、`role="row"`、`role="columnheader"`、`role="cell"` 以及 `aria-rowcount` / `aria-rowindex`。
+- **焦点可见性与减弱动效**：全局样式必须提供高对比度 `:focus-visible` 焦点轮廓（与相邻背景对比度 ≥ 3:1），并在 `@media (prefers-reduced-motion: reduce)` 下关闭非必要过渡动画；动态状态提示区使用 `aria-live="polite"`。
+
+### 4. 用户体验、主题适配与现代 CSS（UX & Visual Design）
+- **三态主题系统**：深浅色模式必须支持 **`system`（跟随系统）/ `light` / `dark`** 三态，严禁只提供无法恢复系统默认值的二态开关；同步 `<html data-theme>`、`color-scheme` 与 Ant Design 主题算法，并通过 `matchMedia('(prefers-color-scheme: dark)')` 与 `storage` 事件实现跨标签页实时同步。
+- **现代滚动与防布局抖动**：容器内局部滚动使用 `overscroll-behavior: contain` 隔离滚轮链，搭配 `scrollbar-gutter: stable` 与语义化 CSS 变量，避免暗色模式失效或滚动条出现引发布局偏移（CLS）。
+- **表单空值与异步状态同步**：表单提交前所有可选字符串字段统一采用 `(val ?? '').trim()` 防御 `undefined`；SSE 驱动的监控页在任务脱离活跃列表时必须自动重拉持久化详情，避免界面停留在过期状态。
+
+### 5. 安全基线（Security）
+- **DOM XSS 防御**：严禁使用 `innerHTML`、`outerHTML` 与 `dangerouslySetInnerHTML`；如未来确需渲染外部富文本，须优先采用原生 Sanitizer API 并按需懒加载 `DOMPurify` 回退。
+- **基础安全响应头**：静态资源处理器统一附带 `X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`、`X-Frame-Options: SAMEORIGIN`。
+

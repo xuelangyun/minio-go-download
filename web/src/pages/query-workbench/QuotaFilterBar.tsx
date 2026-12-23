@@ -20,7 +20,17 @@ export const QuotaFilterBar: React.FC<QuotaFilterBarProps> = ({ quota, onChange 
   const maxRows = quota.max_row_count > 0 ? quota.max_row_count : null;
 
   return (
-    <Space wrap size={12} style={{ background: '#fafafa', padding: '8px 12px', borderRadius: 6, width: '100%' }}>
+    <Space
+      wrap
+      size={12}
+      style={{
+        background: 'var(--surface-muted)',
+        border: '1px solid var(--border-subtle)',
+        padding: '8px 12px',
+        borderRadius: 6,
+        width: '100%',
+      }}
+    >
       <Typography.Text strong style={{ fontSize: 12 }}>
         流式配额截断（留空或 0 不限）：
       </Typography.Text>
@@ -29,6 +39,7 @@ export const QuotaFilterBar: React.FC<QuotaFilterBarProps> = ({ quota, onChange 
         <span style={{ fontSize: 12 }}>凑容量(GB)</span>
         <InputNumber
           size="small"
+          aria-label="凑容量(GB)"
           min={0}
           step={10}
           style={{ width: 95 }}
@@ -47,6 +58,7 @@ export const QuotaFilterBar: React.FC<QuotaFilterBarProps> = ({ quota, onChange 
         <span style={{ fontSize: 12 }}>凑时长(小时)</span>
         <InputNumber
           size="small"
+          aria-label="凑时长(小时)"
           min={0}
           step={1}
           style={{ width: 95 }}
@@ -65,6 +77,7 @@ export const QuotaFilterBar: React.FC<QuotaFilterBarProps> = ({ quota, onChange 
         <span style={{ fontSize: 12 }}>最多条数</span>
         <InputNumber
           size="small"
+          aria-label="最多条数"
           min={0}
           step={100}
           precision={0}

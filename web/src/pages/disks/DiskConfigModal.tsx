@@ -46,11 +46,11 @@ export const DiskConfigModal: React.FC<DiskConfigModalProps> = ({ disk, onClose,
     setSaving(true);
     try {
       await updateDisk(disk.disk_uuid, {
-        label: vals.label.trim(),
-        data_subdir: vals.data_subdir.trim() || 'minio_data',
+        label: (vals.label ?? '').trim() || disk.label,
+        data_subdir: (vals.data_subdir ?? '').trim() || 'minio_data',
         reserve_bytes: Math.round((vals.reserve_gb ?? 5) * GB_BYTES),
         max_concurrency: vals.max_concurrency ?? 3,
-        enabled: vals.enabled,
+        enabled: Boolean(vals.enabled),
       });
       message.success('磁盘配置已保存');
       onSaved();

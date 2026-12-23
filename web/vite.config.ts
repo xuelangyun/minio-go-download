@@ -18,11 +18,18 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor_react: ['react', 'react-dom', 'zustand'],
-          vendor_antd: ['antd', '@ant-design/icons'],
-          vendor_editor: ['@uiw/react-codemirror', '@codemirror/lang-sql'],
-          vendor_charts: ['echarts'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('@uiw/react-codemirror') || id.includes('@codemirror/')) {
+            return 'vendor_editor';
+          }
+          if (id.includes('/antd/') || id.includes('\\antd\\') || id.includes('@ant-design/')) {
+            return 'vendor_antd';
+          }
+          if (id.includes('/react/') || id.includes('\\react\\') || id.includes('/react-dom/') || id.includes('\\react-dom\\') || id.includes('/zustand/') || id.includes('\\zustand\\')) {
+            return 'vendor_react';
+          }
+          return undefined;
         },
       },
     },

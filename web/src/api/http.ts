@@ -25,9 +25,20 @@ export async function requestJson<TResp, TBody = undefined>(
     }
 
     const resp = await fetch(`${API_BASE}${path}`, init);
-    const parsed = (await resp.json()) as ApiResponse<TResp>;
-    if (!resp.ok || parsed.code !== 0) {
-      throw new Error(parsed.message || `请求失败 (${resp.status})`);
+    const rawText = await resp.text();
+    let parsed: ApiResponse<TResp> | null = null;
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText) as ApiResponse<TResp>;
+      } catch {
+        // 网关或代理返回非 JSON 响应体时保留状态码错误提示
+      }
+    }
+    if (!resp.ok) {
+      throw new Error(parsed?.message || `请求失败 (HTTP ${resp.status})`);
+    }
+    if (!parsed || parsed.code !== 0) {
+      throw new Error(parsed?.message || '服务端返回格式异常');
     }
     return parsed.data;
   } catch (err) {

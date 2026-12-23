@@ -59,26 +59,39 @@ export function VirtualDataTable<TData>({
     );
   }
 
+  const colCount = table.getVisibleLeafColumns().length;
+
   return (
-    <div ref={scrollRef} className="virtual-table-wrap" style={{ height }}>
+    <div
+      ref={scrollRef}
+      className="virtual-table-wrap"
+      role="table"
+      aria-rowcount={rows.length + 1}
+      aria-colcount={colCount}
+      style={{ height }}
+    >
       <div style={{ minWidth: totalWidth }}>
-        {table.getHeaderGroups().map((hg) => (
-          <div key={hg.id} className="virtual-table-header">
-            {hg.headers.map((header) => (
-              <div
-                key={header.id}
-                className="virtual-table-cell"
-                style={{ width: header.getSize() }}
-              >
-                {header.isPlaceholder
-                  ? null
-                  : flexRender(header.column.columnDef.header, header.getContext())}
-              </div>
-            ))}
-          </div>
-        ))}
+        <div role="rowgroup">
+          {table.getHeaderGroups().map((hg) => (
+            <div key={hg.id} className="virtual-table-header" role="row" aria-rowindex={1}>
+              {hg.headers.map((header) => (
+                <div
+                  key={header.id}
+                  className="virtual-table-cell"
+                  role="columnheader"
+                  style={{ width: header.getSize() }}
+                >
+                  {header.isPlaceholder
+                    ? null
+                    : flexRender(header.column.columnDef.header, header.getContext())}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
 
         <div
+          role="rowgroup"
           style={{
             height: `${rowVirtualizer.getTotalSize()}px`,
             position: 'relative',
@@ -90,6 +103,8 @@ export function VirtualDataTable<TData>({
               <div
                 key={row.id}
                 className="virtual-table-row"
+                role="row"
+                aria-rowindex={vRow.index + 2}
                 style={{
                   position: 'absolute',
                   top: 0,
@@ -103,6 +118,7 @@ export function VirtualDataTable<TData>({
                   <div
                     key={cell.id}
                     className="virtual-table-cell"
+                    role="cell"
                     style={{ width: cell.column.getSize() }}
                   >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}

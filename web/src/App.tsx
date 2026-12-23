@@ -1,5 +1,5 @@
 import React from 'react';
-import { Badge, Layout, Menu, Space, Tabs, Tag } from 'antd';
+import { Badge, Layout, Menu, Select, Space, Spin, Tabs, Tag } from 'antd';
 import {
   CloudDownloadOutlined,
   ConsoleSqlOutlined,
@@ -10,17 +10,49 @@ import {
   WifiOutlined,
 } from '@ant-design/icons';
 import type { MenuProps } from 'antd';
-import { useAppStore, type NavPageKey } from './stores/appStore';
+import { useAppStore, type NavPageKey, type ThemePreference } from './stores/appStore';
 import { useTelemetryStore } from './stores/telemetryStore';
 import type { TelemetryFrame } from './types/telemetry';
-import { QueryWorkbenchPage } from './pages/query-workbench/QueryWorkbenchPage';
-import { ManifestListPage } from './pages/manifests/ManifestListPage';
-import { DownloadsPage } from './pages/downloads/DownloadsPage';
-import { DisksPage } from './pages/disks/DisksPage';
-import { CheckerCenterPage } from './pages/checker-settings/CheckerCenterPage';
-import { SettingsPage } from './pages/checker-settings/SettingsPage';
+
+// 页面级按需代码分割，避免首屏同时解析 CodeMirror 6 等重型模块
+const QueryWorkbenchPage = React.lazy(() =>
+  import('./pages/query-workbench/QueryWorkbenchPage').then((m) => ({
+    default: m.QueryWorkbenchPage,
+  })),
+);
+const ManifestListPage = React.lazy(() =>
+  import('./pages/manifests/ManifestListPage').then((m) => ({
+    default: m.ManifestListPage,
+  })),
+);
+const DownloadsPage = React.lazy(() =>
+  import('./pages/downloads/DownloadsPage').then((m) => ({
+    default: m.DownloadsPage,
+  })),
+);
+const DisksPage = React.lazy(() =>
+  import('./pages/disks/DisksPage').then((m) => ({
+    default: m.DisksPage,
+  })),
+);
+const CheckerCenterPage = React.lazy(() =>
+  import('./pages/checker-settings/CheckerCenterPage').then((m) => ({
+    default: m.CheckerCenterPage,
+  })),
+);
+const SettingsPage = React.lazy(() =>
+  import('./pages/checker-settings/SettingsPage').then((m) => ({
+    default: m.SettingsPage,
+  })),
+);
 
 const { Sider, Header, Content } = Layout;
+
+const THEME_OPTIONS: { label: string; value: ThemePreference }[] = [
+  { label: '主题：跟随系统', value: 'system' },
+  { label: '主题：浅色', value: 'light' },
+  { label: '主题：深色', value: 'dark' },
+];
 
 /** 顶层应用骨架：维护单一 500ms SSE 连接（指数退避自动重连）与五大核心业务页面导航 */
 export const App: React.FC = () => {
@@ -28,6 +60,8 @@ export const App: React.FC = () => {
   const setActivePage = useAppStore((s) => s.setActivePage);
   const checkerTab = useAppStore((s) => s.checkerSettingsTab);
   const setCheckerTab = useAppStore((s) => s.setCheckerSettingsTab);
+  const themePreference = useAppStore((s) => s.themePreference);
+  const setThemePreference = useAppStore((s) => s.setThemePreference);
 
   const connected = useTelemetryStore((s) => s.connected);
   const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
@@ -149,9 +183,12 @@ export const App: React.FC = () => {
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
+      <a href="#main-content" className="skip-link">
+        跳至主内容
+      </a>
       <Sider width={215} theme="dark" collapsible breakpoint="lg">
         <div className="app-sider-brand">
-          <CloudDownloadOutlined style={{ fontSize: 18, color: '#38bdf8' }} />
+          <CloudDownloadOutlined aria-hidden="true" style={{ fontSize: 18, color: '#38bdf8' }} />
           <span>MinIO 极速下载台</span>
         </div>
         <Menu
@@ -164,34 +201,41 @@ export const App: React.FC = () => {
       </Sider>
 
       <Layout>
-        <Header
-          style={{
-            background: '#fff',
-            padding: '0 18px',
-            height: 52,
-            lineHeight: '52px',
-            borderBottom: '1px solid #f0f0f0',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-          }}
-        >
-          <span style={{ fontWeight: 600, fontSize: 15 }}>
-            跨平台多 SSD 核查与 400MB/s 防掉盘下载控制台
-          </span>
-          <Space size={12}>
+        <Header className="app-header">
+          <h1 className="app-header-title">跨平台多 SSD 核查与 400MB/s 防掉盘下载控制台</h1>
+          <Space size={10}>
             {activeRunsCount > 0 ? (
               <Tag color="blue" className="tabular-nums">
                 实时总吞吐：{totalSpeed.toFixed(1)} MB/s
               </Tag>
             ) : null}
-            <Tag icon={<WifiOutlined />} color={connected ? 'success' : 'error'}>
-              {connected ? '遥测流在线 (500ms)' : '遥测流重连中'}
-            </Tag>
+            <span aria-live="polite">
+              <Tag icon={<WifiOutlined />} color={connected ? 'success' : 'error'}>
+                {connected ? '遥测流在线 (500ms)' : '遥测流重连中'}
+              </Tag>
+            </span>
+            <Select<ThemePreference>
+              size="small"
+              aria-label="界面主题偏好"
+              style={{ width: 132 }}
+              value={themePreference}
+              options={THEME_OPTIONS}
+              onChange={(val) => setThemePreference(val)}
+            />
           </Space>
         </Header>
 
-        <Content style={{ padding: 14, overflow: 'auto' }}>{renderPage()}</Content>
+        <Content id="main-content" tabIndex={-1} className="app-content-main">
+          <React.Suspense
+            fallback={
+              <div style={{ display: 'flex', justifyContent: 'center', padding: 64 }}>
+                <Spin tip="页面加载中..." />
+              </div>
+            }
+          >
+            {renderPage()}
+          </React.Suspense>
+        </Content>
       </Layout>
     </Layout>
   );
