@@ -22,6 +22,7 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
   if (!run) return null;
 
   const waitingDisks = (run.disks ?? []).filter((d) => d.runtime_state === 'WAITING_RECONNECT');
+  const onlineDiskCount = (run.disks ?? []).filter((d) => d.runtime_state === 'ONLINE').length;
   const isPausedWaitDisk = run.status === 'PAUSED_WAIT_DISK';
 
   if (!isPausedWaitDisk && waitingDisks.length === 0) {
@@ -32,13 +33,17 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
     <Space direction="vertical" size={8} style={{ width: '100%' }}>
       {isPausedWaitDisk ? (
         <Alert
-          type="error"
+          type={onlineDiskCount > 0 ? 'warning' : 'error'}
           showIcon
           banner
-          message="批次已挂起（PAUSED_WAIT_DISK）：当前无可用健康或足够容量的 SSD！"
-          description="请插入新的已注册 SSD（或清理释放空间）后，点击右侧按钮立即重分配并恢复下载。"
+          message={
+            onlineDiskCount > 0
+              ? '部分条目待分配（PAUSED_WAIT_DISK）：当前已选盘正在正常下载'
+              : '批次已挂起（PAUSED_WAIT_DISK）：当前无可用健康或足够容量的 SSD！'
+          }
+          description="未分配条目暂存挂起，不会自动占用未选盘。需要接入下一批盘时，请先在「磁盘管理与测速」确认仅启用目标盘，再点击右侧按钮重分配并恢复。"
           action={
-            <Button type="primary" danger icon={<ReloadOutlined />} onClick={onResumeRun}>
+            <Button type="primary" danger={onlineDiskCount === 0} icon={<ReloadOutlined />} onClick={onResumeRun}>
               恢复并重分配
             </Button>
           }

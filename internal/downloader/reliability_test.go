@@ -3,6 +3,7 @@ package downloader
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -592,4 +593,133 @@ func TestDiskWorkerRapidPauseResumeRestoresInFlight(t *testing.T) {
 		t.Fatalf("瞬时 Pause->Resume 后期望 inFlight=0 且 queue=[201]，实际 inFlight=%d queue=%d", len(w.inFlight), len(w.queue))
 		w.mu.Unlock()
 	}
+}
+
+func TestCreateAndStartRunDoesNotAttachUnselectedDisks(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "unselected_disk.db"))
+	if err != nil {
+		t.Fatalf("打开临时 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.MinIO.Endpoint = "127.0.0.1:1"
+	cfg.DownloadTuning.MaxRetries = 0
+	runtimeCfg, err := config.NewRuntimeManager(ctx, cfg, store)
+	if err != nil {
+		t.Fatalf("初始化 RuntimeManager 失败: %v", err)
+	}
+
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	minioCli := minioext.NewClient(cfg.MinIO)
+	dlMgr := NewManager(store, manifestSvc, diskMgr, minioCli, runtimeCfg)
+	defer dlMgr.Shutdown()
+
+	dirSel := filepath.Join(tmpDir, "disk_selected")
+	dirUnsel := filepath.Join(tmpDir, "disk_unselected")
+	for _, d := range []string{dirSel, dirUnsel} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("创建测试盘目录失败: %v", err)
+		}
+	}
+
+	sp, err := disk.GetDiskSpace(dirSel)
+	if err != nil {
+		t.Fatalf("读取磁盘剩余空间失败: %v", err)
+	}
+	// 让已选盘刚好仅容得下 item1 (1024B)，容不下 item2 (4096B)；未选盘有充足空间且处于 online+enabled
+	selReserve := sp.FreeBytes - 2048
+	if selReserve < 0 {
+		t.Fatalf("测试盘可用空间不足: %d", sp.FreeBytes)
+	}
+
+	selView, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     dirSel,
+		Label:          "已选盘",
+		DataSubdir:     "minio_data",
+		ReserveBytes:   selReserve,
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册已选盘失败: %v", err)
+	}
+	unselView, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     dirUnsel,
+		Label:          "未选盘",
+		DataSubdir:     "minio_data",
+		ReserveBytes:   0,
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册未选盘失败: %v", err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_partial_sel",
+		Name:       "部分启动隔离测试",
+		SourceSQL:  "SELECT 1",
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", ExpectedSize: 1024},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g2", ExpectedSize: 4096},
+	})
+	if err != nil {
+		t.Fatalf("创建测试清单失败: %v", err)
+	}
+
+	run, err := dlMgr.CreateAndStartRun(ctx, model.CreateDownloadRunRequest{
+		ManifestID:        man.ManifestID,
+		RunName:           "仅选单盘批次",
+		DiskUUIDs:         []string{selView.DiskUUID},
+		DisconnectWaitSec: 30,
+		AllowPartialStart: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateAndStartRun 失败: %v", err)
+	}
+
+	assertOnlySelected := func(stage string) {
+		detail, dErr := store.GetDownloadRunDetail(ctx, run.RunID)
+		if dErr != nil {
+			t.Fatalf("%s 读取批次详情失败: %v", stage, dErr)
+		}
+		if len(detail.Disks) != 1 || detail.Disks[0].DiskUUID != selView.DiskUUID {
+			t.Fatalf("%s 不应绑定未选盘 %s，实际磁盘列表=%+v", stage, unselView.DiskUUID, detail.Disks)
+		}
+		dlMgr.mu.RLock()
+		ar := dlMgr.activeRuns[run.RunID]
+		dlMgr.mu.RUnlock()
+		if ar == nil {
+			t.Fatalf("%s 批次应仍在 activeRuns 中等待换盘", stage)
+		}
+		ar.mu.Lock()
+		_, hasUnsel := ar.workers[unselView.DiskUUID]
+		unassignedLen := len(ar.unassignedQueue)
+		status := ar.status
+		ar.mu.Unlock()
+		if hasUnsel {
+			t.Fatalf("%s 内存 worker 不应包含未选盘", stage)
+		}
+		if status != model.RunStatusPausedWaitDisk || unassignedLen != 1 {
+			t.Fatalf("%s 期望 status=PAUSED_WAIT_DISK 且 unassigned=1，实际 status=%s unassigned=%d", stage, status, unassignedLen)
+		}
+	}
+
+	assertOnlySelected("首次创建启动")
+
+	// 暂停后再恢复（running=false 分支），依然不得将未选盘自动拉入
+	if err := dlMgr.PauseRun(ctx, run.RunID); err != nil {
+		t.Fatalf("PauseRun 失败: %v", err)
+	}
+	if err := dlMgr.ResumeRun(ctx, run.RunID); err != nil {
+		t.Fatalf("ResumeRun 失败: %v", err)
+	}
+	assertOnlySelected("暂停后恢复")
 }

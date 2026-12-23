@@ -349,7 +349,7 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
                 ).toFixed(2)} GB）。`}
                 description={
                   <Checkbox checked={allowPartial} onChange={(e) => setAllowPartial(e.target.checked)}>
-                    我已知晓空间不足，允许先启动已分配条目（未分配条目挂起待换盘后继续）
+                    我已知晓空间不足，仅启动当前勾选盘的已分配条目（未勾选盘不会被自动拉入；剩余未分配条目挂起，待后续换盘后点「恢复并重分配」）
                   </Checkbox>
                 }
               />

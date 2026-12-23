@@ -189,7 +189,7 @@ func (m *Manager) CreateAndStartRun(ctx context.Context, req model.CreateDownloa
 		return model.DownloadRunSummary{}, err
 	}
 
-	if err := m.startRunByID(ctx, runID); err != nil {
+	if err := m.startRunByID(ctx, runID, false); err != nil {
 		return model.DownloadRunSummary{}, err
 	}
 	return runSummary, nil
@@ -210,7 +210,8 @@ func (m *Manager) PauseRun(ctx context.Context, runID string) error {
 	return m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusPaused, "", false)
 }
 
-// ResumeRun 恢复指定批次（同时支持 PAUSED_WAIT_DISK 换盘后自动绑定新在线 SSD 并重分配未分配项）。
+// ResumeRun 恢复指定批次（批次已在运行且处于 PAUSED_WAIT_DISK 时，显式扫描在线启用 SSD 并重分配未分配项；
+// 从已暂停状态恢复时仅使用原绑定盘，避免误拉入未勾选的盘）。
 func (m *Manager) ResumeRun(ctx context.Context, runID string) error {
 	m.mu.RLock()
 	_, running := m.activeRuns[runID]
@@ -219,7 +220,7 @@ func (m *Manager) ResumeRun(ctx context.Context, runID string) error {
 		// 若当前处于 PAUSED_WAIT_DISK，重新扫描所有启用在线 SSD 并尝试重新分配
 		return m.attachNewDisksAndReassign(ctx, runID)
 	}
-	return m.startRunByID(ctx, runID)
+	return m.startRunByID(ctx, runID, false)
 }
 
 // CancelRun 取消下载批次并清理各绑定盘的 .staging/<run_id> 残片。
@@ -344,13 +345,13 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 	m.mu.RUnlock()
 
 	if !running {
-		if err := m.startRunByID(ctx, runID); err != nil {
+		if err := m.startRunByID(ctx, runID, false); err != nil {
 			return model.RetryFailedResult{RetriedCount: cnt}, err
 		}
 		return model.RetryFailedResult{RetriedCount: cnt}, nil
 	}
 
-	// 运行中批次：同步扣减内存失败计数，将健康盘归属项直接重新入队，非在线盘项交由重分配逻辑改派
+	// 运行中批次：同步扣减内存失败计数，将健康盘归属项直接重新入队；非在线盘项仅在已绑定健康盘内尝试改派（不自动拉入未选盘）
 	addClampedAtomic(&ar.failedItems, -cnt)
 
 	var needReassign []model.DownloadRunItemView
@@ -372,19 +373,18 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 		it.AssignedDiskUUID = ""
 		needReassign = append(needReassign, it)
 	}
-	if len(needReassign) > 0 {
-		ar.unassignedQueue = append(ar.unassignedQueue, needReassign...)
-	}
-	if requeuedOnline > 0 && ar.status == model.RunStatusPausedWaitDisk && len(ar.unassignedQueue) == 0 {
+	if requeuedOnline > 0 && ar.status == model.RunStatusPausedWaitDisk && len(ar.unassignedQueue) == 0 && len(needReassign) == 0 {
 		ar.status = model.RunStatusRunning
 		ar.lastError = ""
 	}
+	nextStatus := ar.status
+	nextErr := ar.lastError
 	ar.mu.Unlock()
 
 	if len(needReassign) > 0 {
-		_ = m.attachNewDisksAndReassign(ctx, runID)
+		ar.reassignItemsFromDisk(ctx, "", needReassign, "重试失败项重分配")
 	} else {
-		_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
+		_ = m.store.SyncDownloadRunStats(ctx, runID, nextStatus, nextErr, false)
 	}
 	return model.RetryFailedResult{RetriedCount: cnt}, nil
 }
@@ -474,7 +474,9 @@ func (m *Manager) buildCandidateDisks(ctx context.Context, diskUUIDs []string, o
 	return candidates, nil
 }
 
-func (m *Manager) startRunByID(ctx context.Context, runID string) error {
+// startRunByID 启动指定批次。allowAutoAttach 为 false 时严格仅使用该批次已绑定的磁盘，
+// 绝不在新建启动、断点恢复或重试时将用户未勾选的盘自动拉入下载。
+func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttach bool) error {
 	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
 	if err != nil {
 		return err
@@ -585,21 +587,34 @@ func (m *Manager) startRunByID(ctx context.Context, runID string) error {
 		ar.unassignedQueue = append(ar.unassignedQueue, offlineRelocated...)
 	}
 
-	// 并发防重：若同时有另一个恢复请求已启动该批次，则取消本地构造对象并转走热重分配
+	// 并发防重：若同时有另一个恢复请求已启动该批次，则取消本地构造对象并按开关决定是否热重分配
 	m.mu.Lock()
 	if _, exists := m.activeRuns[runID]; exists {
 		m.mu.Unlock()
 		cancel()
-		return m.attachNewDisksAndReassign(ctx, runID)
+		if allowAutoAttach {
+			return m.attachNewDisksAndReassign(ctx, runID)
+		}
+		return nil
 	}
 	m.activeRuns[runID] = ar
 	m.mu.Unlock()
 
-	_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
-
-	// 若存在未分配或离线盘抽离项，先尝试挂入当前所有在线 SSD 并改派（无盘可用时自动挂起 PAUSED_WAIT_DISK）
 	if len(ar.unassignedQueue) > 0 {
-		_ = m.attachNewDisksAndReassign(ctx, runID)
+		if allowAutoAttach {
+			_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
+			_ = m.attachNewDisksAndReassign(ctx, runID)
+		} else {
+			// 不自动拉入未选盘，也不对已排满的所选盘强行重分配；保持已选盘正常工作、未分配项挂起等待显式换盘重分配
+			waitMsg := fmt.Sprintf("尚有 %d 条记录未分配挂起，已仅按当前已选在线盘启动；如需接入新盘请先在「磁盘管理与测速」确认仅启用目标盘，再点击「恢复并重分配」", len(ar.unassignedQueue))
+			ar.mu.Lock()
+			ar.status = model.RunStatusPausedWaitDisk
+			ar.lastError = waitMsg
+			ar.mu.Unlock()
+			_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusPausedWaitDisk, waitMsg, false)
+		}
+	} else {
+		_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
 	}
 
 	ar.startAllWorkers()
@@ -662,6 +677,10 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 	}
 
 	ar.mu.Lock()
+	if ar.status != model.RunStatusPausedWaitDisk && len(ar.unassignedQueue) == 0 {
+		ar.mu.Unlock()
+		return nil
+	}
 	// 1. 尝试恢复已有离线盘或绑定新插在线盘
 	var newlyAdded []*DiskWorker
 	for _, rv := range regViews {
@@ -816,7 +835,11 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 	if len(leftover) > 0 {
 		ar.unassignedQueue = append(ar.unassignedQueue, leftover...)
 		ar.status = model.RunStatusPausedWaitDisk
-		ar.lastError = fmt.Sprintf("无可用健康/足够容量 SSD，%d 条记录挂起等待插入新盘 (%s)", len(leftover), reason)
+		ar.lastError = fmt.Sprintf("无可用健康/足够容量 SSD，%d 条记录挂起等待插入新盘 (%s)", len(ar.unassignedQueue), reason)
+		_ = ar.mgr.store.SyncDownloadRunStats(ctx, ar.runID, model.RunStatusPausedWaitDisk, ar.lastError, false)
+	} else if len(ar.unassignedQueue) > 0 {
+		ar.status = model.RunStatusPausedWaitDisk
+		ar.lastError = fmt.Sprintf("仍有 %d 条记录挂起等待换盘/追加新盘后点击「恢复并重分配」", len(ar.unassignedQueue))
 		_ = ar.mgr.store.SyncDownloadRunStats(ctx, ar.runID, model.RunStatusPausedWaitDisk, ar.lastError, false)
 	} else {
 		ar.status = model.RunStatusRunning
