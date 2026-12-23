@@ -319,10 +319,24 @@ func (s *Store) UpdateManifest(ctx context.Context, manifestID string, req model
 	return detail.ManifestSummary, nil
 }
 
-// DeleteManifest 删除清单（若有关联运行中或暂停中的批次则拒绝）。
+// DeleteManifest 在单写事务内原子校验并删除清单及其已终结历史批次与明细（若存在未结束或已暂停批次则拒绝）。
 func (s *Store) DeleteManifest(ctx context.Context, manifestID string) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var exists int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM manifests WHERE manifest_id = ?`, manifestID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists == 0 {
+		return fmt.Errorf("清单不存在: %s", manifestID)
+	}
+
 	var activeCount int64
-	err := s.readDB.QueryRowContext(ctx, `
+	err = tx.QueryRowContext(ctx, `
 		SELECT COUNT(1) FROM download_runs
 		WHERE manifest_id = ? AND status IN ('PLANNING', 'RUNNING', 'PAUSED', 'PAUSED_WAIT_DISK')
 	`, manifestID).Scan(&activeCount)
@@ -330,16 +344,26 @@ func (s *Store) DeleteManifest(ctx context.Context, manifestID string) error {
 		return err
 	}
 	if activeCount > 0 {
-		return fmt.Errorf("该清单存在 %d 个未结束的下载批次，禁止删除", activeCount)
+		return fmt.Errorf("该清单存在 %d 个未结束或已暂停的下载批次，请先在「多盘下载监控」中取消或等待完成后再删除", activeCount)
 	}
 
-	tx, err := s.writeDB.BeginTx(ctx, nil)
-	if err != nil {
+	// 显式按子表到父表顺序清理，配合外键索引避免触发全表扫描
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM download_run_items
+		WHERE run_id IN (SELECT run_id FROM download_runs WHERE manifest_id = ?)
+	`, manifestID); err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM download_run_disks
+		WHERE run_id IN (SELECT run_id FROM download_runs WHERE manifest_id = ?)
+	`, manifestID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM download_runs WHERE manifest_id = ?`, manifestID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM manifest_items WHERE manifest_id = ?`, manifestID); err != nil {
 		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM manifests WHERE manifest_id = ?`, manifestID)

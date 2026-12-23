@@ -112,6 +112,8 @@ CREATE TABLE IF NOT EXISTS download_runs (
   finished_at           TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (manifest_id) REFERENCES manifests(manifest_id)
 );
+CREATE INDEX IF NOT EXISTS idx_download_runs_manifest
+  ON download_runs (manifest_id);
 
 -- 8. 批次绑定磁盘快照表
 CREATE TABLE IF NOT EXISTS download_run_disks (
@@ -158,3 +160,5 @@ CREATE INDEX IF NOT EXISTS idx_run_items_dispatch
   ON download_run_items (run_id, status, assigned_disk_uuid);
 CREATE INDEX IF NOT EXISTS idx_run_items_group
   ON download_run_items (run_id, task_group);
+CREATE INDEX IF NOT EXISTS idx_run_items_manifest_item
+  ON download_run_items (manifest_item_id);

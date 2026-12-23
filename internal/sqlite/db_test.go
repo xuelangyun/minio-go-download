@@ -2,8 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"minio-downloader/internal/model"
 )
@@ -177,5 +180,119 @@ func TestResetInterruptedRunsRecomputesAggregates(t *testing.T) {
 	}
 	if doneDetail.Run.Status != model.RunStatusCompleted {
 		t.Fatalf("已完成批次状态不应被修改，实际 %s", doneDetail.Run.Status)
+	}
+}
+
+func TestDeleteManifestIndexesAndLargeCascade(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "downloader.db")
+
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	// 1. 确认防全表扫描的外键索引均已创建
+	for _, idxName := range []string{"idx_download_runs_manifest", "idx_run_items_manifest_item"} {
+		var found int
+		if err := store.readDB.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName,
+		).Scan(&found); err != nil {
+			t.Fatalf("查询索引 %s 失败: %v", idxName, err)
+		}
+		if found != 1 {
+			t.Fatalf("缺少关键外键索引 %s", idxName)
+		}
+	}
+
+	// 2. 构造两份各含 2000 条明细的清单与对应批次，覆盖级联删除 + 保留清单不受影响
+	const n = 2000
+	makeItems := func(prefix string) []model.ManifestItem {
+		out := make([]model.ManifestItem, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, model.ManifestItem{
+				EpisodeID:    fmt.Sprintf("%s_ep_%d", prefix, i),
+				Bucket:       "b",
+				MinioPrefix:  fmt.Sprintf("%s/%d/", prefix, i),
+				TaskGroup:    "g",
+				ExpectedSize: 1024,
+			})
+		}
+		return out
+	}
+	if _, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_keep", Name: "保留清单", SourceSQL: "SELECT 1", DatasetType: "galbot_v22",
+	}, makeItems("keep")); err != nil {
+		t.Fatalf("创建保留清单失败: %v", err)
+	}
+	if _, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_del", Name: "待删清单", SourceSQL: "SELECT 1", DatasetType: "galbot_v22",
+	}, makeItems("del")); err != nil {
+		t.Fatalf("创建待删清单失败: %v", err)
+	}
+
+	keepItems, err := store.GetAllManifestItems(ctx, "man_keep")
+	if err != nil {
+		t.Fatalf("读取保留清单明细失败: %v", err)
+	}
+	delItems, err := store.GetAllManifestItems(ctx, "man_del")
+	if err != nil {
+		t.Fatalf("读取待删清单明细失败: %v", err)
+	}
+
+	toRunItems := func(items []model.ManifestItem, status string) []model.DownloadRunItemView {
+		out := make([]model.DownloadRunItemView, 0, len(items))
+		for _, it := range items {
+			out = append(out, model.DownloadRunItemView{
+				ManifestItemID:   it.ID,
+				EpisodeID:        it.EpisodeID,
+				Bucket:           it.Bucket,
+				MinioPrefix:      it.MinioPrefix,
+				TaskGroup:        it.TaskGroup,
+				AssignedDiskUUID: "disk-a",
+				LocalRelPath:     "g/" + it.EpisodeID,
+				Status:           status,
+				ExpectedBytes:    it.ExpectedSize,
+			})
+		}
+		return out
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: "run_keep", ManifestID: "man_keep", RunName: "keep", Status: model.RunStatusRunning, TotalItems: n,
+	}, []model.DownloadRunDisk{{RunID: "run_keep", DiskUUID: "disk-a", MountPoint: "E:\\", DataRoot: "E:\\d", RuntimeState: model.DiskStateOnline}}, toRunItems(keepItems, model.ItemStatusPending)); err != nil {
+		t.Fatalf("创建保留批次失败: %v", err)
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: "run_del_paused", ManifestID: "man_del", RunName: "del", Status: model.RunStatusPaused, TotalItems: n,
+	}, []model.DownloadRunDisk{{RunID: "run_del_paused", DiskUUID: "disk-a", MountPoint: "E:\\", DataRoot: "E:\\d", RuntimeState: model.DiskStateOnline}}, toRunItems(delItems, model.ItemStatusPending)); err != nil {
+		t.Fatalf("创建待删暂停批次失败: %v", err)
+	}
+
+	// 3. 存在 PAUSED 批次时必须拒绝删除并给出清晰原因
+	if err := store.DeleteManifest(ctx, "man_del"); err == nil || !strings.Contains(err.Error(), "取消") {
+		t.Fatalf("存在 PAUSED 批次应拒绝删除并提示先取消，实际 err=%v", err)
+	}
+
+	// 4. 将待删批次置为 CANCELLED 后执行删除，应走索引快速完成且不误伤保留清单
+	if err := store.SyncDownloadRunStats(ctx, "run_del_paused", model.RunStatusCancelled, "cancelled", true); err != nil {
+		t.Fatalf("取消待删批次失败: %v", err)
+	}
+	start := time.Now()
+	if err := store.DeleteManifest(ctx, "man_del"); err != nil {
+		t.Fatalf("删除已取消清单失败: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("删除 2000 条关联清单耗时异常过长: %v", elapsed)
+	}
+	t.Logf("删除 2000 条清单（库内另存 2000 条活跃批次明细）耗时: %v", elapsed)
+
+	if _, err := store.GetManifestDetail(ctx, "man_del"); err == nil {
+		t.Fatalf("man_del 删除后不应再查询到")
+	}
+	keepAfter, err := store.GetManifestDetail(ctx, "man_keep")
+	if err != nil || keepAfter.TotalItems != n || keepAfter.RunCount != 1 {
+		t.Fatalf("man_keep 数据不应受影响: err=%v detail=%+v", err, keepAfter)
 	}
 }

@@ -30,6 +30,7 @@ export const ManifestListPage: React.FC = () => {
   const [runTarget, setRunTarget] = React.useState<ManifestSummary | null>(null);
   const [editTarget, setEditTarget] = React.useState<ManifestSummary | null>(null);
   const [savingEdit, setSavingEdit] = React.useState(false);
+  const [deletingId, setDeletingId] = React.useState('');
   const [editForm] = Form.useForm<EditManifestValues>();
 
   const loadList = React.useCallback(async () => {
@@ -69,12 +70,21 @@ export const ManifestListPage: React.FC = () => {
   };
 
   const handleDelete = async (manifestId: string) => {
+    if (deletingId) return;
+    setDeletingId(manifestId);
     try {
       await deleteManifest(manifestId);
       message.success('已删除清单');
-      await loadList();
+      // 删除当前非首页最后一条记录后自动回退上一页，避免出现空白页
+      if (items.length === 1 && page > 1) {
+        setPage(page - 1);
+      } else {
+        await loadList();
+      }
     } catch (err) {
       message.error(err instanceof Error ? err.message : '删除清单失败');
+    } finally {
+      setDeletingId('');
     }
   };
 
@@ -164,10 +174,19 @@ export const ManifestListPage: React.FC = () => {
             }}
           />
           <Popconfirm
-            title="确认删除该清单及其历史批次记录？"
+            title="确认删除该清单及其已终结的历史批次记录？"
+            description="若存在运行中、已暂停或无盘挂起的批次，需先在「多盘下载监控」取消或等待完成后再删除。"
+            disabled={Boolean(deletingId)}
             onConfirm={() => void handleDelete(row.manifest_id)}
           >
-            <Button size="small" danger icon={<DeleteOutlined />} />
+            <Button
+              size="small"
+              danger
+              aria-label={`删除清单 ${row.name}`}
+              icon={<DeleteOutlined />}
+              loading={deletingId === row.manifest_id}
+              disabled={Boolean(deletingId) && deletingId !== row.manifest_id}
+            />
           </Popconfirm>
         </Space>
       ),
