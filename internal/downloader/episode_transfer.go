@@ -113,13 +113,20 @@ func TransferEpisodeAtomic(
 		return EpisodeTransferResult{}, fmt.Errorf("%w: 需要 %d 字节，当前可用 %d 字节", ErrInsufficientSpace, totalBytes, usable)
 	}
 
-	// 4. 准备同盘 .staging/<run_id>/<episode_id>/（先清历史残片）
+	// 4. 准备同盘 .staging/<run_id>/<folder_name>_<item_id>/（带 item.ID 防并发重名碰撞）
 	safeRun := disk.SanitizePathSegment(opts.RunID, 64)
-	safeEp := disk.SanitizePathSegment(item.EpisodeID, 96)
-	if safeEp == "" {
-		safeEp = fmt.Sprintf("item_%d", item.ID)
+	safeFolder := disk.SanitizePathSegment(item.FolderName, 72)
+	if safeFolder == "" {
+		safeFolder = disk.SanitizePathSegment(item.EpisodeID, 72)
 	}
-	stagingDir := filepath.Join(opts.DataRoot, ".staging", safeRun, safeEp)
+	if safeFolder == "" {
+		safeFolder = "item"
+	}
+	stagingLeaf := safeFolder
+	if item.ID > 0 {
+		stagingLeaf = fmt.Sprintf("%s_%d", safeFolder, item.ID)
+	}
+	stagingDir := filepath.Join(opts.DataRoot, ".staging", safeRun, stagingLeaf)
 	_ = os.RemoveAll(disk.ToOSSafePath(stagingDir))
 	if err := os.MkdirAll(disk.ToOSSafePath(stagingDir), 0o755); err != nil {
 		return EpisodeTransferResult{}, fmt.Errorf("创建 .staging 目录失败: %w", err)
@@ -234,9 +241,16 @@ func TransferEpisodeAtomic(
 	}
 
 	// 6. 同盘原子 Rename 到正式目录（Windows 遇杀毒/索引锁自动指数退避重试）
-	finalRel := item.LocalRelPath
-	if strings.TrimSpace(finalRel) == "" {
-		finalRel = disk.BuildEpisodeRelPath(item.TaskGroup, item.SubTaskGroup, item.EpisodeID)
+	finalRel := strings.TrimSpace(item.LocalRelPath)
+	if finalRel == "" {
+		finalRel = disk.ResolveLocalTarget(disk.LocalTargetInput{
+			HasParentDir: item.ParentDir != "",
+			ParentDir:    item.ParentDir,
+			FolderName:   item.FolderName,
+			TaskGroup:    item.TaskGroup,
+			EpisodeID:    item.EpisodeID,
+			MinioPrefix:  item.MinioPrefix,
+		}).LocalRelPath
 	}
 	finalDir := filepath.Join(opts.DataRoot, filepath.FromSlash(finalRel))
 	if err := os.MkdirAll(disk.ToOSSafePath(filepath.Dir(finalDir)), 0o755); err != nil {
@@ -245,7 +259,7 @@ func TransferEpisodeAtomic(
 
 	// 若正式目录已有旧数据残余（如重跑同批次），先移入 .staging/_old_<ts> 再原子替换
 	if _, statErr := os.Stat(disk.ToOSSafePath(finalDir)); statErr == nil {
-		oldTrash := filepath.Join(opts.DataRoot, ".staging", safeRun, fmt.Sprintf("_old_%s_%d", safeEp, time.Now().UnixNano()))
+		oldTrash := filepath.Join(opts.DataRoot, ".staging", safeRun, fmt.Sprintf("_old_%s_%d", stagingLeaf, time.Now().UnixNano()))
 		if rErr := disk.RenameWithRetry(finalDir, oldTrash); rErr != nil {
 			return EpisodeTransferResult{}, fmt.Errorf("腾挪旧目录失败: %w", rErr)
 		}

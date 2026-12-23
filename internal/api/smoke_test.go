@@ -226,6 +226,8 @@ func TestEndToEndSmokeRouterAndEmbeddedSPA(t *testing.T) {
 			Bucket:       "industry-zuzhuang",
 			MinioPrefix:  "data_processed/test/output/Factory/Pipe_fittings_connection/assemble_pipeline_supports/8c8d1b742c2641fbbf98fa644c77c756/",
 			TaskGroup:    "Pipe_fittings_connection",
+			FolderName:   "8c8d1b742c2641fbbf98fa644c77c756",
+			LocalRelPath: "Pipe_fittings_connection/8c8d1b742c2641fbbf98fa644c77c756",
 			ExpectedSize: 1024 * 1024,
 			DurationSec:  12.3,
 			DatasetType:  "kupasi_v21",

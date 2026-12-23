@@ -32,15 +32,17 @@ type ManifestDetail struct {
 	Groups []ManifestGroupStat `json:"groups"` // 各任务分组统计列表
 }
 
-// ManifestItem 清单内单条不可变 episode 快照记录。
+// ManifestItem 清单内单条不可变下载记录快照（业务标识、亲和分组与本地目录结构分离）。
 type ManifestItem struct {
 	ID            int64   `json:"id"`              // 自增主键
 	ManifestID    string  `json:"manifest_id"`     // 所属清单 ID
-	EpisodeID     string  `json:"episode_id"`      // 业务 episode_id
+	EpisodeID     string  `json:"episode_id"`      // 业务记录原始 ID（纯溯源标识）
 	Bucket        string  `json:"bucket"`          // 已解析的真实 MinIO 桶名
 	MinioPrefix   string  `json:"minio_prefix"`    // 已规范化的 MinIO 前缀（以 '/' 结尾）
-	TaskGroup     string  `json:"task_group"`      // 一级目录分组名与同盘亲和分组键
-	SubTaskGroup  string  `json:"sub_task_group"`  // 二级可选目录分组名（为空省略该层）
+	TaskGroup     string  `json:"task_group"`      // 分盘亲和分组键（不强制耦合本地目录）
+	ParentDir     string  `json:"parent_dir"`      // 本地相对父目录（支持任意多级 '/' 分隔，留空无父目录）
+	FolderName    string  `json:"folder_name"`     // 单条记录专属文件夹名（净化后的单段目录名）
+	LocalRelPath  string  `json:"local_rel_path"`  // 规范化后的最终本地相对路径（<parent_dir>/<folder_name>）
 	ExpectedSize  int64   `json:"expected_size"`   // 预估字节大小
 	DurationSec   float64 `json:"duration_sec"`    // 预估时长（秒）
 	DatasetType   string  `json:"dataset_type"`    // 数据格式标识

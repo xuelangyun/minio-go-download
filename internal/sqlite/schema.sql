@@ -60,21 +60,24 @@ CREATE TABLE IF NOT EXISTS manifests (
   updated_at          TEXT NOT NULL
 );
 
--- 5. 数据集清单明细表（不可变快照，可反复被多个 download_run 引用）
+-- 5. 数据集清单明细表（不可变快照，业务标识、分盘亲和键与本地目录结构彻底分离）
 CREATE TABLE IF NOT EXISTS manifest_items (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   manifest_id     TEXT NOT NULL,               -- 所属清单 ID
-  episode_id      TEXT NOT NULL,               -- 业务 episode_id
+  episode_id      TEXT NOT NULL,               -- 业务记录原始 ID（纯溯源标识，不强制充当文件夹名）
   bucket          TEXT NOT NULL,               -- 已解析的真实 MinIO 桶名
   minio_prefix    TEXT NOT NULL,               -- 已规范化的 MinIO 前缀（以 '/' 结尾）
-  task_group      TEXT NOT NULL,               -- 一级目录分组名与同盘亲和分组键
-  sub_task_group  TEXT NOT NULL DEFAULT '',    -- 二级可选目录分组名（为空则省略该层）
+  task_group      TEXT NOT NULL,               -- 分盘亲和分组键（同组优先落同一块 SSD，不强制耦合目录层级）
+  parent_dir      TEXT NOT NULL DEFAULT '',    -- 本地相对父目录（支持任意多级 '/' 分隔，留空表示直接置于盘数据根目录）
+  folder_name     TEXT NOT NULL,               -- 单条记录专属文件夹名（净化后的单段目录名）
+  local_rel_path  TEXT NOT NULL,               -- 规范化后的最终本地相对路径（<parent_dir>/<folder_name>）
   expected_size   INTEGER NOT NULL DEFAULT 0,  -- 预估字节大小
   duration_sec    REAL NOT NULL DEFAULT 0,     -- 预估时长（秒）
   dataset_type    TEXT NOT NULL DEFAULT '',    -- 数据格式标识
   extra_meta_json TEXT NOT NULL DEFAULT '{}',  -- SQL 返回的其他扩展列 JSON
   FOREIGN KEY (manifest_id) REFERENCES manifests(manifest_id) ON DELETE CASCADE,
-  UNIQUE (manifest_id, bucket, minio_prefix)
+  UNIQUE (manifest_id, bucket, minio_prefix),
+  UNIQUE (manifest_id, local_rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_manifest_items_mid_group
   ON manifest_items (manifest_id, task_group);
@@ -140,10 +143,11 @@ CREATE TABLE IF NOT EXISTS download_run_items (
   episode_id         TEXT NOT NULL,             -- 冗余方便查询展示
   bucket             TEXT NOT NULL,             -- MinIO 桶
   minio_prefix       TEXT NOT NULL,             -- MinIO 前缀
-  task_group         TEXT NOT NULL,             -- 一级目录
-  sub_task_group     TEXT NOT NULL DEFAULT '',  -- 二级可选目录
+  task_group         TEXT NOT NULL,             -- 分盘亲和分组键
+  parent_dir         TEXT NOT NULL DEFAULT '',  -- 本地相对父目录（支持任意多级）
+  folder_name        TEXT NOT NULL,             -- 单条记录专属文件夹名
   assigned_disk_uuid TEXT NOT NULL DEFAULT '',  -- 当前分配的 SSD disk_uuid
-  local_rel_path     TEXT NOT NULL DEFAULT '',  -- 相对盘数据目录的净化后路径
+  local_rel_path     TEXT NOT NULL,             -- 最终本地相对路径（<parent_dir>/<folder_name>）
   status             TEXT NOT NULL,             -- PENDING/DOWNLOADING/COMPLETED/SKIPPED_EMPTY/FAILED
   file_count         INTEGER NOT NULL DEFAULT 0,-- 实际拉取到的文件数量
   expected_bytes     INTEGER NOT NULL DEFAULT 0,-- 预估大小

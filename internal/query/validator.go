@@ -48,8 +48,10 @@ type ContractCheckResult struct {
 	MinioPathIdx        int      // minio_path 列索引
 	BucketIdx           int      // bucket 列索引
 	MinioPrefixIdx      int      // minio_prefix 列索引
-	TaskGroupIdx        int      // task_group 列索引
-	SubTaskGroupIdx     int      // sub_task_group 列索引
+	TaskGroupIdx        int      // task_group 列索引（分盘亲和分组键）
+	ParentDirIdx        int      // parent_dir 列索引（本地多级相对父目录，-1 表示未显式提供）
+	FolderNameIdx       int      // folder_name 列索引（单条专属文件夹名）
+	LocalRelPathIdx     int      // local_rel_path 列索引（完整相对路径直出覆盖）
 	ExpectedSizeIdx     int      // expected_size 列索引
 	DurationIdx         int      // duration 列索引
 	DatasetTypeIdx      int      // dataset_type 列索引
@@ -65,7 +67,9 @@ func CheckContractColumns(colNames []string) ContractCheckResult {
 		BucketIdx:       -1,
 		MinioPrefixIdx:  -1,
 		TaskGroupIdx:    -1,
-		SubTaskGroupIdx: -1,
+		ParentDirIdx:    -1,
+		FolderNameIdx:   -1,
+		LocalRelPathIdx: -1,
 		ExpectedSizeIdx: -1,
 		DurationIdx:     -1,
 		DatasetTypeIdx:  -1,
@@ -99,10 +103,20 @@ func CheckContractColumns(colNames []string) ContractCheckResult {
 			if res.TaskGroupIdx == -1 {
 				res.TaskGroupIdx = i
 			}
-		case "sub_task_group":
-			role = "sub_task_group"
-			if res.SubTaskGroupIdx == -1 {
-				res.SubTaskGroupIdx = i
+		case "parent_dir":
+			role = "parent_dir"
+			if res.ParentDirIdx == -1 {
+				res.ParentDirIdx = i
+			}
+		case "folder_name":
+			role = "folder_name"
+			if res.FolderNameIdx == -1 {
+				res.FolderNameIdx = i
+			}
+		case "local_rel_path":
+			role = "local_rel_path"
+			if res.LocalRelPathIdx == -1 {
+				res.LocalRelPathIdx = i
 			}
 		case "expected_size":
 			role = "expected_size"

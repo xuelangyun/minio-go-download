@@ -72,7 +72,8 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
   };
 
   const columns: ColumnsType<DownloadRunItemView> = [
-    { title: 'episode_id', dataIndex: 'episode_id', key: 'episode_id', width: 210, ellipsis: true },
+    { title: '业务 ID (episode_id)', dataIndex: 'episode_id', key: 'episode_id', width: 150, ellipsis: true },
+    { title: '文件夹名 (folder_name)', dataIndex: 'folder_name', key: 'folder_name', width: 210, ellipsis: true },
     {
       title: '状态',
       dataIndex: 'status',
@@ -96,7 +97,7 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
           <Tag>待分配</Tag>
         ),
     },
-    { title: '本地相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 260, ellipsis: true },
+    { title: '最终本地相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 280, ellipsis: true },
     {
       title: '文件数',
       dataIndex: 'file_count',

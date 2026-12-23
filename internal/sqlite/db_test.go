@@ -48,6 +48,9 @@ func TestSQLiteOpenMigrateAndManifestCRUD(t *testing.T) {
 			Bucket:       "rocp-data",
 			MinioPrefix:  "collect-data/a/",
 			TaskGroup:    "group_a",
+			ParentDir:    "group_a",
+			FolderName:   "a",
+			LocalRelPath: "group_a/a",
 			ExpectedSize: 1024,
 			DurationSec:  12.5,
 			DatasetType:  "galbot_v22",
@@ -58,6 +61,9 @@ func TestSQLiteOpenMigrateAndManifestCRUD(t *testing.T) {
 			Bucket:       "rocp-data",
 			MinioPrefix:  "collect-data/a/",
 			TaskGroup:    "group_a",
+			ParentDir:    "group_a",
+			FolderName:   "a",
+			LocalRelPath: "group_a/a",
 			ExpectedSize: 1024,
 			DurationSec:  12.5,
 			DatasetType:  "galbot_v22",
@@ -87,10 +93,10 @@ func TestResetInterruptedRunsRecomputesAggregates(t *testing.T) {
 		SourceSQL:   "SELECT 1",
 		DatasetType: "galbot_v22",
 	}, []model.ManifestItem{
-		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g", ExpectedSize: 1000},
-		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g", ExpectedSize: 500},
-		{EpisodeID: "ep_3", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g", ExpectedSize: 2000},
-		{EpisodeID: "ep_4", Bucket: "b", MinioPrefix: "p/4/", TaskGroup: "g", ExpectedSize: 3000},
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g", FolderName: "ep_1", LocalRelPath: "g/ep_1", ExpectedSize: 1000},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g", FolderName: "ep_2", LocalRelPath: "g/ep_2", ExpectedSize: 500},
+		{EpisodeID: "ep_3", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g", FolderName: "ep_3", LocalRelPath: "g/ep_3", ExpectedSize: 2000},
+		{EpisodeID: "ep_4", Bucket: "b", MinioPrefix: "p/4/", TaskGroup: "g", FolderName: "ep_4", LocalRelPath: "g/ep_4", ExpectedSize: 3000},
 	}); err != nil {
 		t.Fatalf("创建测试清单失败: %v", err)
 	}
@@ -211,11 +217,15 @@ func TestDeleteManifestIndexesAndLargeCascade(t *testing.T) {
 	makeItems := func(prefix string) []model.ManifestItem {
 		out := make([]model.ManifestItem, 0, n)
 		for i := 0; i < n; i++ {
+			ep := fmt.Sprintf("%s_ep_%d", prefix, i)
 			out = append(out, model.ManifestItem{
-				EpisodeID:    fmt.Sprintf("%s_ep_%d", prefix, i),
+				EpisodeID:    ep,
 				Bucket:       "b",
 				MinioPrefix:  fmt.Sprintf("%s/%d/", prefix, i),
 				TaskGroup:    "g",
+				ParentDir:    "g",
+				FolderName:   ep,
+				LocalRelPath: "g/" + ep,
 				ExpectedSize: 1024,
 			})
 		}

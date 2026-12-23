@@ -66,22 +66,114 @@ func SanitizePathSegment(raw string, maxRunes int) string {
 	return out
 }
 
-// BuildEpisodeRelPath 按锁定模板组装单条 episode 相对盘数据目录的路径（斜杠风格，供落库与展示）：
-// <task_group>/<可选 sub_task_group>/<episode_id>，当 sub_task_group 净化后为空时省略该层。
-func BuildEpisodeRelPath(taskGroup, subTaskGroup, episodeID string) string {
-	tg := SanitizePathSegment(taskGroup, 80)
-	if tg == "" {
-		tg = "default_task"
+// LocalTargetInput 描述计算单条记录本地落盘目录所需的输入参数。
+type LocalTargetInput struct {
+	ExplicitLocalRelPath string // SQL 列 local_rel_path（最高优先级，非空时拆分为 parent_dir + folder_name）
+	HasParentDir         bool   // SQL 结果集中是否显式包含 parent_dir 列（区分“显式留空无父目录”与“未提供该列”）
+	ParentDir            string // SQL 列 parent_dir（支持任意多级 '/' 分隔）
+	FolderName           string // SQL 列 folder_name（专属单条文件夹名）
+	TaskGroup            string // 分盘亲和分组键（未提供 parent_dir 列时作为默认父目录）
+	EpisodeID            string // 业务原始 ID（未提供 folder_name 列时兜底作为文件夹名）
+	MinioPrefix          string // MinIO 前缀（仅在 folder_name 与 episode_id 均为空时取末段兜底）
+}
+
+// ResolvedLocalTarget 规范化后的本地目录分解结果。
+type ResolvedLocalTarget struct {
+	ParentDir    string // 多级相对父目录（斜杠风格，无前导/尾随 '/'，可为空）
+	FolderName   string // 净化后的单条专属文件夹名（单段，保证非空）
+	LocalRelPath string // 最终相对盘数据目录的路径（<parent_dir>/<folder_name> 或 <folder_name>）
+}
+
+// SanitizeRelDir 对任意多级相对目录进行逐段净化（统一转 '/'、丢弃 '.'、阻断 '..'、规避 Windows 非法字符与保留名）。
+func SanitizeRelDir(raw string, maxSegRunes int) string {
+	clean := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	clean = strings.Trim(clean, "/")
+	if clean == "" {
+		return ""
 	}
-	stg := SanitizePathSegment(subTaskGroup, 80)
-	ep := SanitizePathSegment(episodeID, 120)
-	if ep == "" {
-		ep = "unknown_episode"
+	parts := strings.Split(clean, "/")
+	safeParts := make([]string, 0, len(parts))
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" || trimmed == "." {
+			continue
+		}
+		if trimmed == ".." {
+			safeParts = append(safeParts, "_up_")
+			continue
+		}
+		seg := SanitizePathSegment(trimmed, maxSegRunes)
+		if seg != "" {
+			safeParts = append(safeParts, seg)
+		}
 	}
-	if stg != "" {
-		return path.Join(tg, stg, ep)
+	return path.Join(safeParts...)
+}
+
+// lastNonEmptySegment 提取斜杠路径的最后一个非空段。
+func lastNonEmptySegment(raw string) string {
+	clean := strings.Trim(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"), "/")
+	if clean == "" {
+		return ""
 	}
-	return path.Join(tg, ep)
+	if idx := strings.LastIndexByte(clean, '/'); idx >= 0 {
+		return clean[idx+1:]
+	}
+	return clean
+}
+
+// ResolveLocalTarget 按统一优先级解耦并规范化单条记录的本地目录结构：
+// 1. 若显式提供 local_rel_path，逐段净化后拆分为 parent_dir + folder_name；
+// 2. 否则 folder_name 取 SQL folder_name -> episode_id -> minio_prefix 末段 -> "unknown_item"；
+// 3. parent_dir 若 SQL 含 parent_dir 列则严格采用（空值表示直接置于数据根目录），否则回退为净化后的 task_group。
+func ResolveLocalTarget(in LocalTargetInput) ResolvedLocalTarget {
+	if strings.TrimSpace(in.ExplicitLocalRelPath) != "" {
+		full := SanitizeRelDir(in.ExplicitLocalRelPath, 120)
+		if full != "" && full != "." {
+			parent := ""
+			folder := full
+			if idx := strings.LastIndexByte(full, '/'); idx >= 0 {
+				parent = full[:idx]
+				folder = full[idx+1:]
+			}
+			return ResolvedLocalTarget{
+				ParentDir:    parent,
+				FolderName:   folder,
+				LocalRelPath: full,
+			}
+		}
+	}
+
+	folder := SanitizePathSegment(in.FolderName, 120)
+	if folder == "" {
+		folder = SanitizePathSegment(in.EpisodeID, 120)
+	}
+	if folder == "" {
+		folder = SanitizePathSegment(lastNonEmptySegment(in.MinioPrefix), 120)
+	}
+	if folder == "" {
+		folder = "unknown_item"
+	}
+
+	var parent string
+	if in.HasParentDir {
+		parent = SanitizeRelDir(in.ParentDir, 80)
+	} else {
+		parent = SanitizePathSegment(in.TaskGroup, 80)
+	}
+	if parent == "." {
+		parent = ""
+	}
+
+	localRel := folder
+	if parent != "" {
+		localRel = path.Join(parent, folder)
+	}
+	return ResolvedLocalTarget{
+		ParentDir:    parent,
+		FolderName:   folder,
+		LocalRelPath: localRel,
+	}
 }
 
 // SanitizeObjectRelPath 净化 MinIO 对象在 episode 内部的相对路径，彻底阻断 ".." 路径穿越。

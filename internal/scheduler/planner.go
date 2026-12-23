@@ -176,13 +176,24 @@ func BuildAffinityPlan(manifestID string, items []model.ManifestItem, candidates
 		}
 	}
 
-	// 按原始 manifest_items 顺序输出每条 episode 的分配结果
+	// 按原始 manifest_items 顺序输出每条记录的分配结果与规范化本地路径
 	assignments := make([]PlannedItemAssignment, 0, len(items))
 	for _, it := range items {
+		localRel := it.LocalRelPath
+		if localRel == "" {
+			localRel = disk.ResolveLocalTarget(disk.LocalTargetInput{
+				HasParentDir: it.ParentDir != "",
+				ParentDir:    it.ParentDir,
+				FolderName:   it.FolderName,
+				TaskGroup:    it.TaskGroup,
+				EpisodeID:    it.EpisodeID,
+				MinioPrefix:  it.MinioPrefix,
+			}).LocalRelPath
+		}
 		assignments = append(assignments, PlannedItemAssignment{
 			Item:             it,
 			AssignedDiskUUID: assignByItemID[it.ID],
-			LocalRelPath:     disk.BuildEpisodeRelPath(it.TaskGroup, it.SubTaskGroup, it.EpisodeID),
+			LocalRelPath:     localRel,
 		})
 	}
 

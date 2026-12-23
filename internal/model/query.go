@@ -49,7 +49,7 @@ type QuotaOptions struct {
 type SqlPreviewColumn struct {
 	Name         string `json:"name"`          // 列名
 	DataType     string `json:"data_type"`     // PG 数据类型名称
-	ContractRole string `json:"contract_role"` // 契约角色：episode_id/minio_path/bucket/minio_prefix/task_group/sub_task_group/expected_size/duration/dataset_type/extra
+	ContractRole string `json:"contract_role"` // 契约角色：episode_id/minio_path/bucket/minio_prefix/task_group/parent_dir/folder_name/local_rel_path/expected_size/duration/dataset_type/extra
 }
 
 // SqlPreviewCell 描述单个单元格的强类型文本化展示值。

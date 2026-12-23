@@ -40,9 +40,10 @@ func (s *Store) CreateManifestWithItems(ctx context.Context, summary model.Manif
 
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT OR IGNORE INTO manifest_items (
-			manifest_id, episode_id, bucket, minio_prefix, task_group, sub_task_group,
+			manifest_id, episode_id, bucket, minio_prefix, task_group,
+			parent_dir, folder_name, local_rel_path,
 			expected_size, duration_sec, dataset_type, extra_meta_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return model.ManifestSummary{}, err
@@ -62,8 +63,8 @@ func (s *Store) CreateManifestWithItems(ctx context.Context, summary model.Manif
 		}
 		res, err := stmt.ExecContext(ctx,
 			summary.ManifestID, item.EpisodeID, item.Bucket, item.MinioPrefix,
-			item.TaskGroup, item.SubTaskGroup, item.ExpectedSize, item.DurationSec,
-			item.DatasetType, extra,
+			item.TaskGroup, item.ParentDir, item.FolderName, item.LocalRelPath,
+			item.ExpectedSize, item.DurationSec, item.DatasetType, extra,
 		)
 		if err != nil {
 			return model.ManifestSummary{}, fmt.Errorf("插入清单明细失败: %w", err)
@@ -224,9 +225,9 @@ func (s *Store) ListManifestItems(ctx context.Context, manifestID, taskGroup, ke
 		args = append(args, tg)
 	}
 	if kw := strings.TrimSpace(keyword); kw != "" {
-		conds = append(conds, "(episode_id LIKE ? OR minio_prefix LIKE ? OR task_group LIKE ?)")
+		conds = append(conds, "(episode_id LIKE ? OR folder_name LIKE ? OR local_rel_path LIKE ? OR minio_prefix LIKE ? OR task_group LIKE ?)")
 		like := "%" + kw + "%"
-		args = append(args, like, like, like)
+		args = append(args, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(conds, " AND ")
 
@@ -237,7 +238,8 @@ func (s *Store) ListManifestItems(ctx context.Context, manifestID, taskGroup, ke
 
 	qArgs := append(args, pageSize, offset)
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, manifest_id, episode_id, bucket, minio_prefix, task_group, sub_task_group,
+		SELECT id, manifest_id, episode_id, bucket, minio_prefix, task_group,
+			parent_dir, folder_name, local_rel_path,
 			expected_size, duration_sec, dataset_type, extra_meta_json
 		FROM manifest_items
 		WHERE `+whereSQL+`
@@ -254,8 +256,8 @@ func (s *Store) ListManifestItems(ctx context.Context, manifestID, taskGroup, ke
 		var it model.ManifestItem
 		if err := rows.Scan(
 			&it.ID, &it.ManifestID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.SubTaskGroup, &it.ExpectedSize, &it.DurationSec,
-			&it.DatasetType, &it.ExtraMetaJSON,
+			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.LocalRelPath,
+			&it.ExpectedSize, &it.DurationSec, &it.DatasetType, &it.ExtraMetaJSON,
 		); err != nil {
 			return model.PageResult[model.ManifestItem]{}, err
 		}
@@ -272,7 +274,8 @@ func (s *Store) ListManifestItems(ctx context.Context, manifestID, taskGroup, ke
 // GetAllManifestItems 读取清单内全部明细（供分盘规划器与创建下载批次使用）。
 func (s *Store) GetAllManifestItems(ctx context.Context, manifestID string) ([]model.ManifestItem, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT id, manifest_id, episode_id, bucket, minio_prefix, task_group, sub_task_group,
+		SELECT id, manifest_id, episode_id, bucket, minio_prefix, task_group,
+			parent_dir, folder_name, local_rel_path,
 			expected_size, duration_sec, dataset_type, extra_meta_json
 		FROM manifest_items
 		WHERE manifest_id = ?
@@ -288,8 +291,8 @@ func (s *Store) GetAllManifestItems(ctx context.Context, manifestID string) ([]m
 		var it model.ManifestItem
 		if err := rows.Scan(
 			&it.ID, &it.ManifestID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.SubTaskGroup, &it.ExpectedSize, &it.DurationSec,
-			&it.DatasetType, &it.ExtraMetaJSON,
+			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.LocalRelPath,
+			&it.ExpectedSize, &it.DurationSec, &it.DatasetType, &it.ExtraMetaJSON,
 		); err != nil {
 			return nil, err
 		}

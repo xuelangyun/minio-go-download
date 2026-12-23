@@ -24,7 +24,9 @@ const CONTRACT_LABELS: Record<string, string> = {
   bucket: 'bucket',
   minio_prefix: 'minio_prefix',
   task_group: 'task_group',
-  sub_task_group: 'sub_task_group',
+  parent_dir: 'parent_dir',
+  folder_name: 'folder_name',
+  local_rel_path: 'local_rel_path',
   expected_size: 'expected_size',
   duration: 'duration',
   dataset_type: 'dataset_type',
@@ -51,7 +53,14 @@ export const PreviewResultGrid: React.FC<PreviewResultGridProps> = ({
           ) : null}
         </Space>
       ),
-      size: col.contract_role === 'minio_path' || col.contract_role === 'minio_prefix' ? 320 : 165,
+      size:
+        col.contract_role === 'minio_path' ||
+        col.contract_role === 'minio_prefix' ||
+        col.contract_role === 'local_rel_path'
+          ? 320
+          : col.contract_role === 'parent_dir' || col.contract_role === 'folder_name'
+            ? 240
+            : 165,
       accessorFn: (row) => (row[idx]?.is_null ? null : row[idx]?.text ?? ''),
       cell: (info) => {
         const val = info.getValue();

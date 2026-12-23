@@ -20,7 +20,8 @@ var csvHeader = []string{
 	"episode_id",
 	"dataset_type",
 	"task_group",
-	"sub_task_group",
+	"parent_dir",
+	"folder_name",
 	"bucket",
 	"minio_prefix",
 	"local_rel_path",
@@ -84,7 +85,8 @@ func (w *DiskCSVWriter) AppendCompleted(item model.DownloadRunItemView, diskUUID
 		item.EpisodeID,
 		item.DatasetType,
 		item.TaskGroup,
-		item.SubTaskGroup,
+		item.ParentDir,
+		item.FolderName,
 		item.Bucket,
 		item.MinioPrefix,
 		item.LocalRelPath,
@@ -162,6 +164,8 @@ func (w *DiskCSVWriter) ensureInitLocked() error {
 
 	cr := csv.NewReader(f)
 	rowIdx := 0
+	epCol := 0
+	relCol := 7
 	for {
 		rec, rErr := cr.Read()
 		if errors.Is(rErr, io.EOF) {
@@ -172,10 +176,18 @@ func (w *DiskCSVWriter) ensureInitLocked() error {
 		}
 		rowIdx++
 		if rowIdx == 1 {
-			continue // 跳过表头
+			for idx, col := range rec {
+				switch strings.TrimSpace(col) {
+				case "episode_id":
+					epCol = idx
+				case "local_rel_path":
+					relCol = idx
+				}
+			}
+			continue // 跳过表头并动态识别去重列索引
 		}
-		if len(rec) >= 7 {
-			key := strings.TrimSpace(rec[0]) + "\x00" + strings.TrimSpace(rec[6])
+		if epCol < len(rec) && relCol < len(rec) {
+			key := strings.TrimSpace(rec[epCol]) + "\x00" + strings.TrimSpace(rec[relCol])
 			w.seen[key] = struct{}{}
 		}
 	}

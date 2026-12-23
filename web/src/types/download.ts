@@ -98,10 +98,12 @@ export interface DownloadRunItemView {
   bucket: string;
   /** MinIO 前缀 */
   minio_prefix: string;
-  /** 一级分组 */
+  /** 分盘亲和分组键 */
   task_group: string;
-  /** 二级可选分组 */
-  sub_task_group: string;
+  /** 本地相对父目录（支持任意多级） */
+  parent_dir: string;
+  /** 单条记录专属文件夹名 */
+  folder_name: string;
   /** 数据集类型 */
   dataset_type: string;
   /** 时长秒数 */

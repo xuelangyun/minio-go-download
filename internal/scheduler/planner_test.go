@@ -9,11 +9,11 @@ import (
 func TestBuildAffinityPlanWholeGroupAndOverflow(t *testing.T) {
 	items := []model.ManifestItem{
 		// Group A: 600 bytes (300 + 300) -> 完整落盘
-		{ID: 1, EpisodeID: "a1", TaskGroup: "group_a", ExpectedSize: 300},
-		{ID: 2, EpisodeID: "a2", TaskGroup: "group_a", ExpectedSize: 300},
+		{ID: 1, EpisodeID: "a1", TaskGroup: "group_a", FolderName: "a1", LocalRelPath: "group_a/a1", ExpectedSize: 300},
+		{ID: 2, EpisodeID: "a2", TaskGroup: "group_a", FolderName: "a2", LocalRelPath: "group_a/a2", ExpectedSize: 300},
 		// Group B: 900 bytes (500 + 400) -> 单盘最大 700 装不下整组，应按完整 episode 溢出到两块盘
-		{ID: 3, EpisodeID: "b1", TaskGroup: "group_b", ExpectedSize: 500},
-		{ID: 4, EpisodeID: "b2", TaskGroup: "group_b", ExpectedSize: 400},
+		{ID: 3, EpisodeID: "b1", TaskGroup: "group_b", FolderName: "b1", LocalRelPath: "group_b/b1", ExpectedSize: 500},
+		{ID: 4, EpisodeID: "b2", TaskGroup: "group_b", FolderName: "b2", LocalRelPath: "group_b/b2", ExpectedSize: 400},
 	}
 
 	candidates := []CandidateDisk{
@@ -45,8 +45,8 @@ func TestBuildAffinityPlanWholeGroupAndOverflow(t *testing.T) {
 
 func TestBuildAffinityPlanInsufficientCapacity(t *testing.T) {
 	items := []model.ManifestItem{
-		{ID: 1, EpisodeID: "e1", TaskGroup: "g1", ExpectedSize: 600},
-		{ID: 2, EpisodeID: "e2", TaskGroup: "g1", ExpectedSize: 600},
+		{ID: 1, EpisodeID: "e1", TaskGroup: "g1", FolderName: "e1", LocalRelPath: "g1/e1", ExpectedSize: 600},
+		{ID: 2, EpisodeID: "e2", TaskGroup: "g1", FolderName: "e2", LocalRelPath: "g1/e2", ExpectedSize: 600},
 	}
 	candidates := []CandidateDisk{
 		{DiskUUID: "disk-1", Label: "SSD-1", UsableBytes: 700},

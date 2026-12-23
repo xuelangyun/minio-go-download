@@ -48,22 +48,26 @@ export interface ManifestDetail extends ManifestSummary {
   groups: ManifestGroupStat[];
 }
 
-/** 清单明细快照条目 */
+/** 清单明细快照条目（业务标识、亲和分组与本地目录结构分离） */
 export interface ManifestItem {
   /** 主键 ID */
   id: number;
   /** 所属清单 ID */
   manifest_id: string;
-  /** 业务 episode_id */
+  /** 业务记录原始 ID（纯溯源标识） */
   episode_id: string;
   /** 解析后的真实 MinIO 桶 */
   bucket: string;
   /** 规范化 MinIO 前缀 */
   minio_prefix: string;
-  /** 一级任务分组 */
+  /** 分盘亲和分组键（同组优先落同一块 SSD） */
   task_group: string;
-  /** 二级可选子分组 */
-  sub_task_group: string;
+  /** 本地相对父目录（支持任意多级 '/' 分隔） */
+  parent_dir: string;
+  /** 单条记录专属文件夹名 */
+  folder_name: string;
+  /** 规范化后的最终本地相对路径 */
+  local_rel_path: string;
   /** 预估大小 */
   expected_size: number;
   /** 预估时长（秒） */

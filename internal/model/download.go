@@ -88,8 +88,9 @@ type DownloadRunItemView struct {
 	EpisodeID         string  `json:"episode_id"`          // 业务 episode_id
 	Bucket            string  `json:"bucket"`              // MinIO 桶名
 	MinioPrefix       string  `json:"minio_prefix"`        // MinIO 前缀
-	TaskGroup         string  `json:"task_group"`          // 一级目录分组名
-	SubTaskGroup      string  `json:"sub_task_group"`      // 二级可选目录分组名
+	TaskGroup         string  `json:"task_group"`          // 分盘亲和分组键
+	ParentDir         string  `json:"parent_dir"`          // 本地相对父目录（支持任意多级）
+	FolderName        string  `json:"folder_name"`         // 单条记录专属文件夹名
 	DatasetType       string  `json:"dataset_type"`        // 数据集类型
 	DurationSec       float64 `json:"duration_sec"`        // 时长（秒）
 	ExtraMetaJSON     string  `json:"extra_meta_json"`     // 扩展元数据 JSON

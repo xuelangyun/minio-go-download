@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"minio-downloader/internal/disk"
 	"minio-downloader/internal/minioext"
 	"minio-downloader/internal/model"
 	"minio-downloader/internal/pg"
@@ -287,6 +288,7 @@ func (s *Service) CommitManifest(ctx context.Context, req model.CommitManifestRe
 	manifestID := "man_" + uuid.NewString()
 	items := make([]model.ManifestItem, 0, 256)
 	seenKeys := make(map[string]struct{})
+	seenLocalPaths := make(map[string]string)
 	var duplicateSkipped int64
 	detectedDataset := strings.TrimSpace(req.DatasetType)
 
@@ -362,7 +364,6 @@ func (s *Service) CommitManifest(ctx context.Context, req model.CommitManifestRe
 		if decision == QuotaStop {
 			break
 		}
-		seenKeys[dedupKey] = struct{}{}
 
 		taskGroup := name
 		if contract.TaskGroupIdx >= 0 {
@@ -370,10 +371,39 @@ func (s *Service) CommitManifest(ctx context.Context, req model.CommitManifestRe
 				taskGroup = tg
 			}
 		}
-		subTaskGroup := ""
-		if contract.SubTaskGroupIdx >= 0 {
-			subTaskGroup = strings.TrimSpace(formatPreviewCell(vals[contract.SubTaskGroupIdx]).Text)
+
+		var rawParentDir, rawFolderName, rawLocalRel string
+		hasParentDir := contract.ParentDirIdx >= 0
+		if hasParentDir {
+			rawParentDir = strings.TrimSpace(formatPreviewCell(vals[contract.ParentDirIdx]).Text)
 		}
+		if contract.FolderNameIdx >= 0 {
+			rawFolderName = strings.TrimSpace(formatPreviewCell(vals[contract.FolderNameIdx]).Text)
+		}
+		if contract.LocalRelPathIdx >= 0 {
+			rawLocalRel = strings.TrimSpace(formatPreviewCell(vals[contract.LocalRelPathIdx]).Text)
+		}
+
+		localTarget := disk.ResolveLocalTarget(disk.LocalTargetInput{
+			ExplicitLocalRelPath: rawLocalRel,
+			HasParentDir:         hasParentDir,
+			ParentDir:            rawParentDir,
+			FolderName:           rawFolderName,
+			TaskGroup:            taskGroup,
+			EpisodeID:            epID,
+			MinioPrefix:          resolved.Prefix,
+		})
+		// 以小写口径拦截本地目录冲突，防止在 Windows/exFAT 等大小写不敏感文件系统上相互覆盖
+		normLocalKey := strings.ToLower(localTarget.LocalRelPath)
+		if prevSrc, exists := seenLocalPaths[normLocalKey]; exists {
+			return model.ManifestSummary{}, fmt.Errorf(
+				"检测到本地目录冲突：%s/%s 与 %s 均映射到 %q；请检查 SQL 中的 folder_name / parent_dir / local_rel_path 确保单条目录唯一",
+				resolved.Bucket, resolved.Prefix, prevSrc, localTarget.LocalRelPath,
+			)
+		}
+
+		seenKeys[dedupKey] = struct{}{}
+		seenLocalPaths[normLocalKey] = resolved.Bucket + "/" + resolved.Prefix
 
 		extraJSON := buildExtraMetaJSON(colNames, contract.Roles, vals)
 		items = append(items, model.ManifestItem{
@@ -382,7 +412,9 @@ func (s *Service) CommitManifest(ctx context.Context, req model.CommitManifestRe
 			Bucket:        resolved.Bucket,
 			MinioPrefix:   resolved.Prefix,
 			TaskGroup:     taskGroup,
-			SubTaskGroup:  subTaskGroup,
+			ParentDir:     localTarget.ParentDir,
+			FolderName:    localTarget.FolderName,
+			LocalRelPath:  localTarget.LocalRelPath,
 			ExpectedSize:  expectedSize,
 			DurationSec:   durSec,
 			DatasetType:   rowDataset,

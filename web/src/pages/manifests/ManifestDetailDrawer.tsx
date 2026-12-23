@@ -90,18 +90,20 @@ export const ManifestDetailDrawer: React.FC<ManifestDetailDrawerProps> = ({ mani
   ];
 
   const itemColumns: ColumnsType<ManifestItem> = [
-    { title: 'episode_id', dataIndex: 'episode_id', key: 'episode_id', width: 220, ellipsis: true },
-    { title: '桶名', dataIndex: 'bucket', key: 'bucket', width: 130, render: (b: string) => <Tag>{b}</Tag> },
-    { title: 'MinIO 前缀', dataIndex: 'minio_prefix', key: 'minio_prefix', ellipsis: true },
-    { title: '一级分组', dataIndex: 'task_group', key: 'task_group', width: 140, ellipsis: true },
+    { title: '业务 ID (episode_id)', dataIndex: 'episode_id', key: 'episode_id', width: 150, ellipsis: true },
+    { title: '文件夹名 (folder_name)', dataIndex: 'folder_name', key: 'folder_name', width: 220, ellipsis: true },
     {
-      title: '二级子分组',
-      dataIndex: 'sub_task_group',
-      key: 'sub_task_group',
-      width: 110,
+      title: '父级目录 (parent_dir)',
+      dataIndex: 'parent_dir',
+      key: 'parent_dir',
+      width: 170,
       ellipsis: true,
-      render: (v: string) => v || <Typography.Text type="secondary">（省略）</Typography.Text>,
+      render: (v: string) => v || <Typography.Text type="secondary">（根目录）</Typography.Text>,
     },
+    { title: '最终本地相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 260, ellipsis: true },
+    { title: '亲和分组', dataIndex: 'task_group', key: 'task_group', width: 130, ellipsis: true },
+    { title: '桶名', dataIndex: 'bucket', key: 'bucket', width: 120, render: (b: string) => <Tag>{b}</Tag> },
+    { title: 'MinIO 前缀', dataIndex: 'minio_prefix', key: 'minio_prefix', width: 240, ellipsis: true },
     {
       title: '预估大小',
       dataIndex: 'expected_size',
@@ -114,7 +116,7 @@ export const ManifestDetailDrawer: React.FC<ManifestDetailDrawerProps> = ({ mani
   return (
     <Drawer
       title={detail ? `清单详情：${detail.name}` : '清单详情'}
-      width={920}
+      width={1060}
       open={Boolean(manifestId)}
       onClose={onClose}
     >
@@ -173,7 +175,7 @@ export const ManifestDetailDrawer: React.FC<ManifestDetailDrawerProps> = ({ mani
                 <Input.Search
                   size="small"
                   allowClear
-                  placeholder="搜索 episode_id / 前缀"
+                  placeholder="搜索 ID / 文件夹名 / 路径"
                   style={{ width: 220 }}
                   onSearch={(v) => {
                     setKeyword(v);
@@ -188,7 +190,7 @@ export const ManifestDetailDrawer: React.FC<ManifestDetailDrawerProps> = ({ mani
               loading={loading}
               columns={itemColumns}
               dataSource={items}
-              scroll={{ x: 860 }}
+              scroll={{ x: 1380 }}
               pagination={{
                 current: page,
                 pageSize,

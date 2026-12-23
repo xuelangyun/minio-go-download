@@ -57,9 +57,9 @@ func (s *Store) CreateDownloadRun(
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO download_run_items (
 			run_id, manifest_item_id, episode_id, bucket, minio_prefix,
-			task_group, sub_task_group, assigned_disk_uuid, local_rel_path,
+			task_group, parent_dir, folder_name, assigned_disk_uuid, local_rel_path,
 			status, file_count, expected_bytes, actual_bytes, retry_count, reassign_count, error_msg, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`)
 	if err != nil {
 		return err
@@ -69,7 +69,7 @@ func (s *Store) CreateDownloadRun(
 	for _, it := range items {
 		_, err = stmt.ExecContext(ctx,
 			run.RunID, it.ManifestItemID, it.EpisodeID, it.Bucket, it.MinioPrefix,
-			it.TaskGroup, it.SubTaskGroup, it.AssignedDiskUUID, it.LocalRelPath,
+			it.TaskGroup, it.ParentDir, it.FolderName, it.AssignedDiskUUID, it.LocalRelPath,
 			it.Status, it.FileCount, it.ExpectedBytes, it.ActualBytes,
 			it.RetryCount, it.ReassignCount, it.ErrorMsg, now,
 		)
@@ -213,9 +213,9 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 		args = append(args, tg)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		conds = append(conds, "(i.episode_id LIKE ? OR i.minio_prefix LIKE ? OR i.error_msg LIKE ?)")
+		conds = append(conds, "(i.episode_id LIKE ? OR i.folder_name LIKE ? OR i.local_rel_path LIKE ? OR i.minio_prefix LIKE ? OR i.error_msg LIKE ?)")
 		like := "%" + kw + "%"
-		args = append(args, like, like, like)
+		args = append(args, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(conds, " AND ")
 
@@ -227,7 +227,7 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 	qArgs := append(args, filter.PageSize, offset)
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.sub_task_group, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
+			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
 			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
 			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
 			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
@@ -249,7 +249,7 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 		var it model.DownloadRunItemView
 		if err := rows.Scan(
 			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.SubTaskGroup, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
+			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
 			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
 			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
 			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
@@ -270,7 +270,7 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 func (s *Store) GetRunnableItems(ctx context.Context, runID string) ([]model.DownloadRunItemView, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.sub_task_group, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
+			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
 			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
 			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
 			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
@@ -291,7 +291,7 @@ func (s *Store) GetRunnableItems(ctx context.Context, runID string) ([]model.Dow
 		var it model.DownloadRunItemView
 		if err := rows.Scan(
 			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.SubTaskGroup, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
+			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
 			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
 			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
 			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
@@ -451,7 +451,7 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 
 	rows, err := tx.QueryContext(ctx, `
 		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.sub_task_group, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
+			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
 			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
 			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
 			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
@@ -472,7 +472,7 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 		var it model.DownloadRunItemView
 		if err := rows.Scan(
 			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.SubTaskGroup, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
+			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
 			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
 			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
 			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,

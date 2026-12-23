@@ -64,7 +64,14 @@ function buildQuickFilterSQL(f: QuickFilterState): string {
   'rocp-data' AS bucket,
   j.parent_key AS minio_prefix,
   COALESCE(NULLIF(j.task_name, ''), j.job_id::text, 'galbot_v22') AS task_group,
-  COALESCE(j.job_id::text, '') AS sub_task_group,
+  COALESCE(
+    NULLIF(concat_ws('/', NULLIF(btrim(COALESCE(j.task_name, '')), ''), NULLIF(j.job_id::text, '')), ''),
+    'galbot_v22'
+  ) AS parent_dir,
+  COALESCE(
+    NULLIF(regexp_replace(trim(both '/' from btrim(COALESCE(j.parent_key, ''))), '^.*/', ''), ''),
+    j.episode_id::text
+  ) AS folder_name,
   COALESCE(c.total_size, 0) AS expected_size,
   COALESCE(c.video_duration, j.content_time, 0) AS duration,
   'galbot_v22' AS dataset_type,
@@ -94,7 +101,11 @@ ORDER BY j.create_time DESC;`;
     ELSE rtrim(t.parent_key, '/') || '/' || t.episode_id
   END AS minio_path,
   COALESCE(NULLIF(t.task_name, ''), NULLIF(t.english_task_name, ''), 'kupasi_v21') AS task_group,
-  COALESCE(NULLIF(t.sub_scene_name, ''), '') AS sub_task_group,
+  concat_ws('/',
+    COALESCE(NULLIF(t.task_name, ''), NULLIF(t.english_task_name, ''), 'kupasi_v21'),
+    NULLIF(btrim(COALESCE(t.sub_scene_name, '')), '')
+  ) AS parent_dir,
+  t.episode_id AS folder_name,
   COALESCE(c.total_size, t.file_size, 0) AS expected_size,
   COALESCE(c.video_duration, 0) AS duration,
   'kupasi_v21' AS dataset_type,
@@ -118,7 +129,11 @@ ORDER BY t.create_time DESC;`;
   s.episode_id AS episode_id,
   s.parent_key AS minio_path,
   COALESCE(NULLIF(s.task_name, ''), s.data_source, 'scene_task') AS task_group,
-  COALESCE(NULLIF(s.sub_scene_name, ''), '') AS sub_task_group,
+  concat_ws('/',
+    COALESCE(NULLIF(s.task_name, ''), s.data_source, 'scene_task'),
+    NULLIF(btrim(COALESCE(s.sub_scene_name, '')), '')
+  ) AS parent_dir,
+  s.episode_id AS folder_name,
   COALESCE(s.file_size, 0) AS expected_size,
   COALESCE(s.video_duration, 0) AS duration,
   COALESCE(s.data_source, 'scene_task') AS dataset_type,
@@ -138,7 +153,11 @@ ORDER BY s.create_time DESC;`;
   x.episode_id AS episode_id,
   x.parent_key AS minio_path,
   COALESCE(NULLIF(x.task_name, ''), 'xindongli') AS task_group,
-  COALESCE(NULLIF(x.sub_scene_name, ''), '') AS sub_task_group,
+  concat_ws('/',
+    COALESCE(NULLIF(x.task_name, ''), 'xindongli'),
+    NULLIF(btrim(COALESCE(x.sub_scene_name, '')), '')
+  ) AS parent_dir,
+  x.episode_id AS folder_name,
   COALESCE(x.file_size, 0) AS expected_size,
   COALESCE(x.duration, 0) AS duration,
   'xindongli' AS dataset_type,

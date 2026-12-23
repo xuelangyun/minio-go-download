@@ -30,8 +30,8 @@ func TestValidateReadOnlySQL(t *testing.T) {
 }
 
 func TestCheckContractColumns(t *testing.T) {
-	c1 := CheckContractColumns([]string{"episode_id", "minio_path", "task_group", "sn_code"})
-	if !c1.Valid || c1.EpisodeIdx != 0 || c1.MinioPathIdx != 1 || c1.Roles[3] != "extra" {
+	c1 := CheckContractColumns([]string{"episode_id", "minio_path", "task_group", "parent_dir", "folder_name", "sn_code"})
+	if !c1.Valid || c1.EpisodeIdx != 0 || c1.MinioPathIdx != 1 || c1.ParentDirIdx != 3 || c1.FolderNameIdx != 4 || c1.Roles[5] != "extra" {
 		t.Fatalf("标准契约校验失败: %+v", c1)
 	}
 
