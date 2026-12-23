@@ -70,14 +70,16 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// applyWritePragmas 显式执行 WAL 与并发保护 PRAGMA。
+// applyWritePragmas 显式执行 WAL、增量空间回收与并发保护 PRAGMA。
 func applyWritePragmas(ctx context.Context, db *sql.DB) error {
 	pragmas := []string{
+		"PRAGMA auto_vacuum = INCREMENTAL;",
 		"PRAGMA journal_mode = WAL;",
 		"PRAGMA synchronous = NORMAL;",
 		"PRAGMA busy_timeout = 10000;",
 		"PRAGMA foreign_keys = ON;",
 		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA cache_size = -65536;",
 	}
 	for _, stmt := range pragmas {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

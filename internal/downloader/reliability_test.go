@@ -260,7 +260,7 @@ func TestStartRunRelocatesOfflineDiskAndRetryFailedRequeuesActiveRun(t *testing.
 
 	ar.mu.Lock()
 	gotStatus := ar.status
-	unassignedLen := len(ar.unassignedQueue)
+	unassignedLen := ar.unassignedTotalLocked()
 	offlineWorker := ar.workers["disk-offline-uuid"]
 	ar.mu.Unlock()
 
@@ -288,7 +288,7 @@ func TestStartRunRelocatesOfflineDiskAndRetryFailedRequeuesActiveRun(t *testing.
 	}
 
 	ar.mu.Lock()
-	unassignedAfterRetry := len(ar.unassignedQueue)
+	unassignedAfterRetry := ar.unassignedTotalLocked()
 	ar.mu.Unlock()
 	if unassignedAfterRetry != 2 {
 		t.Fatalf("原盘离线时重试的失败项应进入待分配队列（期望共 2 条），实际 %d 条", unassignedAfterRetry)
@@ -324,6 +324,7 @@ func TestStartRunRelocatesOfflineDiskAndRetryFailedRequeuesActiveRun(t *testing.
 	ar.workers["disk-online-uuid"] = onlineWorker
 	ar.workerOrder = append(ar.workerOrder, "disk-online-uuid")
 	ar.unassignedQueue = ar.unassignedQueue[:0]
+	ar.unassignedDBCount = 0
 	ar.mu.Unlock()
 	ar.failedItems.Store(1)
 
@@ -706,7 +707,7 @@ func TestCreateAndStartRunDoesNotAttachUnselectedDisks(t *testing.T) {
 		}
 		ar.mu.Lock()
 		_, hasUnsel := ar.workers[unselView.DiskUUID]
-		unassignedLen := len(ar.unassignedQueue)
+		unassignedLen := ar.unassignedTotalLocked()
 		status := ar.status
 		ar.mu.Unlock()
 		if hasUnsel {
@@ -727,4 +728,18 @@ func TestCreateAndStartRunDoesNotAttachUnselectedDisks(t *testing.T) {
 		t.Fatalf("ResumeRun 失败: %v", err)
 	}
 	assertOnlySelected("暂停后恢复")
+
+	// 运行/挂起态不允许删除批次；取消后允许删除并彻底清理 SQLite 记录
+	if err := dlMgr.DeleteRun(ctx, run.RunID); err == nil {
+		t.Fatalf("运行中批次不应允许直接删除")
+	}
+	if err := dlMgr.CancelRun(ctx, run.RunID); err != nil {
+		t.Fatalf("CancelRun 失败: %v", err)
+	}
+	if err := dlMgr.DeleteRun(ctx, run.RunID); err != nil {
+		t.Fatalf("已取消批次删除失败: %v", err)
+	}
+	if _, err := store.GetDownloadRunDetail(ctx, run.RunID); err == nil {
+		t.Fatalf("已删除批次不应再可查")
+	}
 }

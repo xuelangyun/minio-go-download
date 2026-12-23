@@ -26,6 +26,20 @@ type ManifestGroupStat struct {
 	DurationSec   float64 `json:"duration_sec"`   // 组内预估总时长（秒）
 }
 
+// ManifestGroupPlanStat 分盘预演与创建批次所需的按组聚合轻量统计。
+type ManifestGroupPlanStat struct {
+	TaskGroup     string // 任务分组名
+	ItemCount     int64  // 组内 episode 条数
+	ExpectedBytes int64  // 组内预估总字节（非负）
+	FirstItemID   int64  // 组内最小 manifest_items.id，用于保序
+}
+
+// ManifestItemLite 仅包含分盘溢出拆组所需的轻量字段，避免全量加载大文本列。
+type ManifestItemLite struct {
+	ID           int64 // manifest_items.id
+	ExpectedSize int64 // 预估字节大小（非负）
+}
+
 // ManifestDetail 清单详情及 task_group 分布汇总。
 type ManifestDetail struct {
 	ManifestSummary

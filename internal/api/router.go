@@ -124,6 +124,7 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.POST("/downloads/runs/:runId/pause", s.handlePauseRun)
 		v1.POST("/downloads/runs/:runId/resume", s.handleResumeRun)
 		v1.POST("/downloads/runs/:runId/cancel", s.handleCancelRun)
+		v1.DELETE("/downloads/runs/:runId", s.handleDeleteDownloadRun)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/force-failover", s.handleForceFailover)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/retry-online", s.handleRetryOnline)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/pause", s.handlePauseDisk)

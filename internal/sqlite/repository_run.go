@@ -10,7 +10,49 @@ import (
 	"minio-downloader/internal/model"
 )
 
-// CreateDownloadRun 在单事务内写入下载批次、绑定磁盘快照与全部 episode 明细。
+const (
+	deleteChunkSize = 10000
+	insertBatchSize = 500
+)
+
+// RunItemReassignUpdate 批量改派条目时的更新参数（避免掉盘/换盘时逐条提交写事务）。
+type RunItemReassignUpdate struct {
+	ItemID           int64
+	AssignedDiskUUID string
+	ReassignCount    int
+	ErrorMsg         string
+}
+
+const selectRunItemViewColumns = `
+	SELECT i.id, i.run_id, i.manifest_item_id,
+		COALESCE(mi.episode_id, ''), COALESCE(mi.bucket, ''), COALESCE(mi.minio_prefix, ''),
+		COALESCE(mi.task_group, ''), COALESCE(mi.parent_dir, ''), COALESCE(mi.folder_name, ''),
+		COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0), COALESCE(mi.extra_meta_json, '{}'),
+		i.assigned_disk_uuid, COALESCE(rd.label, i.assigned_disk_uuid),
+		COALESCE(mi.local_rel_path, ''), i.status,
+		i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
+		i.reassign_count, i.error_msg, i.updated_at
+	FROM download_run_items i
+	LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id
+	LEFT JOIN registered_disks rd ON rd.disk_uuid = i.assigned_disk_uuid
+`
+
+func scanRunItemView(rows *sql.Rows) (model.DownloadRunItemView, error) {
+	var it model.DownloadRunItemView
+	err := rows.Scan(
+		&it.ID, &it.RunID, &it.ManifestItemID,
+		&it.EpisodeID, &it.Bucket, &it.MinioPrefix,
+		&it.TaskGroup, &it.ParentDir, &it.FolderName,
+		&it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
+		&it.AssignedDiskUUID, &it.AssignedDiskLabel,
+		&it.LocalRelPath, &it.Status,
+		&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
+		&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
+	)
+	return it, err
+}
+
+// CreateDownloadRun 在单事务内写入下载批次、绑定磁盘快照与全部 episode 明细（500 行多值批量插入）。
 func (s *Store) CreateDownloadRun(
 	ctx context.Context,
 	run model.DownloadRunSummary,
@@ -28,7 +70,173 @@ func (s *Store) CreateDownloadRun(
 		run.CreatedAt = now
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	if err := insertRunAndDisksTx(ctx, tx, run, disks); err != nil {
+		return err
+	}
+
+	// 多值批量 INSERT（每批 500 行），避免纯 Go 驱动逐行 Exec 开销
+	for start := 0; start < len(items); start += insertBatchSize {
+		end := start + insertBatchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		batch := items[start:end]
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO download_run_items (
+			run_id, manifest_item_id, assigned_disk_uuid, status,
+			file_count, expected_bytes, actual_bytes, retry_count, reassign_count, error_msg, updated_at
+		) VALUES `)
+		args := make([]any, 0, len(batch)*11)
+		for i, it := range batch {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?)")
+			args = append(args,
+				run.RunID, it.ManifestItemID, it.AssignedDiskUUID, it.Status,
+				it.FileCount, it.ExpectedBytes, it.ActualBytes,
+				it.RetryCount, it.ReassignCount, it.ErrorMsg, now,
+			)
+		}
+		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+			return fmt.Errorf("批量插入 download_run_items 失败: %w", err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+// CreateDownloadRunFromPlan 基于按组规划结果，在 SQLite 引擎内部通过内存临时表与单条 INSERT ... SELECT
+// 直接从 manifest_items 批量灌入 download_run_items，实现 15 万+ 明细秒级创建且零 Go 明细往返。
+func (s *Store) CreateDownloadRunFromPlan(
+	ctx context.Context,
+	run model.DownloadRunSummary,
+	disks []model.DownloadRunDisk,
+	fullGroupDisk map[string]string,
+	splitItemDisk map[int64]string,
+) error {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowRFC3339()
+	if run.CreatedAt == "" {
+		run.CreatedAt = now
+	}
+
+	if err := insertRunAndDisksTx(ctx, tx, run, disks); err != nil {
+		return err
+	}
+
+	// 1. 建立并清空会话级内存临时映射表（temp_store = MEMORY）
+	tempSetup := []string{
+		`CREATE TEMP TABLE IF NOT EXISTS _tmp_run_group_disk (task_group TEXT PRIMARY KEY, disk_uuid TEXT NOT NULL);`,
+		`CREATE TEMP TABLE IF NOT EXISTS _tmp_run_item_disk (manifest_item_id INTEGER PRIMARY KEY, disk_uuid TEXT NOT NULL);`,
+		`DELETE FROM _tmp_run_group_disk;`,
+		`DELETE FROM _tmp_run_item_disk;`,
+	}
+	for _, stmt := range tempSetup {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("初始化临时分盘映射表失败: %w", err)
+		}
+	}
+
+	// 2. 写入整组分配映射（通常仅几十行，如 67 组）
+	if len(fullGroupDisk) > 0 {
+		type grpPair struct {
+			tg string
+			du string
+		}
+		pairs := make([]grpPair, 0, len(fullGroupDisk))
+		for tg, du := range fullGroupDisk {
+			pairs = append(pairs, grpPair{tg: tg, du: du})
+		}
+		for start := 0; start < len(pairs); start += insertBatchSize {
+			end := start + insertBatchSize
+			if end > len(pairs) {
+				end = len(pairs)
+			}
+			batch := pairs[start:end]
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO _tmp_run_group_disk (task_group, disk_uuid) VALUES `)
+			args := make([]any, 0, len(batch)*2)
+			for i, p := range batch {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString("(?,?)")
+				args = append(args, p.tg, p.du)
+			}
+			if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+				return fmt.Errorf("写入整组分盘映射失败: %w", err)
+			}
+		}
+	}
+
+	// 3. 写入被拆分组的单条明细映射（通常仅 0~数千行）
+	if len(splitItemDisk) > 0 {
+		type itemPair struct {
+			id int64
+			du string
+		}
+		pairs := make([]itemPair, 0, len(splitItemDisk))
+		for id, du := range splitItemDisk {
+			pairs = append(pairs, itemPair{id: id, du: du})
+		}
+		for start := 0; start < len(pairs); start += insertBatchSize {
+			end := start + insertBatchSize
+			if end > len(pairs) {
+				end = len(pairs)
+			}
+			batch := pairs[start:end]
+			var sb strings.Builder
+			sb.WriteString(`INSERT INTO _tmp_run_item_disk (manifest_item_id, disk_uuid) VALUES `)
+			args := make([]any, 0, len(batch)*2)
+			for i, p := range batch {
+				if i > 0 {
+					sb.WriteByte(',')
+				}
+				sb.WriteString("(?,?)")
+				args = append(args, p.id, p.du)
+			}
+			if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+				return fmt.Errorf("写入拆组明细映射失败: %w", err)
+			}
+		}
+	}
+
+	// 4. SQLite 引擎内部单条 INSERT ... SELECT 直灌全量 download_run_items
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO download_run_items (
+			run_id, manifest_item_id, assigned_disk_uuid, status,
+			file_count, expected_bytes, actual_bytes, retry_count, reassign_count, error_msg, updated_at
+		)
+		SELECT
+			?, mi.id,
+			COALESCE(id_map.disk_uuid, grp_map.disk_uuid, ''),
+			'PENDING',
+			0,
+			CASE WHEN mi.expected_size > 0 THEN mi.expected_size ELSE 0 END,
+			0, 0, 0, '', ?
+		FROM manifest_items mi
+		LEFT JOIN _tmp_run_group_disk grp_map ON grp_map.task_group = mi.task_group
+		LEFT JOIN _tmp_run_item_disk id_map ON id_map.manifest_item_id = mi.id
+		WHERE mi.manifest_id = ?
+		ORDER BY mi.id ASC
+	`, run.RunID, now, run.ManifestID); err != nil {
+		return fmt.Errorf("SQL 直灌 download_run_items 失败: %w", err)
+	}
+
+	_, _ = tx.ExecContext(ctx, `DELETE FROM _tmp_run_group_disk;`)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM _tmp_run_item_disk;`)
+
+	return tx.Commit()
+}
+
+func insertRunAndDisksTx(ctx context.Context, tx *sql.Tx, run model.DownloadRunSummary, disks []model.DownloadRunDisk) error {
+	_, err := tx.ExecContext(ctx, `
 		INSERT INTO download_runs (
 			run_id, manifest_id, run_name, status, disconnect_wait_sec,
 			total_items, completed_items, skipped_empty_items, failed_items,
@@ -53,36 +261,95 @@ func (s *Store) CreateDownloadRun(
 			return fmt.Errorf("插入 download_run_disks 失败: %w", err)
 		}
 	}
+	return nil
+}
 
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO download_run_items (
-			run_id, manifest_item_id, episode_id, bucket, minio_prefix,
-			task_group, parent_dir, folder_name, assigned_disk_uuid, local_rel_path,
-			status, file_count, expected_bytes, actual_bytes, retry_count, reassign_count, error_msg, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`)
+// deleteRunItemsBatched 分批删除单个批次下的 download_run_items（每批 1 万行独立提交），
+// 避免 15 万+ 行删除长时间锁住单写连接或导致 WAL 体积暴涨。
+func (s *Store) deleteRunItemsBatched(ctx context.Context, runID string) error {
+	for {
+		tx, err := s.writeDB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		res, delErr := tx.ExecContext(ctx, `
+			DELETE FROM download_run_items
+			WHERE id IN (
+				SELECT id FROM download_run_items WHERE run_id = ? LIMIT ?
+			)
+		`, runID, deleteChunkSize)
+		if delErr != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("分批删除 download_run_items 失败: %w", delErr)
+		}
+		aff, _ := res.RowsAffected()
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if aff < deleteChunkSize {
+			break
+		}
+	}
+	return nil
+}
+
+// isTerminalRunStatus 判断批次是否处于可删除的终态（已取消/已完成/部分失败）。
+func isTerminalRunStatus(status string) bool {
+	return status == model.RunStatusCancelled ||
+		status == model.RunStatusCompleted ||
+		status == model.RunStatusPartialFailed
+}
+
+// DeleteDownloadRun 分批删除已终结的下载批次（CANCELLED/COMPLETED/PARTIAL_FAILED）及其明细记录（不触碰盘上文件）。
+func (s *Store) DeleteDownloadRun(ctx context.Context, runID string) error {
+	var status string
+	err := s.readDB.QueryRowContext(ctx, `SELECT status FROM download_runs WHERE run_id = ?`, runID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("下载批次不存在: %s", runID)
+	}
 	if err != nil {
 		return err
 	}
-	defer stmt.Close()
-
-	for _, it := range items {
-		_, err = stmt.ExecContext(ctx,
-			run.RunID, it.ManifestItemID, it.EpisodeID, it.Bucket, it.MinioPrefix,
-			it.TaskGroup, it.ParentDir, it.FolderName, it.AssignedDiskUUID, it.LocalRelPath,
-			it.Status, it.FileCount, it.ExpectedBytes, it.ActualBytes,
-			it.RetryCount, it.ReassignCount, it.ErrorMsg, now,
-		)
-		if err != nil {
-			return fmt.Errorf("插入 download_run_items 失败: %w", err)
-		}
+	if !isTerminalRunStatus(status) {
+		return fmt.Errorf("批次当前状态为 %s，请先取消或等待完成后再删除", status)
 	}
 
-	return tx.Commit()
+	if err := s.deleteRunItemsBatched(ctx, runID); err != nil {
+		return err
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM download_runs WHERE run_id = ?`, runID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("下载批次不存在: %s", runID)
+		}
+		return err
+	}
+	if !isTerminalRunStatus(status) {
+		return fmt.Errorf("批次当前状态为 %s，请先取消或等待完成后再删除", status)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM download_run_disks WHERE run_id = ?`, runID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM download_runs WHERE run_id = ?`, runID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	_, _ = s.writeDB.ExecContext(ctx, `PRAGMA incremental_vacuum(2000);`)
+	return nil
 }
 
-// ListDownloadRuns 分页查询下载批次列表。
-func (s *Store) ListDownloadRuns(ctx context.Context, page, pageSize int) (model.PageResult[model.DownloadRunSummary], error) {
+// ListDownloadRuns 分页查询下载批次列表（可选过滤已取消批次防干扰）。
+func (s *Store) ListDownloadRuns(ctx context.Context, page, pageSize int, excludeCancelled ...bool) (model.PageResult[model.DownloadRunSummary], error) {
 	if page < 1 {
 		page = 1
 	}
@@ -91,8 +358,14 @@ func (s *Store) ListDownloadRuns(ctx context.Context, page, pageSize int) (model
 	}
 	offset := (page - 1) * pageSize
 
+	hideCancelled := len(excludeCancelled) > 0 && excludeCancelled[0]
+	whereSQL := ""
+	if hideCancelled {
+		whereSQL = " WHERE r.status != 'CANCELLED' "
+	}
+
 	var total int64
-	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM download_runs`).Scan(&total); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM download_runs r`+whereSQL).Scan(&total); err != nil {
 		return model.PageResult[model.DownloadRunSummary]{}, err
 	}
 
@@ -103,6 +376,7 @@ func (s *Store) ListDownloadRuns(ctx context.Context, page, pageSize int) (model
 			r.created_at, r.started_at, r.finished_at
 		FROM download_runs r
 		LEFT JOIN manifests m ON m.manifest_id = r.manifest_id
+		`+whereSQL+`
 		ORDER BY r.created_at DESC
 		LIMIT ? OFFSET ?
 	`, pageSize, offset)
@@ -188,7 +462,7 @@ func (s *Store) GetDownloadRunDetail(ctx context.Context, runID string) (model.D
 	}, rows.Err()
 }
 
-// ListDownloadRunItems 按条件分页查询下载批次明细。
+// ListDownloadRunItems 按条件分页查询下载批次明细（静态字段经 manifest_items 关联，常规筛选走索引计数）。
 func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadItemFilter) (model.PageResult[model.DownloadRunItemView], error) {
 	if filter.Page < 1 {
 		filter.Page = 1
@@ -200,6 +474,8 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 
 	conds := []string{"i.run_id = ?"}
 	args := []any{filter.RunID}
+	needManifestJoinInCount := false
+
 	if st := strings.TrimSpace(filter.Status); st != "" {
 		conds = append(conds, "i.status = ?")
 		args = append(args, st)
@@ -209,32 +485,29 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 		args = append(args, du)
 	}
 	if tg := strings.TrimSpace(filter.TaskGroup); tg != "" {
-		conds = append(conds, "i.task_group = ?")
+		needManifestJoinInCount = true
+		conds = append(conds, "mi.task_group = ?")
 		args = append(args, tg)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		conds = append(conds, "(i.episode_id LIKE ? OR i.folder_name LIKE ? OR i.local_rel_path LIKE ? OR i.minio_prefix LIKE ? OR i.error_msg LIKE ?)")
+		needManifestJoinInCount = true
+		conds = append(conds, "(mi.episode_id LIKE ? OR mi.folder_name LIKE ? OR mi.local_rel_path LIKE ? OR mi.minio_prefix LIKE ? OR i.error_msg LIKE ?)")
 		like := "%" + kw + "%"
 		args = append(args, like, like, like, like, like)
 	}
 	whereSQL := strings.Join(conds, " AND ")
 
+	countFrom := "FROM download_run_items i"
+	if needManifestJoinInCount {
+		countFrom = "FROM download_run_items i LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id"
+	}
 	var total int64
-	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(1) FROM download_run_items i WHERE "+whereSQL, args...).Scan(&total); err != nil {
+	if err := s.readDB.QueryRowContext(ctx, "SELECT COUNT(1) "+countFrom+" WHERE "+whereSQL, args...).Scan(&total); err != nil {
 		return model.PageResult[model.DownloadRunItemView]{}, err
 	}
 
 	qArgs := append(args, filter.PageSize, offset)
-	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
-			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
-			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
-			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
-			i.reassign_count, i.error_msg, i.updated_at
-		FROM download_run_items i
-		LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id
-		LEFT JOIN registered_disks rd ON rd.disk_uuid = i.assigned_disk_uuid
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
 		WHERE `+whereSQL+`
 		ORDER BY i.id ASC
 		LIMIT ? OFFSET ?
@@ -246,14 +519,8 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 
 	items := make([]model.DownloadRunItemView, 0)
 	for rows.Next() {
-		var it model.DownloadRunItemView
-		if err := rows.Scan(
-			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
-			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
-			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
-			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
-		); err != nil {
+		it, err := scanRunItemView(rows)
+		if err != nil {
 			return model.PageResult[model.DownloadRunItemView]{}, err
 		}
 		items = append(items, it)
@@ -266,18 +533,9 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 	}, rows.Err()
 }
 
-// GetRunnableItems 读取批次下待执行或中断恢复的明细列表。
+// GetRunnableItems 读取批次下待执行或中断恢复的明细列表（兼容调用与测试）。
 func (s *Store) GetRunnableItems(ctx context.Context, runID string) ([]model.DownloadRunItemView, error) {
-	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
-			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
-			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
-			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
-			i.reassign_count, i.error_msg, i.updated_at
-		FROM download_run_items i
-		LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id
-		LEFT JOIN registered_disks rd ON rd.disk_uuid = i.assigned_disk_uuid
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
 		WHERE i.run_id = ? AND i.status IN ('PENDING', 'DOWNLOADING')
 		ORDER BY i.id ASC
 	`, runID)
@@ -288,14 +546,8 @@ func (s *Store) GetRunnableItems(ctx context.Context, runID string) ([]model.Dow
 
 	items := make([]model.DownloadRunItemView, 0)
 	for rows.Next() {
-		var it model.DownloadRunItemView
-		if err := rows.Scan(
-			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
-			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
-			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
-			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
-		); err != nil {
+		it, err := scanRunItemView(rows)
+		if err != nil {
 			return nil, err
 		}
 		items = append(items, it)
@@ -303,13 +555,160 @@ func (s *Store) GetRunnableItems(ctx context.Context, runID string) ([]model.Dow
 	return items, rows.Err()
 }
 
-// UpdateDownloadRunItemStatus 更新单条 episode 的状态与落盘统计。
+// ResetRunDownloadingToPending 启动/恢复单个批次前，将残留的 DOWNLOADING 明细快速重置为 PENDING。
+func (s *Store) ResetRunDownloadingToPending(ctx context.Context, runID string) error {
+	_, err := s.writeDB.ExecContext(ctx, `
+		UPDATE download_run_items
+		SET status = 'PENDING', file_count = 0, actual_bytes = 0, updated_at = ?
+		WHERE run_id = ? AND status = 'DOWNLOADING'
+	`, nowRFC3339(), runID)
+	return err
+}
+
+// GetRunPendingCountsByDisk 统计批次下各磁盘（含空串未分配）当前待执行 PENDING 条目数（走覆盖索引，避免全量加载明细）。
+func (s *Store) GetRunPendingCountsByDisk(ctx context.Context, runID string) (map[string]int64, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT assigned_disk_uuid, COUNT(1)
+		FROM download_run_items
+		WHERE run_id = ? AND status = 'PENDING'
+		GROUP BY assigned_disk_uuid
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string]int64)
+	for rows.Next() {
+		var du string
+		var cnt int64
+		if err := rows.Scan(&du, &cnt); err != nil {
+			return nil, err
+		}
+		res[du] = cnt
+	}
+	return res, rows.Err()
+}
+
+// UnassignDiskPendingItems 将离线或未知磁盘名下的全部 PENDING 条目在 SQLite 内部一次性置为未分配（assigned_disk_uuid = ''）。
+func (s *Store) UnassignDiskPendingItems(ctx context.Context, runID, diskUUID string) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE download_run_items
+		SET assigned_disk_uuid = '', updated_at = ?
+		WHERE run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ?
+	`, nowRFC3339(), runID, diskUUID)
+	if err != nil {
+		return 0, err
+	}
+	aff, _ := res.RowsAffected()
+	return aff, nil
+}
+
+// FetchDiskPendingItemsPage 按主键游标（id > afterID）分页拉取指定磁盘的下一批 PENDING 明细（走 idx_run_items_dispatch 覆盖索引）。
+func (s *Store) FetchDiskPendingItemsPage(
+	ctx context.Context,
+	runID, diskUUID string,
+	afterID int64,
+	limit int,
+) ([]model.DownloadRunItemView, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
+		WHERE i.run_id = ? AND i.status = 'PENDING' AND i.assigned_disk_uuid = ? AND i.id > ?
+		ORDER BY i.id ASC
+		LIMIT ?
+	`, runID, diskUUID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.DownloadRunItemView, 0, minInt(limit, 256))
+	for rows.Next() {
+		it, err := scanRunItemView(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+// FetchDiskPendingItemsAfter 读取指定磁盘尚未分页载入内存的剩余全部 PENDING 明细（仅在掉盘/满盘切盘时调用）。
+func (s *Store) FetchDiskPendingItemsAfter(
+	ctx context.Context,
+	runID, diskUUID string,
+	afterID int64,
+) ([]model.DownloadRunItemView, error) {
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
+		WHERE i.run_id = ? AND i.status = 'PENDING' AND i.assigned_disk_uuid = ? AND i.id > ?
+		ORDER BY i.id ASC
+	`, runID, diskUUID, afterID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.DownloadRunItemView, 0)
+	for rows.Next() {
+		it, err := scanRunItemView(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
+// FetchUnassignedPendingItemsPage 按游标分页读取未分配（assigned_disk_uuid = ''）的 PENDING 明细。
+func (s *Store) FetchUnassignedPendingItemsPage(
+	ctx context.Context,
+	runID string,
+	afterID int64,
+	limit int,
+) ([]model.DownloadRunItemView, error) {
+	return s.FetchDiskPendingItemsPage(ctx, runID, "", afterID, limit)
+}
+
+// BatchReassignRunItems 在单事务内批量更新改派后的磁盘归属与改派次数，避免掉盘改派数万条时逐条提交。
+func (s *Store) BatchReassignRunItems(ctx context.Context, updates []RunItemReassignUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE download_run_items
+		SET status = 'PENDING', assigned_disk_uuid = ?, file_count = 0, actual_bytes = 0,
+			reassign_count = ?, error_msg = ?, updated_at = ?
+		WHERE id = ?
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	now := nowRFC3339()
+	for _, u := range updates {
+		if _, err := stmt.ExecContext(ctx, u.AssignedDiskUUID, u.ReassignCount, u.ErrorMsg, now, u.ItemID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// UpdateDownloadRunItemStatus 更新单条 episode 的执行状态与落盘统计。
 func (s *Store) UpdateDownloadRunItemStatus(
 	ctx context.Context,
 	itemID int64,
 	status string,
 	assignedDiskUUID string,
-	localRelPath string,
+	_ string,
 	fileCount int,
 	actualBytes int64,
 	retryCount int,
@@ -318,10 +717,10 @@ func (s *Store) UpdateDownloadRunItemStatus(
 ) error {
 	_, err := s.writeDB.ExecContext(ctx, `
 		UPDATE download_run_items
-		SET status = ?, assigned_disk_uuid = ?, local_rel_path = ?, file_count = ?,
+		SET status = ?, assigned_disk_uuid = ?, file_count = ?,
 			actual_bytes = ?, retry_count = ?, reassign_count = ?, error_msg = ?, updated_at = ?
 		WHERE id = ?
-	`, status, assignedDiskUUID, localRelPath, fileCount, actualBytes, retryCount, reassignCount, errorMsg, nowRFC3339(), itemID)
+	`, status, assignedDiskUUID, fileCount, actualBytes, retryCount, reassignCount, errorMsg, nowRFC3339(), itemID)
 	return err
 }
 
@@ -335,7 +734,7 @@ func (s *Store) UpdateDownloadRunDiskState(ctx context.Context, runID, diskUUID,
 	return err
 }
 
-// UpsertDownloadRunDisk 绑定新换入的 SSD 到当前下载批次。
+// UpsertDownloadRunDisk 绑定新换入的磁盘到当前下载批次。
 func (s *Store) UpsertDownloadRunDisk(ctx context.Context, d model.DownloadRunDisk) error {
 	_, err := s.writeDB.ExecContext(ctx, `
 		INSERT INTO download_run_disks (
@@ -358,44 +757,77 @@ type runAggregateStats struct {
 	downloadedBytes int64
 }
 
-// queryAndSyncRunDisksTx 在事务内从明细表聚合批次计数并同步刷新 download_run_disks。
+type diskAggregateRow struct {
+	assignedItems  int64
+	completedItems int64
+	assignedBytes  int64
+	writtenBytes   int64
+}
+
+// queryAndSyncRunDisksTx 在事务内以单次 GROUP BY 扫描完成批次总计与各盘统计，避免多盘 4N 次相关子查询全扫。
 func queryAndSyncRunDisksTx(ctx context.Context, tx *sql.Tx, runID string) (runAggregateStats, error) {
-	var agg runAggregateStats
-	if err := tx.QueryRowContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT
+			assigned_disk_uuid,
+			COUNT(1),
 			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(expected_bytes), 0),
 			COALESCE(SUM(actual_bytes), 0)
 		FROM download_run_items
 		WHERE run_id = ?
-	`, runID).Scan(&agg.completed, &agg.skipped, &agg.failed, &agg.downloadedBytes); err != nil {
+		GROUP BY assigned_disk_uuid
+	`, runID)
+	if err != nil {
 		return runAggregateStats{}, err
 	}
 
+	var agg runAggregateStats
+	perDisk := make(map[string]diskAggregateRow)
+	for rows.Next() {
+		var du string
+		var cnt, comp, skip, fail, expBytes, actBytes int64
+		if err := rows.Scan(&du, &cnt, &comp, &skip, &fail, &expBytes, &actBytes); err != nil {
+			_ = rows.Close()
+			return runAggregateStats{}, err
+		}
+		agg.completed += comp
+		agg.skipped += skip
+		agg.failed += fail
+		agg.downloadedBytes += actBytes
+		if du != "" {
+			perDisk[du] = diskAggregateRow{
+				assignedItems:  cnt,
+				completedItems: comp + skip,
+				assignedBytes:  expBytes,
+				writtenBytes:   actBytes,
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return runAggregateStats{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return runAggregateStats{}, err
+	}
+
+	// 先清零未命中任何明细的绑定盘统计，再逐盘更新有效计数
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE download_run_disks
-		SET
-			assigned_items = (
-				SELECT COUNT(1) FROM download_run_items i
-				WHERE i.run_id = download_run_disks.run_id AND i.assigned_disk_uuid = download_run_disks.disk_uuid
-			),
-			completed_items = (
-				SELECT COUNT(1) FROM download_run_items i
-				WHERE i.run_id = download_run_disks.run_id AND i.assigned_disk_uuid = download_run_disks.disk_uuid
-					AND i.status IN ('COMPLETED', 'SKIPPED_EMPTY')
-			),
-			assigned_bytes = (
-				SELECT COALESCE(SUM(i.expected_bytes), 0) FROM download_run_items i
-				WHERE i.run_id = download_run_disks.run_id AND i.assigned_disk_uuid = download_run_disks.disk_uuid
-			),
-			written_bytes = (
-				SELECT COALESCE(SUM(i.actual_bytes), 0) FROM download_run_items i
-				WHERE i.run_id = download_run_disks.run_id AND i.assigned_disk_uuid = download_run_disks.disk_uuid
-			)
+		SET assigned_items = 0, completed_items = 0, assigned_bytes = 0, written_bytes = 0
 		WHERE run_id = ?
 	`, runID); err != nil {
 		return runAggregateStats{}, err
+	}
+	for du, ds := range perDisk {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE download_run_disks
+			SET assigned_items = ?, completed_items = ?, assigned_bytes = ?, written_bytes = ?
+			WHERE run_id = ? AND disk_uuid = ?
+		`, ds.assignedItems, ds.completedItems, ds.assignedBytes, ds.writtenBytes, runID, du); err != nil {
+			return runAggregateStats{}, err
+		}
 	}
 	return agg, nil
 }
@@ -449,16 +881,7 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT i.id, i.run_id, i.manifest_item_id, i.episode_id, i.bucket, i.minio_prefix,
-			i.task_group, i.parent_dir, i.folder_name, COALESCE(mi.dataset_type, ''), COALESCE(mi.duration_sec, 0),
-			COALESCE(mi.extra_meta_json, '{}'), i.assigned_disk_uuid,
-			COALESCE(rd.label, i.assigned_disk_uuid), i.local_rel_path, i.status,
-			i.file_count, i.expected_bytes, i.actual_bytes, i.retry_count,
-			i.reassign_count, i.error_msg, i.updated_at
-		FROM download_run_items i
-		LEFT JOIN manifest_items mi ON mi.id = i.manifest_item_id
-		LEFT JOIN registered_disks rd ON rd.disk_uuid = i.assigned_disk_uuid
+	rows, err := tx.QueryContext(ctx, selectRunItemViewColumns+`
 		WHERE i.run_id = ? AND i.status = 'FAILED'
 		ORDER BY i.id ASC
 	`, runID)
@@ -469,14 +892,8 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 	now := nowRFC3339()
 	items := make([]model.DownloadRunItemView, 0)
 	for rows.Next() {
-		var it model.DownloadRunItemView
-		if err := rows.Scan(
-			&it.ID, &it.RunID, &it.ManifestItemID, &it.EpisodeID, &it.Bucket, &it.MinioPrefix,
-			&it.TaskGroup, &it.ParentDir, &it.FolderName, &it.DatasetType, &it.DurationSec, &it.ExtraMetaJSON,
-			&it.AssignedDiskUUID, &it.AssignedDiskLabel, &it.LocalRelPath, &it.Status,
-			&it.FileCount, &it.ExpectedBytes, &it.ActualBytes, &it.RetryCount,
-			&it.ReassignCount, &it.ErrorMsg, &it.UpdatedAt,
-		); err != nil {
+		it, err := scanRunItemView(rows)
+		if err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -574,4 +991,11 @@ func (s *Store) ResetInterruptedRuns(ctx context.Context) error {
 	}
 
 	return tx.Commit()
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

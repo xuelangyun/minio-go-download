@@ -56,3 +56,43 @@ func TestBuildAffinityPlanInsufficientCapacity(t *testing.T) {
 		t.Fatalf("缺口计算异常: items=%d bytes=%d", out.Preview.UnassignedItems, out.Preview.UnassignedBytes)
 	}
 }
+
+func TestBuildGroupedAffinityPlanSkipsWholeGroupLoadsAndMatchesOverflow(t *testing.T) {
+	groupStats := []model.ManifestGroupPlanStat{
+		{TaskGroup: "group_a", ItemCount: 2, ExpectedBytes: 600, FirstItemID: 1},
+		{TaskGroup: "group_b", ItemCount: 2, ExpectedBytes: 900, FirstItemID: 3},
+	}
+	candidates := []CandidateDisk{
+		{DiskUUID: "disk-1", Label: "HDD-1", UsableBytes: 700, PriorityOrder: 0},
+		{DiskUUID: "disk-2", Label: "HDD-2", UsableBytes: 700, PriorityOrder: 1},
+		{DiskUUID: "disk-3", Label: "HDD-3", UsableBytes: 700, PriorityOrder: 2},
+	}
+
+	loadedGroups := make([]string, 0)
+	out, err := BuildGroupedAffinityPlan("man_grp", groupStats, candidates, func(taskGroup string) ([]model.ManifestItemLite, error) {
+		loadedGroups = append(loadedGroups, taskGroup)
+		if taskGroup == "group_b" {
+			return []model.ManifestItemLite{
+				{ID: 3, ExpectedSize: 500},
+				{ID: 4, ExpectedSize: 400},
+			}, nil
+		}
+		t.Fatalf("整组可放下的 %s 不应触发明细查询", taskGroup)
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("BuildGroupedAffinityPlan 失败: %v", err)
+	}
+	if len(loadedGroups) != 1 || loadedGroups[0] != "group_b" {
+		t.Fatalf("期望仅按需加载拆分组 group_b，实际加载=%v", loadedGroups)
+	}
+	if out.FullGroupDisk["group_a"] == "" {
+		t.Fatalf("group_a 应整组绑定至单盘: %+v", out.FullGroupDisk)
+	}
+	if out.SplitItemDisk[3] == "" || out.SplitItemDisk[4] == "" {
+		t.Fatalf("group_b 溢出项应完成单条分配: %+v", out.SplitItemDisk)
+	}
+	if out.Preview.TotalItems != 4 || out.Preview.UnassignedItems != 0 || out.Preview.SingleDiskGroupRate != 0.5 {
+		t.Fatalf("预演结果异常: %+v", out.Preview)
+	}
+}

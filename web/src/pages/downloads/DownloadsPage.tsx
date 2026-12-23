@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Button,
   Card,
+  Checkbox,
   Col,
   Empty,
   Popconfirm,
@@ -12,6 +13,7 @@ import {
   message,
 } from 'antd';
 import {
+  DeleteOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
@@ -20,6 +22,7 @@ import {
 } from '@ant-design/icons';
 import {
   cancelDownloadRun,
+  deleteDownloadRun,
   fetchDownloadRunDetail,
   fetchDownloadRuns,
   forceFailoverDisk,
@@ -40,6 +43,16 @@ import { DiskStatusCard } from './DiskStatusCard';
 import { LiveTuningDrawer } from './LiveTuningDrawer';
 import { RunItemsTable } from './RunItemsTable';
 
+const HIDE_CANCELLED_KEY = 'minio_dl_hide_cancelled_runs';
+
+function readHideCancelledPref(): boolean {
+  try {
+    return window.localStorage.getItem(HIDE_CANCELLED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 /** 页面 3：多盘下载实时监控大屏 */
 export const DownloadsPage: React.FC = () => {
   const selectedRunId = useAppStore((s) => s.selectedRunId);
@@ -48,6 +61,8 @@ export const DownloadsPage: React.FC = () => {
   const [runs, setRuns] = React.useState<DownloadRunSummary[]>([]);
   const [detail, setDetail] = React.useState<DownloadRunDetail | null>(null);
   const [loadingRuns, setLoadingRuns] = React.useState(false);
+  const [deletingRun, setDeletingRun] = React.useState(false);
+  const [hideCancelled, setHideCancelled] = React.useState<boolean>(() => readHideCancelledPref());
   const [tuningOpen, setTuningOpen] = React.useState(false);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
@@ -56,9 +71,14 @@ export const DownloadsPage: React.FC = () => {
   const loadRuns = React.useCallback(async () => {
     setLoadingRuns(true);
     try {
-      const res = await fetchDownloadRuns(1, 50);
+      const res = await fetchDownloadRuns(1, 50, { hideCancelled });
       setRuns(res.items);
-      if (!selectedRunId && res.items.length > 0) {
+      if (res.items.length === 0) {
+        if (selectedRunId) {
+          openDownloadRun('');
+        }
+        setDetail(null);
+      } else if (!selectedRunId || !res.items.some((r) => r.run_id === selectedRunId)) {
         openDownloadRun(res.items[0].run_id);
       }
     } catch (err) {
@@ -66,7 +86,7 @@ export const DownloadsPage: React.FC = () => {
     } finally {
       setLoadingRuns(false);
     }
-  }, [selectedRunId, openDownloadRun]);
+  }, [selectedRunId, openDownloadRun, hideCancelled]);
 
   const loadDetail = React.useCallback(async () => {
     if (!activeRunId) {
@@ -151,6 +171,36 @@ export const DownloadsPage: React.FC = () => {
     }
   };
 
+  const handleDeleteRun = async () => {
+    if (!activeRunId) return;
+    setDeletingRun(true);
+    try {
+      await deleteDownloadRun(activeRunId);
+      message.success('已删除该批次记录（磁盘上已下载的数据文件不受影响）');
+      const remaining = runs.filter((r) => r.run_id !== activeRunId);
+      openDownloadRun(remaining[0]?.run_id || '');
+      setDetail(null);
+      await loadRuns();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '删除批次失败');
+    } finally {
+      setDeletingRun(false);
+    }
+  };
+
+  const handleToggleHideCancelled = (checked: boolean) => {
+    setHideCancelled(checked);
+    try {
+      window.localStorage.setItem(HIDE_CANCELLED_KEY, checked ? '1' : '0');
+    } catch {
+      // 忽略本地存储异常
+    }
+  };
+
+  const canDeleteCurrentRun =
+    Boolean(activeRunId) &&
+    (curStatus === 'CANCELLED' || curStatus === 'COMPLETED' || curStatus === 'PARTIAL_FAILED');
+
   const handleForceFailover = async (diskUuid: string) => {
     if (!activeRunId) return;
     try {
@@ -206,7 +256,7 @@ export const DownloadsPage: React.FC = () => {
       <Card
         size="small"
         title={
-          <Space>
+          <Space wrap>
             <span>下载批次选择：</span>
             <Select
               style={{ width: 340 }}
@@ -219,10 +269,16 @@ export const DownloadsPage: React.FC = () => {
               onChange={(id) => openDownloadRun(id)}
             />
             {curStatus ? <StatusTag status={curStatus} /> : null}
+            <Checkbox
+              checked={hideCancelled}
+              onChange={(e) => handleToggleHideCancelled(e.target.checked)}
+            >
+              隐藏已取消
+            </Checkbox>
           </Space>
         }
         extra={
-          <Space>
+          <Space wrap>
             {curStatus === 'RUNNING' ? (
               <Button icon={<PauseCircleOutlined />} onClick={() => void handlePause()}>
                 暂停
@@ -237,6 +293,20 @@ export const DownloadsPage: React.FC = () => {
               <Popconfirm title="确认取消当前下载批次并清理 .staging 残片？" onConfirm={() => void handleCancel()}>
                 <Button danger icon={<StopOutlined />}>
                   取消批次
+                </Button>
+              </Popconfirm>
+            ) : null}
+            {canDeleteCurrentRun ? (
+              <Popconfirm
+                title="确认删除该批次记录？"
+                description="仅从 SQLite 清理该批次及其执行明细，绝不删除磁盘上已下载的数据文件。"
+                okText="确认删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                onConfirm={() => void handleDeleteRun()}
+              >
+                <Button danger icon={<DeleteOutlined />} loading={deletingRun}>
+                  删除批次
                 </Button>
               </Popconfirm>
             ) : null}

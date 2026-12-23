@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -304,5 +305,170 @@ func TestDeleteManifestIndexesAndLargeCascade(t *testing.T) {
 	keepAfter, err := store.GetManifestDetail(ctx, "man_keep")
 	if err != nil || keepAfter.TotalItems != n || keepAfter.RunCount != 1 {
 		t.Fatalf("man_keep 数据不应受影响: err=%v detail=%+v", err, keepAfter)
+	}
+}
+
+func TestV2SchemaRebuildFromLegacyAndFastPlanRunLifecycle(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v2_rebuild.db")
+
+	// 1. 构造旧版宽表 v1 数据库（user_version=0，含旧 download_run_items 冗余列与旧 manifest 索引）
+	legacyDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s", filepath.ToSlash(dbPath)))
+	if err != nil {
+		t.Fatalf("创建模拟旧库失败: %v", err)
+	}
+	legacyDDL := `
+		CREATE TABLE app_settings (setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, updated_at TEXT NOT NULL);
+		INSERT INTO app_settings VALUES ('pg_config', '{"host":"10.0.0.1"}', '2026-01-01T00:00:00Z');
+		CREATE TABLE manifests (
+			manifest_id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+			source_sql TEXT NOT NULL, quota_json TEXT NOT NULL DEFAULT '', dataset_type TEXT NOT NULL DEFAULT '',
+			total_items INTEGER NOT NULL DEFAULT 0, total_groups INTEGER NOT NULL DEFAULT 0,
+			total_expected_size INTEGER NOT NULL DEFAULT 0, total_duration_sec REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+		CREATE TABLE manifest_items (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, manifest_id TEXT NOT NULL, episode_id TEXT NOT NULL,
+			bucket TEXT NOT NULL, minio_prefix TEXT NOT NULL, task_group TEXT NOT NULL,
+			parent_dir TEXT NOT NULL DEFAULT '', folder_name TEXT NOT NULL, local_rel_path TEXT NOT NULL,
+			expected_size INTEGER NOT NULL DEFAULT 0, duration_sec REAL NOT NULL DEFAULT 0,
+			dataset_type TEXT NOT NULL DEFAULT '', extra_meta_json TEXT NOT NULL DEFAULT '{}',
+			UNIQUE (manifest_id, bucket, minio_prefix), UNIQUE (manifest_id, local_rel_path)
+		);
+		CREATE INDEX idx_manifest_items_mid_group ON manifest_items (manifest_id, task_group);
+		CREATE TABLE download_runs (run_id TEXT PRIMARY KEY, manifest_id TEXT NOT NULL, run_name TEXT NOT NULL, status TEXT NOT NULL);
+		CREATE TABLE download_run_disks (id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, disk_uuid TEXT NOT NULL);
+		CREATE TABLE download_run_items (id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, manifest_item_id INTEGER NOT NULL, episode_id TEXT NOT NULL);
+		INSERT INTO download_runs VALUES ('old_run', 'old_man', 'legacy', 'CANCELLED');
+		INSERT INTO download_run_items VALUES (1, 'old_run', 1, 'legacy_ep');
+	`
+	if _, err := legacyDB.ExecContext(ctx, legacyDDL); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("初始化模拟旧库失败: %v", err)
+	}
+	_ = legacyDB.Close()
+
+	// 2. 用 Open 打开后应自动一次性升级至 v2：旧批次表重建为瘦身结构，app_settings 保留，auto_vacuum 启用增量模式
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 升级旧库失败: %v", err)
+	}
+	defer store.Close()
+
+	var uv, autoVac int
+	_ = store.readDB.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&uv)
+	_ = store.readDB.QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&autoVac)
+	if uv != currentSchemaVersion || autoVac != 2 {
+		t.Fatalf("期望 user_version=%d 且 auto_vacuum=2，实际 uv=%d autoVac=%d", currentSchemaVersion, uv, autoVac)
+	}
+	val, ok, err := store.GetSetting(ctx, "pg_config")
+	if err != nil || !ok || !strings.Contains(val, "10.0.0.1") {
+		t.Fatalf("升级 v2 应保留 app_settings 配置: ok=%v val=%q err=%v", ok, val, err)
+	}
+	var legacyColCount int
+	_ = store.readDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM pragma_table_info('download_run_items') WHERE name = 'episode_id'`).Scan(&legacyColCount)
+	if legacyColCount != 0 {
+		t.Fatalf("download_run_items 应已瘦身移除 episode_id 冗余列")
+	}
+
+	// 3. 构造 20,000 条 / 67 组大清单，验证批量建清单、按组聚合预演、SQL 直灌建批次、游标分页与分批删除
+	const totalItems = 20000
+	const groupCount = 67
+	items := make([]model.ManifestItem, 0, totalItems)
+	for i := 0; i < totalItems; i++ {
+		grp := fmt.Sprintf("grp_%02d", i%groupCount)
+		ep := fmt.Sprintf("ep_%06d", i)
+		items = append(items, model.ManifestItem{
+			EpisodeID:    ep,
+			Bucket:       "rocp-data",
+			MinioPrefix:  fmt.Sprintf("%s/%s/", grp, ep),
+			TaskGroup:    grp,
+			ParentDir:    grp,
+			FolderName:   ep,
+			LocalRelPath: grp + "/" + ep,
+			ExpectedSize: 1024 * 1024,
+		})
+	}
+
+	tMan := time.Now()
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_20k", Name: "2万条压测清单", SourceSQL: "SELECT 1", DatasetType: "galbot_v22",
+	}, items)
+	if err != nil || man.TotalItems != totalItems || man.TotalGroups != groupCount {
+		t.Fatalf("批量创建 2 万条清单失败: err=%v summary=%+v", err, man)
+	}
+	t.Logf("CreateManifestWithItems (20k/%d组) 耗时: %v", groupCount, time.Since(tMan))
+
+	tGrp := time.Now()
+	stats, err := store.GetManifestGroupPlanStats(ctx, "man_20k")
+	if err != nil || len(stats) != groupCount {
+		t.Fatalf("按组聚合统计失败: err=%v len=%d", err, len(stats))
+	}
+	t.Logf("GetManifestGroupPlanStats (20k/%d组) 耗时: %v", groupCount, time.Since(tGrp))
+
+	fullGroupDisk := make(map[string]string, groupCount)
+	for i, g := range stats {
+		fullGroupDisk[g.TaskGroup] = fmt.Sprintf("disk-%d", i%5)
+	}
+	runDisks := make([]model.DownloadRunDisk, 5)
+	for i := 0; i < 5; i++ {
+		du := fmt.Sprintf("disk-%d", i)
+		runDisks[i] = model.DownloadRunDisk{
+			RunID: "run_20k", DiskUUID: du, MountPoint: "/mnt/" + du, DataRoot: "/mnt/" + du + "/data",
+			PriorityOrder: i, RuntimeState: model.DiskStateOnline,
+		}
+	}
+
+	tCreateRun := time.Now()
+	if err := store.CreateDownloadRunFromPlan(ctx, model.DownloadRunSummary{
+		RunID: "run_20k", ManifestID: "man_20k", RunName: "2万条直灌批次",
+		Status: model.RunStatusRunning, TotalItems: totalItems, ExpectedBytes: totalItems * 1024 * 1024,
+	}, runDisks, fullGroupDisk, nil); err != nil {
+		t.Fatalf("CreateDownloadRunFromPlan 失败: %v", err)
+	}
+	t.Logf("CreateDownloadRunFromPlan (20k) 耗时: %v", time.Since(tCreateRun))
+
+	// 验证覆盖索引分组计数与游标分页拉取
+	counts, err := store.GetRunPendingCountsByDisk(ctx, "run_20k")
+	if err != nil {
+		t.Fatalf("GetRunPendingCountsByDisk 失败: %v", err)
+	}
+	var sumPending int64
+	for _, c := range counts {
+		sumPending += c
+	}
+	if sumPending != totalItems {
+		t.Fatalf("各盘待执行总数期望 %d，实际 %d", totalItems, sumPending)
+	}
+
+	page1, err := store.FetchDiskPendingItemsPage(ctx, "run_20k", "disk-0", 0, 1000)
+	if err != nil || len(page1) != 1000 || page1[0].EpisodeID == "" || page1[0].LocalRelPath == "" {
+		t.Fatalf("游标分页拉取异常: err=%v len=%d first=%+v", err, len(page1), page1[0])
+	}
+
+	// 运行态禁止删除；取消后支持 hideCancelled 过滤与分批快速删除
+	if err := store.DeleteDownloadRun(ctx, "run_20k"); err == nil {
+		t.Fatalf("RUNNING 状态批次不应允许删除")
+	}
+	if err := store.SyncDownloadRunStats(ctx, "run_20k", model.RunStatusCancelled, "cancelled", true); err != nil {
+		t.Fatalf("置为 CANCELLED 失败: %v", err)
+	}
+	visiblePage, err := store.ListDownloadRuns(ctx, 1, 20, true)
+	if err != nil || visiblePage.Total != 0 {
+		t.Fatalf("hideCancelled=true 期望隐藏已取消批次，实际 total=%d err=%v", visiblePage.Total, err)
+	}
+	allPage, err := store.ListDownloadRuns(ctx, 1, 20, false)
+	if err != nil || allPage.Total != 1 {
+		t.Fatalf("hideCancelled=false 期望可见 1 条批次，实际 total=%d err=%v", allPage.Total, err)
+	}
+
+	tDel := time.Now()
+	if err := store.DeleteDownloadRun(ctx, "run_20k"); err != nil {
+		t.Fatalf("分批删除已取消批次失败: %v", err)
+	}
+	t.Logf("DeleteDownloadRun (20k 分批删除) 耗时: %v", time.Since(tDel))
+
+	if _, err := store.GetDownloadRunDetail(ctx, "run_20k"); err == nil {
+		t.Fatalf("删除后不应再查询到 run_20k")
 	}
 }

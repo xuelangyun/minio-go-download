@@ -13,6 +13,13 @@ import (
 	"minio-downloader/internal/model"
 )
 
+const (
+	// diskQueuePageSize 单盘每次从 SQLite 分页拉取的 PENDING 明细条数，避免 15 万+ 条一次性占满内存。
+	diskQueuePageSize = 2000
+	// diskQueueRefillLowWater 单盘内存队列低于该水位时自动续拉下一页。
+	diskQueueRefillLowWater = 200
+)
+
 // DiskWorker 负责单块 SSD 的独立下载队列、多 Episode 并发流水线与掉盘限时等待状态机（单盘故障绝不阻塞其他健康盘）。
 type DiskWorker struct {
 	run       *activeRun
@@ -36,7 +43,11 @@ type DiskWorker struct {
 	reconnectUnlimited    bool
 	queue                 []model.DownloadRunItemView
 	inFlight              map[int64]model.DownloadRunItemView
+	queuedIDs             map[int64]struct{}
 	taskGroupSet          map[string]struct{}
+	dbCursorID            int64
+	dbRemainingCount      int64
+	dbExhausted           bool
 
 	// 通知信号通道（容量 1 非阻塞唤醒）
 	notifyCh      chan struct{}
@@ -99,7 +110,9 @@ func NewDiskWorker(
 		state:         diskRec.RuntimeState,
 		queue:         make([]model.DownloadRunItemView, 0, len(initialItems)),
 		inFlight:      make(map[int64]model.DownloadRunItemView),
+		queuedIDs:     make(map[int64]struct{}, len(initialItems)),
 		taskGroupSet:  make(map[string]struct{}),
+		dbExhausted:   true,
 		notifyCh:      make(chan struct{}, 1),
 		forceFailCh:   make(chan struct{}, 1),
 		retryOnlineCh: make(chan struct{}, 1),
@@ -115,9 +128,65 @@ func NewDiskWorker(
 
 	for _, it := range initialItems {
 		w.queue = append(w.queue, it)
+		w.queuedIDs[it.ID] = struct{}{}
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 	}
 	return w
+}
+
+// AddTaskGroups 预热本盘已承接的 task_group 集合（分页启动时提前保留亲和性信息，供掉盘改派使用）。
+func (w *DiskWorker) AddTaskGroups(groups ...string) {
+	if len(groups) == 0 {
+		return
+	}
+	w.mu.Lock()
+	for _, g := range groups {
+		if g != "" {
+			w.taskGroupSet[g] = struct{}{}
+		}
+	}
+	w.mu.Unlock()
+}
+
+// SetInitialDBPending 配置单盘尚在 SQLite 中待分页拉取的初始 PENDING 条目数，实现大清单低内存流式启动。
+func (w *DiskWorker) SetInitialDBPending(count int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if count <= 0 {
+		w.dbRemainingCount = 0
+		w.dbExhausted = true
+		return
+	}
+	w.dbCursorID = 0
+	w.dbRemainingCount = count
+	w.dbExhausted = false
+}
+
+// MarkDBHasMore 通知本盘 SQLite 中有新改派进来的 PENDING 条目（用于大批量改派时不撑爆内存队列）。
+func (w *DiskWorker) MarkDBHasMore(addedCount int64, minItemID int64) {
+	if addedCount <= 0 {
+		return
+	}
+	w.mu.Lock()
+	if minItemID > 0 && (w.dbCursorID >= minItemID || w.dbExhausted) {
+		if minItemID-1 < w.dbCursorID {
+			w.dbCursorID = minItemID - 1
+		}
+	} else if minItemID <= 0 {
+		w.dbCursorID = 0
+	}
+	w.dbRemainingCount += addedCount
+	w.dbExhausted = false
+	w.mu.Unlock()
+	w.assignedItems.Add(addedCount)
+	w.signalNotify()
+}
+
+// InMemoryQueueLen 返回当前驻留在内存队列中的条目数（用于改派时控制内存水位）。
+func (w *DiskWorker) InMemoryQueueLen() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.queue)
 }
 
 // ApplyTuning 运行时热更新单盘 Episode 并发数与小文件并发槽位，立即唤醒调度器。
@@ -243,7 +312,11 @@ func (w *DiskWorker) Enqueue(items ...model.DownloadRunItemView) {
 	}
 	w.mu.Lock()
 	for _, it := range items {
+		if _, dup := w.queuedIDs[it.ID]; dup {
+			continue
+		}
 		w.queue = append(w.queue, it)
+		w.queuedIDs[it.ID] = struct{}{}
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 		w.assignedItems.Add(1)
 	}
@@ -258,7 +331,11 @@ func (w *DiskWorker) RequeueLocal(items ...model.DownloadRunItemView) {
 	}
 	w.mu.Lock()
 	for _, it := range items {
+		if _, dup := w.queuedIDs[it.ID]; dup {
+			continue
+		}
 		w.queue = append(w.queue, it)
+		w.queuedIDs[it.ID] = struct{}{}
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 	}
 	w.mu.Unlock()
@@ -290,17 +367,42 @@ func addClampedAtomic(counter *atomic.Int64, delta int64) int64 {
 	}
 }
 
-// DrainPendingItems 取出当前盘全部未完成条目（用于超时切盘或满盘改派）。
+// DrainPendingItems 取出当前盘全部未完成条目（含内存队列、在途项及 SQLite 尚未分页拉取的剩余项，用于超时切盘或满盘改派）。
 func (w *DiskWorker) DrainPendingItems() []model.DownloadRunItemView {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	out := make([]model.DownloadRunItemView, 0, len(w.queue)+len(w.inFlight))
-	out = append(out, w.queue...)
+	seen := make(map[int64]struct{}, len(w.queue)+len(w.inFlight))
+	for _, it := range w.queue {
+		out = append(out, it)
+		seen[it.ID] = struct{}{}
+	}
 	w.queue = w.queue[:0]
 	for id, it := range w.inFlight {
-		out = append(out, it)
+		if _, dup := seen[id]; !dup {
+			out = append(out, it)
+			seen[id] = struct{}{}
+		}
 		delete(w.inFlight, id)
 	}
+	clear(w.queuedIDs)
+	needDBDrain := !w.dbExhausted
+	cursorID := w.dbCursorID
+	w.dbExhausted = true
+	w.dbRemainingCount = 0
+	w.mu.Unlock()
+
+	if needDBDrain && w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+		if dbItems, err := w.run.mgr.store.FetchDiskPendingItemsAfter(context.Background(), w.run.runID, w.diskUUID, cursorID); err == nil {
+			for _, it := range dbItems {
+				if _, dup := seen[it.ID]; dup {
+					continue
+				}
+				seen[it.ID] = struct{}{}
+				out = append(out, it)
+			}
+		}
+	}
+
 	if len(out) > 0 {
 		cur := w.assignedItems.Add(-int64(len(out)))
 		if cur < 0 {
@@ -336,11 +438,74 @@ func (w *DiskWorker) HasTaskGroup(taskGroup string) bool {
 	return ok
 }
 
-// PendingCount 返回本盘剩余排队数（含在途）。
+// PendingCount 返回本盘剩余排队数（含内存队列、在途项与 SQLite 待分页拉取数）。
 func (w *DiskWorker) PendingCount() int64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return int64(len(w.queue) + len(w.inFlight))
+	return int64(len(w.queue)+len(w.inFlight)) + w.dbRemainingCount
+}
+
+// HasPendingWork 判断本盘是否仍有待处理任务（含尚未确认耗尽的 SQLite 分页）。
+func (w *DiskWorker) HasPendingWork() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted
+}
+
+// refillQueueFromDB 当内存队列低于低水位且 SQLite 尚有未加载项时，按游标分页续拉下一页（每页 2000 条）。
+func (w *DiskWorker) refillQueueFromDB(ctx context.Context) {
+	if w.run == nil || w.run.mgr == nil || w.run.mgr.store == nil {
+		return
+	}
+	for {
+		w.mu.Lock()
+		if w.dbExhausted || len(w.queue) > diskQueueRefillLowWater {
+			w.mu.Unlock()
+			return
+		}
+		cursorID := w.dbCursorID
+		w.mu.Unlock()
+
+		fetched, err := w.run.mgr.store.FetchDiskPendingItemsPage(ctx, w.run.runID, w.diskUUID, cursorID, diskQueuePageSize)
+		if err != nil {
+			return
+		}
+
+		w.mu.Lock()
+		// 若拉取期间已被 Drain/改派耗尽，则放弃本页结果
+		if w.dbExhausted {
+			w.mu.Unlock()
+			return
+		}
+		added := int64(0)
+		for _, it := range fetched {
+			if it.ID > w.dbCursorID {
+				w.dbCursorID = it.ID
+			}
+			if _, dup := w.queuedIDs[it.ID]; dup {
+				continue
+			}
+			w.queue = append(w.queue, it)
+			w.queuedIDs[it.ID] = struct{}{}
+			w.taskGroupSet[it.TaskGroup] = struct{}{}
+			added++
+		}
+		if len(fetched) < diskQueuePageSize {
+			w.dbExhausted = true
+			w.dbRemainingCount = 0
+		} else {
+			w.dbRemainingCount -= added
+			if w.dbRemainingCount < 0 {
+				w.dbRemainingCount = 0
+			}
+		}
+		shouldContinue := !w.dbExhausted && added == 0 && len(w.queue) <= diskQueueRefillLowWater
+		w.mu.Unlock()
+
+		if !shouldContinue {
+			return
+		}
+	}
 }
 
 // StateSnapshot 返回当前单盘状态、挂载路径与错误。
@@ -502,8 +667,11 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			w.mu.Unlock()
 		}
 
+		// 内存队列低水位时从 SQLite 游标分页续拉下一页（每页 2000 条）
+		w.refillQueueFromDB(onlineCtx)
+
 		if !w.hasQueuedItem() {
-			if w.PendingCount() == 0 {
+			if !w.HasPendingWork() {
 				w.run.checkCompletion(ctx)
 			}
 			select {
@@ -620,6 +788,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	if txErr == nil {
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
+		delete(w.queuedIDs, item.ID)
 		w.mu.Unlock()
 
 		status := model.ItemStatusCompleted
@@ -643,7 +812,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 			// 写入随盘 UTF-8 BOM manifest_<run_id>.csv
 			_ = w.csvWriter.AppendCompleted(item, w.diskUUID)
 		}
-		if w.PendingCount() == 0 {
+		if !w.HasPendingWork() {
 			w.run.checkCompletion(runCtx)
 		}
 		return
@@ -653,6 +822,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	if runCtx.Err() != nil {
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
+		delete(w.queuedIDs, item.ID)
 		w.mu.Unlock()
 		_ = w.run.mgr.store.UpdateDownloadRunItemStatus(
 			context.Background(), item.ID, model.ItemStatusPending, w.diskUUID, item.LocalRelPath,
@@ -731,6 +901,7 @@ func (w *DiskWorker) triggerDiskFault(fault FaultKind, reason string) {
 func (w *DiskWorker) finishItemFailed(ctx context.Context, item model.DownloadRunItemView, errMsg string) {
 	w.mu.Lock()
 	delete(w.inFlight, item.ID)
+	delete(w.queuedIDs, item.ID)
 	w.mu.Unlock()
 
 	w.run.failedItems.Add(1)

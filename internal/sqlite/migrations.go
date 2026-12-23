@@ -11,12 +11,67 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-// migrate 幂等执行全套建表 DDL 并预置内置 SQL 模板。
+// currentSchemaVersion SQLite 表结构版本号（v2: 瘦身 download_run_items + 覆盖索引 + incremental auto_vacuum）。
+const currentSchemaVersion = 2
+
+// migrate 幂等执行全套建表 DDL、一次性 v2 干净表重构（不迁移旧批次历史数据）并预置内置 SQL 模板。
 func (s *Store) migrate(ctx context.Context) error {
+	var userVersion int
+	if err := s.writeDB.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&userVersion); err != nil {
+		return fmt.Errorf("读取 SQLite user_version 失败: %w", err)
+	}
+
+	if userVersion < currentSchemaVersion {
+		if err := s.rebuildRunTablesForV2(ctx); err != nil {
+			return fmt.Errorf("执行 v2 表结构一次性重构失败: %w", err)
+		}
+	}
+
 	if _, err := s.writeDB.ExecContext(ctx, schemaSQL); err != nil {
 		return fmt.Errorf("初始化 SQLite Schema 失败: %w", err)
 	}
+
+	if userVersion < currentSchemaVersion {
+		// 对已存在的旧库执行一次 VACUUM 使 PRAGMA auto_vacuum = INCREMENTAL 真正生效
+		var autoVac int
+		if err := s.writeDB.QueryRowContext(ctx, `PRAGMA auto_vacuum;`).Scan(&autoVac); err == nil && autoVac != 2 {
+			_, _ = s.writeDB.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL;`)
+			_, _ = s.writeDB.ExecContext(ctx, `VACUUM;`)
+		}
+		if _, err := s.writeDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", currentSchemaVersion)); err != nil {
+			return fmt.Errorf("更新 SQLite user_version 失败: %w", err)
+		}
+	}
 	return s.seedBuiltinTemplates(ctx)
+}
+
+// rebuildRunTablesForV2 一次性清理旧版下载批次表与旧索引（保留系统配置、模板、磁盘台账与清单库），
+// 随后由 schemaSQL 直接以最新瘦身结构与覆盖索引重建。
+func (s *Store) rebuildRunTablesForV2(ctx context.Context) error {
+	// 检查是否已有旧版表存在，全新空库无需执行 DROP
+	var hasLegacyRunTable int
+	if err := s.writeDB.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'download_run_items'
+	`).Scan(&hasLegacyRunTable); err != nil {
+		return err
+	}
+	if hasLegacyRunTable > 0 {
+		dropStmts := []string{
+			`DROP TABLE IF EXISTS download_run_items;`,
+			`DROP TABLE IF EXISTS download_run_disks;`,
+			`DROP TABLE IF EXISTS download_runs;`,
+		}
+		for _, stmt := range dropStmts {
+			if _, err := s.writeDB.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+	}
+	// 重建为 4 列覆盖索引 (manifest_id, task_group, expected_size, id)，加速按组聚合预演
+	if _, err := s.writeDB.ExecContext(ctx, `DROP INDEX IF EXISTS idx_manifest_items_mid_group;`); err != nil {
+		return err
+	}
+	return nil
 }
 
 // seedBuiltinTemplates 幂等写入 4 套实测可用的内置 PG 查询模板。

@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -38,10 +39,11 @@ func (s *Server) handleCreateDownloadRun(c *gin.Context) {
 	writeOK(c, summary)
 }
 
-// handleListDownloadRuns 分页查询历史与当前下载批次。
+// handleListDownloadRuns 分页查询历史与当前下载批次（支持 hide_cancelled=true 过滤已取消批次防干扰）。
 func (s *Server) handleListDownloadRuns(c *gin.Context) {
 	page, pageSize := parsePageParams(c, 20)
-	res, err := s.store.ListDownloadRuns(c.Request.Context(), page, pageSize)
+	hideCancelled := strings.EqualFold(c.Query("hide_cancelled"), "true") || c.Query("hide_cancelled") == "1"
+	res, err := s.store.ListDownloadRuns(c.Request.Context(), page, pageSize, hideCancelled)
 	if err != nil {
 		writeErr(c, http.StatusInternalServerError, "查询下载批次失败: "+err.Error())
 		return
@@ -101,6 +103,15 @@ func (s *Server) handleResumeRun(c *gin.Context) {
 // handleCancelRun 取消批次并清理暂存残片。
 func (s *Server) handleCancelRun(c *gin.Context) {
 	if err := s.dlMgr.CancelRun(c.Request.Context(), c.Param("runId")); err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, model.EmptyResult{})
+}
+
+// handleDeleteDownloadRun 删除已终结（已取消/已完成/部分失败）的下载批次记录，不触碰磁盘数据。
+func (s *Server) handleDeleteDownloadRun(c *gin.Context) {
+	if err := s.dlMgr.DeleteRun(c.Request.Context(), c.Param("runId")); err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}

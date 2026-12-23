@@ -34,7 +34,17 @@ func (s *Service) ListItems(ctx context.Context, manifestID, taskGroup, keyword 
 	return s.store.ListManifestItems(ctx, manifestID, taskGroup, keyword, page, pageSize)
 }
 
-// GetAllItems 获取清单全量明细（供分盘预演与批次创建使用）。
+// GetGroupPlanStats 按 task_group 聚合查询清单分组汇总（供快速分盘预演与批量建批次使用）。
+func (s *Service) GetGroupPlanStats(ctx context.Context, manifestID string) ([]model.ManifestGroupPlanStat, error) {
+	return s.store.GetManifestGroupPlanStats(ctx, manifestID)
+}
+
+// GetGroupItemsLite 按需加载单个需拆分组的轻量 (id, expected_size) 列表。
+func (s *Service) GetGroupItemsLite(ctx context.Context, manifestID, taskGroup string) ([]model.ManifestItemLite, error) {
+	return s.store.GetManifestGroupItemsLite(ctx, manifestID, taskGroup)
+}
+
+// GetAllItems 获取清单全量明细（供兼容路径与测试使用）。
 func (s *Service) GetAllItems(ctx context.Context, manifestID string) ([]model.ManifestItem, error) {
 	return s.store.GetAllManifestItems(ctx, manifestID)
 }

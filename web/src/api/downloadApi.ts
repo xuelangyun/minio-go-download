@@ -20,9 +20,16 @@ export function createDownloadRun(req: CreateDownloadRunRequest): Promise<Downlo
   return requestJson<DownloadRunSummary, CreateDownloadRunRequest>('/downloads/runs', 'POST', req);
 }
 
-/** 分页查询下载批次列表 */
-export function fetchDownloadRuns(page: number, pageSize: number): Promise<PageResult<DownloadRunSummary>> {
+/** 分页查询下载批次列表（支持过滤已取消批次防干扰） */
+export function fetchDownloadRuns(
+  page: number,
+  pageSize: number,
+  options?: { hideCancelled?: boolean },
+): Promise<PageResult<DownloadRunSummary>> {
   const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+  if (options?.hideCancelled) {
+    qs.set('hide_cancelled', 'true');
+  }
   return requestJson<PageResult<DownloadRunSummary>>(`/downloads/runs?${qs.toString()}`, 'GET');
 }
 
@@ -70,6 +77,11 @@ export function resumeDownloadRun(runId: string): Promise<EmptyResult> {
 /** 取消下载批次 */
 export function cancelDownloadRun(runId: string): Promise<EmptyResult> {
   return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/cancel`, 'POST');
+}
+
+/** 删除已终结（已取消/已完成/部分失败）的下载批次记录，不触碰磁盘文件 */
+export function deleteDownloadRun(runId: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}`, 'DELETE');
 }
 
 /** 人工立即将掉线盘未完成项切盘改派 */
