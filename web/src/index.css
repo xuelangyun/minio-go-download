@@ -87,6 +87,13 @@ body,
   overflow: hidden;
 }
 
+.app-sider-logo {
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
 .app-header {
   background: var(--surface-elevated);
   padding: 0 18px;

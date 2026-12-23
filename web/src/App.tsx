@@ -279,7 +279,14 @@ export const App: React.FC = () => {
       </a>
       <Sider width={215} theme="dark" collapsible breakpoint="lg">
         <div className="app-sider-brand">
-          <CloudDownloadOutlined aria-hidden="true" style={{ fontSize: 18, color: '#38bdf8' }} />
+          <img
+            src="/favicon.svg"
+            alt=""
+            width={24}
+            height={24}
+            aria-hidden="true"
+            className="app-sider-logo"
+          />
           <span>MinIO 极速下载台</span>
         </div>
         <Menu
