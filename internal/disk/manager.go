@@ -15,14 +15,18 @@ import (
 	"minio-downloader/internal/sqlite"
 )
 
-// Manager 跨平台磁盘探测、身份绑定、健康检查与顺序写测速管理器。
+// Manager 跨平台磁盘探测、身份绑定、健康检查、实时 IO 采样与顺序写测速管理器。
 type Manager struct {
 	store *sqlite.Store
+	ioMon *IOMonitor
 }
 
 // NewManager 创建跨平台磁盘管理器。
 func NewManager(store *sqlite.Store) *Manager {
-	return &Manager{store: store}
+	return &Manager{
+		store: store,
+		ioMon: NewIOMonitor(),
+	}
 }
 
 // ScanVolumes 扫描当前 OS 挂载卷，读取 .minio_dl_disk.json 并自动重绑漂移的盘符/挂载点。
@@ -396,6 +400,9 @@ func (m *Manager) inspectRegisteredDisk(d model.RegisteredDisk) model.Registered
 	view.TotalBytes = space.TotalBytes
 	view.FreeBytes = space.FreeBytes
 	view.MediaType = DetectMediaType(d.MountPoint)
+	if m.ioMon != nil {
+		view.IO = m.ioMon.Sample("diskmgr:"+d.DiskUUID, d.MountPoint, time.Now())
+	}
 	usable := space.FreeBytes - d.ReserveBytes
 	if usable < 0 {
 		usable = 0

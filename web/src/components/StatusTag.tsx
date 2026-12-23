@@ -41,6 +41,11 @@ const STATUS_MAP: Record<string, StatusStyle> = {
   error: { color: 'error', label: '异常' },
 };
 
+/** 获取状态枚举对应的中文名称 */
+export function getStatusLabel(status: string): string {
+  return STATUS_MAP[status]?.label ?? (status || '未知');
+}
+
 /** 统一状态枚举着色标签 */
 export const StatusTag: React.FC<StatusTagProps> = ({ status }) => {
   const cfg = STATUS_MAP[status] ?? { color: 'default', label: status || '未知' };

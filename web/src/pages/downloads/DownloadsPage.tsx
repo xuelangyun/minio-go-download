@@ -10,6 +10,7 @@ import {
   Select,
   Space,
   Statistic,
+  Tag,
   message,
 } from 'antd';
 import {
@@ -37,7 +38,7 @@ import { useAppStore } from '../../stores/appStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { BytesText } from '../../components/BytesText';
 import { DurationText } from '../../components/DurationText';
-import { StatusTag } from '../../components/StatusTag';
+import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
 import { LiveTuningDrawer } from './LiveTuningDrawer';
@@ -67,6 +68,11 @@ export const DownloadsPage: React.FC = () => {
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
+  const sseConnected = useTelemetryStore((s) => s.connected);
+  const lastTelemetryMs = useTelemetryStore((s) => s.lastTimestampMs);
+  const lastTelemetryTime = lastTelemetryMs
+    ? new Date(lastTelemetryMs).toLocaleTimeString('zh-CN', { hour12: false })
+    : '';
 
   const loadRuns = React.useCallback(async () => {
     setLoadingRuns(true);
@@ -263,12 +269,17 @@ export const DownloadsPage: React.FC = () => {
               placeholder="暂无下载批次"
               value={activeRunId || undefined}
               options={runs.map((r) => ({
-                label: `${r.run_name} (${r.status})`,
+                label: `${r.run_name}（${getStatusLabel(r.status)}）`,
                 value: r.run_id,
               }))}
               onChange={(id) => openDownloadRun(id)}
             />
             {curStatus ? <StatusTag status={curStatus} /> : null}
+            <Tag color={sseConnected ? 'success' : 'warning'} className="tabular-nums">
+              {sseConnected
+                ? `实时刷新 0.5s${lastTelemetryTime ? ` · ${lastTelemetryTime}` : ''}`
+                : '实时连接重连中...'}
+            </Tag>
             <Checkbox
               checked={hideCancelled}
               onChange={(e) => handleToggleHideCancelled(e.target.checked)}

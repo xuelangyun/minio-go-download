@@ -1,4 +1,5 @@
 import type { CheckJobSummary } from './checker';
+import type { DiskIOStats } from './disk';
 
 /** 单盘实时运行态遥测 */
 export interface DiskTelemetry {
@@ -14,6 +15,8 @@ export interface DiskTelemetry {
   runtime_state: string;
   /** 瞬时写入速率（MB/s） */
   speed_mbps: number;
+  /** 磁盘总容量字节（用于计算空间水位百分比） */
+  total_bytes?: number;
   /** 实时剩余空间字节 */
   free_bytes: number;
   /** 安全预留空间字节 */
@@ -28,10 +31,14 @@ export interface DiskTelemetry {
   active_files: number;
   /** 是否启用单盘大内存缓冲串行顺序写 */
   serial_write_active?: boolean;
+  /** 串行写队列待落盘任务块数 */
+  serial_pending_jobs?: number;
   /** 当前内存缓冲占用字节 */
   buffer_used_bytes?: number;
   /** 当前内存缓冲配额上限字节 */
   buffer_cap_bytes?: number;
+  /** 操作系统块设备实时 IO（Linux 可用） */
+  io?: DiskIOStats;
   /** WAITING_RECONNECT 剩余等待秒数（-1 无限等待） */
   reconnect_remain_sec: number;
   /** 最近错误 */

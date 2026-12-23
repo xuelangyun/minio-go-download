@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"minio-downloader/internal/model"
 	"minio-downloader/internal/sqlite"
@@ -164,5 +165,36 @@ func TestReadMediaTypeFromSysfsRoot(t *testing.T) {
 		if got := ReadMediaTypeFromSysfsRoot(sysRoot, 8, 0); got != MediaTypeHDD {
 			t.Fatalf("dev/block/8:0 rotational=1 期望 HDD，实际=%q", got)
 		}
+	}
+}
+
+func TestParseSysfsBlockStatAndComputeIO(t *testing.T) {
+	// 模拟 1 秒间隔：写入 204800 扇区 (= 100 MiB)，完成 200 次写，写耗时 4000ms (平均 20ms)，总 IO 耗时 850ms (85% util)，在途队列 2
+	prevRaw := "100 0 2000 50 1000 0 100000 10000 0 5000 10000"
+	curRaw := "110 0 4048 70 1200 0 304800 14000 2 5850 15000"
+
+	prev, err := ParseSysfsBlockStat(prevRaw)
+	if err != nil {
+		t.Fatalf("解析 prev stat 失败: %v", err)
+	}
+	cur, err := ParseSysfsBlockStat(curRaw)
+	if err != nil {
+		t.Fatalf("解析 cur stat 失败: %v", err)
+	}
+	io := ComputeDiskIOStats("sdah", prev, cur, 1*time.Second)
+	if !io.Supported || io.DeviceName != "sdah" || io.InFlight != 2 {
+		t.Fatalf("基础字段异常: %+v", io)
+	}
+	if io.UtilPct != 85.0 {
+		t.Fatalf("期望 util=85.0，实际=%.1f", io.UtilPct)
+	}
+	if io.WriteMBps != 100.0 {
+		t.Fatalf("期望 write=100.0 MB/s，实际=%.1f", io.WriteMBps)
+	}
+	if io.ReadMBps != 1.0 {
+		t.Fatalf("期望 read=1.0 MB/s，实际=%.1f", io.ReadMBps)
+	}
+	if io.WriteAwaitMs != 20.0 {
+		t.Fatalf("期望 w_await=20.0 ms，实际=%.1f", io.WriteAwaitMs)
 	}
 }

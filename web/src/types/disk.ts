@@ -42,7 +42,25 @@ export interface DetectedVolume {
   auto_rebound: boolean;
 }
 
-/** 已注册 SSD 实时在线视图 */
+/** 操作系统块设备实时 IO 遥测（Linux 通过 sysfs 零 CGO 采集） */
+export interface DiskIOStats {
+  /** 当前平台是否支持块设备 IO 采集（Linux 为 true） */
+  supported: boolean;
+  /** 物理块设备名（如 sdah / nvme0n1） */
+  device_name: string;
+  /** 磁盘 IO 繁忙度百分比（0~100，对应 iostat %util） */
+  util_pct: number;
+  /** 物理盘实时写吞吐（MB/s，含内核回写与后台 IO） */
+  write_mbps: number;
+  /** 物理盘实时读吞吐（MB/s） */
+  read_mbps: number;
+  /** 平均写延迟（毫秒，对应 iostat w_await） */
+  write_await_ms: number;
+  /** 当前进行中的块设备 IO 队列深度 */
+  in_flight: number;
+}
+
+/** 已注册磁盘实时在线视图 */
 export interface RegisteredDiskView {
   /** 磁盘 UUID */
   disk_uuid: string;
@@ -82,6 +100,8 @@ export interface RegisteredDiskView {
   identity_valid: boolean;
   /** 离线原因 */
   offline_reason: string;
+  /** 操作系统块设备实时 IO（Linux 可用） */
+  io?: DiskIOStats;
 }
 
 /** 注册磁盘或手动目录请求 */

@@ -40,18 +40,30 @@ type RegisteredDisk struct {
 	UpdatedAt      string  `json:"updated_at"`      // 更新时间
 }
 
-// RegisteredDiskView 附带实时在线状态与空间水位的磁盘视图。
+// DiskIOStats 操作系统块设备实时 IO 遥测（Linux 通过 sysfs /sys/block/<dev>/stat 零 CGO 采集）。
+type DiskIOStats struct {
+	Supported    bool    `json:"supported"`      // 当前平台是否支持块设备 IO 采集（Linux 为 true）
+	DeviceName   string  `json:"device_name"`    // 物理块设备名（如 sdah / nvme0n1）
+	UtilPct      float64 `json:"util_pct"`       // 磁盘 IO 繁忙度百分比（0~100，对应 iostat %util）
+	WriteMBps    float64 `json:"write_mbps"`     // 物理盘实时写吞吐（MB/s，含内核回写与后台 IO）
+	ReadMBps     float64 `json:"read_mbps"`      // 物理盘实时读吞吐（MB/s）
+	WriteAwaitMs float64 `json:"write_await_ms"` // 平均写延迟（毫秒，对应 iostat w_await）
+	InFlight     int64   `json:"in_flight"`      // 当前进行中的块设备 IO 队列深度
+}
+
+// RegisteredDiskView 附带实时在线状态、空间水位与实时 IO 的磁盘视图。
 type RegisteredDiskView struct {
 	RegisteredDisk
-	DataRoot      string `json:"data_root"`      // 实际数据根目录 <mount>/<data_subdir>
-	MediaType     string `json:"media_type"`     // 实时识别的存储介质类型（SSD/HDD，未知为空）
-	Online        bool   `json:"online"`         // 当前是否在线可写
-	TotalBytes    int64  `json:"total_bytes"`    // 实时总容量字节
-	FreeBytes     int64  `json:"free_bytes"`     // 实时可用容量字节
-	UsableBytes   int64  `json:"usable_bytes"`   // 扣除预留空间后的可调度字节
-	IsSystemDisk  bool   `json:"is_system_disk"` // 是否命中系统盘保护规则
-	IdentityValid bool   `json:"identity_valid"` // 根身份文件是否与台账 UUID 一致
-	OfflineReason string `json:"offline_reason"` // 离线或异常原因说明
+	DataRoot      string       `json:"data_root"`      // 实际数据根目录 <mount>/<data_subdir>
+	MediaType     string       `json:"media_type"`     // 实时识别的存储介质类型（SSD/HDD，未知为空）
+	Online        bool         `json:"online"`         // 当前是否在线可写
+	TotalBytes    int64        `json:"total_bytes"`    // 实时总容量字节
+	FreeBytes     int64        `json:"free_bytes"`     // 实时可用容量字节
+	UsableBytes   int64        `json:"usable_bytes"`   // 扣除预留空间后的可调度字节
+	IsSystemDisk  bool         `json:"is_system_disk"` // 是否命中系统盘保护规则
+	IdentityValid bool         `json:"identity_valid"` // 根身份文件是否与台账 UUID 一致
+	OfflineReason string       `json:"offline_reason"` // 离线或异常原因说明
+	IO            *DiskIOStats `json:"io,omitempty"`   // 实时块设备 IO 指标（Linux 可用）
 }
 
 // RegisterDiskRequest 注册挂载盘或手动目录请求参数。

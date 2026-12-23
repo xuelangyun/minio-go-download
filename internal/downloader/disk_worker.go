@@ -67,6 +67,7 @@ type DiskWorker struct {
 	transferBytes  atomic.Int64
 	writtenBytes   atomic.Int64
 	speedMeter     *speedMeter
+	ioMon          *disk.IOMonitor
 	activeFiles    atomic.Int32
 	assignedItems  atomic.Int64
 	completedItems atomic.Int64
@@ -127,6 +128,7 @@ func NewDiskWorker(
 	w.writtenBytes.Store(diskRec.WrittenBytes)
 	w.transferBytes.Store(0)
 	w.speedMeter = newSpeedMeter(defaultSpeedWindow, time.Now(), 0)
+	w.ioMon = disk.NewIOMonitor()
 	w.assignedItems.Store(diskRec.AssignedItems)
 	w.completedItems.Store(diskRec.CompletedItems)
 
@@ -594,10 +596,11 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	}
 	w.mu.Unlock()
 
-	var bufUsed, bufCap int64
+	var bufUsed, bufCap, serialPending int64
 	serialActive := false
 	if sw != nil {
 		bufUsed, bufCap = sw.BufferStats()
+		serialPending = sw.PendingJobs()
 		serialActive = bufUsed > 0
 		if !serialActive {
 			if w.run != nil && w.run.mgr != nil && w.run.mgr.runtimeCfg != nil {
@@ -615,10 +618,15 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		w.speedMeter.Reset(now, curTransfer)
 	}
 
-	var freeBytes int64
+	var totalBytes, freeBytes int64
+	var ioStats *model.DiskIOStats
 	if state == model.DiskStateOnline || state == model.DiskStatePaused || state == model.DiskStateFull {
 		if sp, err := disk.GetDiskSpace(mp); err == nil {
+			totalBytes = sp.TotalBytes
 			freeBytes = sp.FreeBytes
+		}
+		if w.ioMon != nil {
+			ioStats = w.ioMon.Sample("worker:"+w.diskUUID, mp, now)
 		}
 	}
 
@@ -629,6 +637,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		MediaType:          mt,
 		RuntimeState:       state,
 		SpeedMBps:          speedMBps,
+		TotalBytes:         totalBytes,
 		FreeBytes:          freeBytes,
 		ReserveBytes:       reserveBytes,
 		WrittenBytes:       curBytes,
@@ -636,8 +645,10 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		CompletedItems:     w.completedItems.Load(),
 		ActiveFiles:        int(w.activeFiles.Load()),
 		SerialWriteActive:  serialActive,
+		SerialPendingJobs:  serialPending,
 		BufferUsedBytes:    bufUsed,
 		BufferCapBytes:     bufCap,
+		IO:                 ioStats,
 		ReconnectRemainSec: remainSec,
 		LastError:          lastErr,
 	}

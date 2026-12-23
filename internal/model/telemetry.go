@@ -7,18 +7,21 @@ type DiskTelemetry struct {
 	MountPoint         string  `json:"mount_point"`          // 挂载点
 	MediaType          string  `json:"media_type"`           // 磁盘介质类型（SSD/HDD，未知为空）
 	RuntimeState       string  `json:"runtime_state"`        // ONLINE/WAITING_RECONNECT/OFFLINE/FULL
-	SpeedMBps          float64 `json:"speed_mbps"`           // 瞬时写入速率（MB/s）
-	FreeBytes          int64   `json:"free_bytes"`           // 实时剩余空间
-	ReserveBytes       int64   `json:"reserve_bytes"`        // 安全预留空间
-	WrittenBytes       int64   `json:"written_bytes"`        // 本批次累计已写字节
-	AssignedItems      int64   `json:"assigned_items"`       // 当前归属总条数
-	CompletedItems     int64   `json:"completed_items"`      // 已完成条数
-	ActiveFiles        int     `json:"active_files"`         // 当前并发写入文件数
-	SerialWriteActive  bool    `json:"serial_write_active"`  // 是否启用单盘大内存缓冲串行顺序写
-	BufferUsedBytes    int64   `json:"buffer_used_bytes"`    // 当前内存缓冲占用字节
-	BufferCapBytes     int64   `json:"buffer_cap_bytes"`     // 当前内存缓冲配额上限字节
-	ReconnectRemainSec int     `json:"reconnect_remain_sec"` // WAITING_RECONNECT 状态剩余等待秒数
-	LastError          string  `json:"last_error"`           // 最近错误提示
+	SpeedMBps          float64      `json:"speed_mbps"`           // 瞬时写入速率（MB/s）
+	TotalBytes         int64        `json:"total_bytes"`          // 磁盘总容量字节（用于计算空间水位百分比）
+	FreeBytes          int64        `json:"free_bytes"`           // 实时剩余空间
+	ReserveBytes       int64        `json:"reserve_bytes"`        // 安全预留空间
+	WrittenBytes       int64        `json:"written_bytes"`        // 本批次累计已写字节
+	AssignedItems      int64        `json:"assigned_items"`       // 当前归属总条数
+	CompletedItems     int64        `json:"completed_items"`      // 已完成条数
+	ActiveFiles        int          `json:"active_files"`         // 当前并发写入文件数
+	SerialWriteActive  bool         `json:"serial_write_active"`  // 是否启用单盘大内存缓冲串行顺序写
+	SerialPendingJobs  int64        `json:"serial_pending_jobs"`  // 串行写队列当前待落盘任务块数
+	BufferUsedBytes    int64        `json:"buffer_used_bytes"`    // 当前内存缓冲占用字节
+	BufferCapBytes     int64        `json:"buffer_cap_bytes"`     // 当前内存缓冲配额上限字节
+	IO                 *DiskIOStats `json:"io,omitempty"`         // 操作系统块设备实时 IO 遥测（Linux 可用）
+	ReconnectRemainSec int          `json:"reconnect_remain_sec"` // WAITING_RECONNECT 状态剩余等待秒数
+	LastError          string       `json:"last_error"`           // 最近错误提示
 }
 
 // ActiveRunTelemetry 当前运行下载批次的实时摘要。
