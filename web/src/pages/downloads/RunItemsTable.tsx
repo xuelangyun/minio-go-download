@@ -85,17 +85,29 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
       title: '所属 SSD',
       dataIndex: 'assigned_disk_label',
       key: 'assigned_disk_label',
-      width: 130,
-      ellipsis: true,
-      render: (lbl: string, row) =>
-        lbl ? (
-          <Tag color={row.reassign_count > 0 ? 'orange' : 'blue'}>
-            {lbl}
-            {row.reassign_count > 0 ? ` (切盘x${row.reassign_count})` : ''}
-          </Tag>
-        ) : (
-          <Tag>待分配</Tag>
-        ),
+      width: 250,
+      render: (lbl: string, row) => {
+        if (!lbl) {
+          return <Tag style={{ marginInlineEnd: 0 }}>待分配</Tag>;
+        }
+        const text = row.reassign_count > 0 ? `${lbl} (切盘x${row.reassign_count})` : lbl;
+        return (
+          <Tooltip title={text}>
+            <Tag
+              color={row.reassign_count > 0 ? 'orange' : 'blue'}
+              style={{
+                maxWidth: '100%',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                verticalAlign: 'bottom',
+                marginInlineEnd: 0,
+              }}
+            >
+              {text}
+            </Tag>
+          </Tooltip>
+        );
+      },
     },
     { title: '最终本地相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 280, ellipsis: true },
     {
@@ -157,7 +169,8 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
             size="small"
             allowClear
             placeholder="全部 SSD"
-            style={{ width: 160 }}
+            style={{ width: 240 }}
+            popupMatchSelectWidth={false}
             value={diskUuid || undefined}
             options={disks.map((d) => ({ label: d.label, value: d.disk_uuid }))}
             onChange={(v) => {
@@ -198,7 +211,7 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
         loading={loading}
         columns={columns}
         dataSource={items}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 1280 }}
         pagination={{
           current: page,
           pageSize,
