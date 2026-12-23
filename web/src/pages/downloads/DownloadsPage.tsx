@@ -54,6 +54,20 @@ function readHideCancelledPref(): boolean {
   }
 }
 
+/** 独立的 500ms SSE 状态徽章，避免 lastTimestampMs 跳动引发整页与明细表重渲染 */
+const SseRefreshBadge: React.FC = React.memo(() => {
+  const sseConnected = useTelemetryStore((s) => s.connected);
+  const lastTelemetryMs = useTelemetryStore((s) => s.lastTimestampMs);
+  const timeText = lastTelemetryMs
+    ? new Date(lastTelemetryMs).toLocaleTimeString('zh-CN', { hour12: false })
+    : '';
+  return (
+    <Tag color={sseConnected ? 'success' : 'warning'} className="tabular-nums" style={{ marginInlineEnd: 0 }}>
+      {sseConnected ? `0.5s 实时${timeText ? ` · ${timeText}` : ''}` : '重连中...'}
+    </Tag>
+  );
+});
+
 /** 页面 3：多盘下载实时监控大屏 */
 export const DownloadsPage: React.FC = () => {
   const selectedRunId = useAppStore((s) => s.selectedRunId);
@@ -68,11 +82,6 @@ export const DownloadsPage: React.FC = () => {
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
-  const sseConnected = useTelemetryStore((s) => s.connected);
-  const lastTelemetryMs = useTelemetryStore((s) => s.lastTimestampMs);
-  const lastTelemetryTime = lastTelemetryMs
-    ? new Date(lastTelemetryMs).toLocaleTimeString('zh-CN', { hour12: false })
-    : '';
 
   const loadRuns = React.useCallback(async () => {
     setLoadingRuns(true);
@@ -207,49 +216,61 @@ export const DownloadsPage: React.FC = () => {
     Boolean(activeRunId) &&
     (curStatus === 'CANCELLED' || curStatus === 'COMPLETED' || curStatus === 'PARTIAL_FAILED');
 
-  const handleForceFailover = async (diskUuid: string) => {
-    if (!activeRunId) return;
-    try {
-      await forceFailoverDisk(activeRunId, diskUuid);
-      message.info('已触发立即切盘改派');
-      await loadDetail();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '切盘失败');
-    }
-  };
+  const handleForceFailover = React.useCallback(
+    async (diskUuid: string) => {
+      if (!activeRunId) return;
+      try {
+        await forceFailoverDisk(activeRunId, diskUuid);
+        message.info('已触发立即切盘改派');
+        await loadDetail();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '切盘失败');
+      }
+    },
+    [activeRunId, loadDetail],
+  );
 
-  const handleRetryOnline = async (diskUuid: string) => {
-    if (!activeRunId) return;
-    try {
-      await retryOnlineDisk(activeRunId, diskUuid);
-      message.info('已触发重插磁盘探测');
-      await loadDetail();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '探测失败');
-    }
-  };
+  const handleRetryOnline = React.useCallback(
+    async (diskUuid: string) => {
+      if (!activeRunId) return;
+      try {
+        await retryOnlineDisk(activeRunId, diskUuid);
+        message.info('已触发重插磁盘探测');
+        await loadDetail();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '探测失败');
+      }
+    },
+    [activeRunId, loadDetail],
+  );
 
-  const handlePauseDisk = async (diskUuid: string) => {
-    if (!activeRunId) return;
-    try {
-      await pauseRunDisk(activeRunId, diskUuid);
-      message.info('已暂停该盘下载，待下队列已保留（其他盘继续工作）');
-      await loadDetail();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '暂停该盘失败');
-    }
-  };
+  const handlePauseDisk = React.useCallback(
+    async (diskUuid: string) => {
+      if (!activeRunId) return;
+      try {
+        await pauseRunDisk(activeRunId, diskUuid);
+        message.info('已暂停该盘下载，待下队列已保留（其他盘继续工作）');
+        await loadDetail();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '暂停该盘失败');
+      }
+    },
+    [activeRunId, loadDetail],
+  );
 
-  const handleResumeDisk = async (diskUuid: string) => {
-    if (!activeRunId) return;
-    try {
-      await resumeRunDisk(activeRunId, diskUuid);
-      message.success('已恢复该盘继续下载');
-      await loadDetail();
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '恢复该盘失败');
-    }
-  };
+  const handleResumeDisk = React.useCallback(
+    async (diskUuid: string) => {
+      if (!activeRunId) return;
+      try {
+        await resumeRunDisk(activeRunId, diskUuid);
+        message.success('已恢复该盘继续下载');
+        await loadDetail();
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '恢复该盘失败');
+      }
+    },
+    [activeRunId, loadDetail],
+  );
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -262,10 +283,9 @@ export const DownloadsPage: React.FC = () => {
       <Card
         size="small"
         title={
-          <Space wrap>
-            <span>下载批次选择：</span>
+          <Space wrap size={8}>
             <Select
-              style={{ width: 340 }}
+              style={{ width: 320 }}
               placeholder="暂无下载批次"
               value={activeRunId || undefined}
               options={runs.map((r) => ({
@@ -275,11 +295,7 @@ export const DownloadsPage: React.FC = () => {
               onChange={(id) => openDownloadRun(id)}
             />
             {curStatus ? <StatusTag status={curStatus} /> : null}
-            <Tag color={sseConnected ? 'success' : 'warning'} className="tabular-nums">
-              {sseConnected
-                ? `实时刷新 0.5s${lastTelemetryTime ? ` · ${lastTelemetryTime}` : ''}`
-                : '实时连接重连中...'}
-            </Tag>
+            <SseRefreshBadge />
             <Checkbox
               checked={hideCancelled}
               onChange={(e) => handleToggleHideCancelled(e.target.checked)}
@@ -395,8 +411,8 @@ export const DownloadsPage: React.FC = () => {
                   runId={detail.run.run_id}
                   runStatus={curStatus}
                   fallbackDisk={d}
-                  onForceFailover={(du) => void handleForceFailover(du)}
-                  onRetryOnline={(du) => void handleRetryOnline(du)}
+                  onForceFailover={handleForceFailover}
+                  onRetryOnline={handleRetryOnline}
                   onPauseDisk={handlePauseDisk}
                   onResumeDisk={handleResumeDisk}
                 />

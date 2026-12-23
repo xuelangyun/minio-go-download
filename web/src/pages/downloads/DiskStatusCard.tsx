@@ -10,6 +10,7 @@ import { useTelemetryStore } from '../../stores/telemetryStore';
 import type { DownloadRunDisk } from '../../types/download';
 import { BytesText } from '../../components/BytesText';
 import { StatusTag } from '../../components/StatusTag';
+import { analyzeDiskIO } from '../../components/diskIOStatus';
 
 /** 单盘状态卡片属性 */
 export interface DiskStatusCardProps {
@@ -29,8 +30,8 @@ export interface DiskStatusCardProps {
   onResumeDisk: (diskUuid: string) => Promise<void>;
 }
 
-/** 细粒度订阅单盘 SSE 状态的独立监控卡片，避免 500ms 帧引发整页重渲染 */
-export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
+/** 细粒度订阅单盘 SSE 状态的独立监控卡片，React.memo 隔离无关重渲染 */
+export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   runId,
   runStatus,
   fallbackDisk,
@@ -73,54 +74,51 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
   const progressStatus =
     state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive ? 'active' : 'normal';
 
-  // 中文磁盘 IO 繁忙度判读
-  const ioUtil = io?.supported ? io.util_pct : 0;
-  const ioStatusText = !io?.supported
-    ? ''
-    : ioUtil >= 90
-      ? '磁头满载'
-      : ioUtil >= 50
-        ? '正常忙碌'
-        : ioUtil >= 5
-          ? 'IO 充裕'
-          : '空闲';
-  const ioUtilColor = ioUtil >= 90 ? '#fa541c' : ioUtil >= 50 ? '#1677ff' : '#52c41a';
-  const ioHighLatency = Boolean(io?.supported && io.write_await_ms >= 80);
+  // 中文磁盘 IO 繁忙度判读（区分「排队/链路拥堵」与真实「磁头满载」）
+  const ioAnalysis = analyzeDiskIO(io, mediaType);
+  const ioStatusText = ioAnalysis.label;
+  const ioUtilColor = ioAnalysis.color;
+  const ioHighLatency = ioAnalysis.highLatency;
 
-  // 中文内存缓冲水位判读
-  const bufferStatusText =
+  // 中文内存缓冲水位判读（简短标签 + 悬停说明）
+  const bufferStatus =
     bufferPct >= 85
-      ? '盘写满载（缓冲高位，磁盘已达物理上限）'
+      ? ioAnalysis.congested
+        ? { label: '链路反压', tip: '缓冲高位，受硬盘盒/总线排队限制导致反压' }
+        : { label: '盘写满载', tip: '缓冲高位，磁盘已达物理上限，无需再加并发' }
       : bufferPct <= 20 && activeFiles > 0
-        ? '上游偏慢（缓冲低位，可适当提高并发）'
+        ? { label: '上游偏慢', tip: '缓冲低位，可适当提高并发拉取喂饱磁盘' }
         : bufferUsedBytes === 0 && activeFiles === 0
-          ? '缓冲空闲'
-          : '缓冲平衡（拉取与落盘匹配良好）';
+          ? { label: '空闲', tip: '当前无缓冲占用' }
+          : { label: '平衡', tip: '上游拉取与磁盘落盘匹配良好' };
 
-  // 综合中文运行状态一句话说明
+  // 简短一行中文运行状态说明（不重复下方已展示的指标数字）
   const statusExplain = React.useMemo(() => {
-    if (state === 'PAUSED') return '已手动暂停写入，待下队列保留在本地，不影响其他盘。';
-    if (state === 'WAITING_RECONNECT') return '检测到磁盘异常掉线，正在等待原盘重新接入。';
-    if (state === 'OFFLINE') return lastError ? `磁盘离线：${lastError}` : '磁盘已离线，未完成任务已等待切盘或重连恢复。';
-    if (state === 'FULL') return '剩余空间触及安全预留水位，已停止写入以防写爆磁盘。';
-    if (!isRunActive) return '批次未在运行中，当前展示最近一次持久化快照。';
+    if (state === 'PAUSED') return '已手动暂停，待下队列保留（不影响其他盘）';
+    if (state === 'WAITING_RECONNECT') return '磁盘掉线，等待原盘重新接入';
+    if (state === 'OFFLINE') return lastError ? `已离线：${lastError}` : '磁盘已离线，可探测恢复或切盘';
+    if (state === 'FULL') return '触及安全预留水位，已停写保护';
+    if (!isRunActive) return '批次未运行，展示持久化快照';
+    if (io?.supported && ioAnalysis.congested) {
+      return '疑似硬盘盒/单线排队拥堵（非单盘写满），建议减并发或分线';
+    }
     if (io?.supported && io.write_await_ms >= 100) {
-      return `写延迟偏高 (${io.write_await_ms.toFixed(0)} ms)，可能存在磁头寻道竞争或叠瓦盘缓外降速。`;
+      return '写延迟偏高，可能存在磁头寻道竞争或叠瓦盘缓外降速';
     }
     if (serialWriteActive && bufferPct >= 85) {
-      return '目标盘已达物理写入上限，内存缓冲高位自动反压上游，无需再加并发。';
+      return '磁盘已达物理上限，缓冲高位反压上游，无需再加并发';
     }
     if (serialWriteActive && bufferPct <= 20 && activeFiles > 0) {
-      return '缓冲水位偏低且磁盘未吃饱，瓶颈偏上游网络/MinIO 读端，可适当提高并发。';
+      return '缓冲低位、瓶颈偏上游读端，可适当提高并发';
     }
     if (io?.supported && io.util_pct >= 90) {
-      return `物理盘 ${io.device_name} IO 繁忙度 ${io.util_pct.toFixed(0)}%，正在满载顺序写入。`;
+      return '正在高吞吐满载顺序写入';
     }
     if (activeFiles > 0 || speed > 0.1) {
-      return mediaType === 'HDD' ? '机械盘正在稳定顺序落盘中。' : '磁盘正在正常高速写入中。';
+      return mediaType === 'HDD' ? '机械盘稳定顺序落盘中' : '磁盘高速写入中';
     }
-    return '在线待命，等待任务调度或已完成本盘队列。';
-  }, [state, lastError, isRunActive, io, serialWriteActive, bufferPct, activeFiles, speed, mediaType]);
+    return '在线待命';
+  }, [state, lastError, isRunActive, io, ioAnalysis.congested, serialWriteActive, bufferPct, activeFiles, speed, mediaType]);
 
   const handleTogglePause = async (pause: boolean) => {
     setToggling(true);
@@ -152,7 +150,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
           ) : null}
           {serialWriteActive ? (
             <Tooltip title="已启用大内存有界缓冲 + 单盘单协程顺序写，消灭机械盘随机寻道">
-              <Tag color="purple" style={{ marginInlineEnd: 0 }}>大内存串行写</Tag>
+              <Tag color="purple" style={{ marginInlineEnd: 0 }}>串行写</Tag>
             </Tooltip>
           ) : null}
           <Tag style={{ marginInlineEnd: 0 }}>{mountPoint}</Tag>
@@ -220,13 +218,13 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
         <div
           style={{
             fontSize: 12,
-            padding: '4px 8px',
+            padding: '3px 8px',
             borderRadius: 4,
             background: 'var(--surface-muted)',
             color: ioHighLatency || lowFreeWarn ? '#d46b08' : 'var(--text-secondary)',
           }}
         >
-          状态说明：{statusExplain}
+          {statusExplain}
         </div>
 
         <Progress percent={pct} size="small" status={progressStatus} />
@@ -243,7 +241,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
         {io?.supported ? (
           <div
             style={{
-              padding: '6px 8px',
+              padding: '5px 8px',
               borderRadius: 6,
               border: '1px solid var(--border-subtle)',
               background: 'var(--surface-muted)',
@@ -254,9 +252,11 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
               className="tabular-nums"
             >
               <span>
-                物理盘 IO（{io.device_name}）：繁忙度 <strong>{io.util_pct.toFixed(1)}%</strong>
+                物理 IO（{io.device_name}）：<strong>{io.util_pct.toFixed(1)}%</strong>
               </span>
-              <span style={{ color: ioUtilColor, fontWeight: 600 }}>{ioStatusText}</span>
+              <Tooltip title={ioAnalysis.tooltip}>
+                <span style={{ color: ioUtilColor, fontWeight: 600, cursor: 'help' }}>{ioStatusText}</span>
+              </Tooltip>
             </div>
             <Progress
               percent={Math.round(io.util_pct)}
@@ -277,25 +277,29 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
               className="tabular-nums"
             >
               <span>
-                物理写 {io.write_mbps.toFixed(1)} MB/s · 读 {io.read_mbps.toFixed(1)} MB/s
+                写 {io.write_mbps.toFixed(1)} · 读 {io.read_mbps.toFixed(1)} MB/s
               </span>
               <span style={{ color: ioHighLatency ? '#fa541c' : undefined }}>
-                写延迟 {io.write_await_ms.toFixed(1)} ms · 队列 {io.in_flight}
+                延迟 {io.write_await_ms.toFixed(1)} ms · 队列 {io.in_flight}
               </span>
             </div>
           </div>
         ) : null}
 
         {serialWriteActive && bufferCapBytes > 0 ? (
-          <div style={{ marginTop: 2 }}>
+          <div>
             <div
               style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)', gap: 6 }}
               className="tabular-nums"
             >
               <span>
-                内存缓冲水位：<BytesText bytes={bufferUsedBytes} /> / <BytesText bytes={bufferCapBytes} /> ({bufferPct}%)
+                缓冲水位：<BytesText bytes={bufferUsedBytes} /> / <BytesText bytes={bufferCapBytes} /> ({bufferPct}%)
               </span>
-              <span style={{ color: bufferPct >= 85 ? '#722ed1' : undefined }}>{bufferStatusText}</span>
+              <Tooltip title={bufferStatus.tip}>
+                <span style={{ color: bufferPct >= 85 ? '#722ed1' : undefined, cursor: 'help' }}>
+                  {bufferStatus.label}
+                </span>
+              </Tooltip>
             </div>
             <Progress
               percent={bufferPct}
@@ -318,16 +322,16 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
               className="tabular-nums"
             >
               <span>
-                空间水位：剩余 <BytesText bytes={freeBytes} />
+                空间水位：剩 <BytesText bytes={freeBytes} />
                 {totalBytes > 0 ? (
                   <>
                     {' '}
-                    / 总 <BytesText bytes={totalBytes} /> ({spaceUsedPct}%)
+                    / <BytesText bytes={totalBytes} /> ({spaceUsedPct}%)
                   </>
                 ) : null}
               </span>
               <span>
-                {lowFreeWarn ? '接近安全预留水位' : <>预留 <BytesText bytes={reserveBytes} /></>}
+                {lowFreeWarn ? '接近预留水位' : <>预留 <BytesText bytes={reserveBytes} /></>}
               </span>
             </div>
             {totalBytes > 0 ? (
@@ -338,14 +342,6 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
                 strokeColor={lowFreeWarn || spaceUsedPct >= 92 ? '#fa8c16' : '#52c41a'}
               />
             ) : null}
-          </div>
-        ) : null}
-
-        {state === 'PAUSED' ? (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              已手动暂停，待下队列已保留（其他盘不受影响）
-            </Typography.Text>
           </div>
         ) : null}
 
@@ -382,4 +378,4 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
       </Space>
     </Card>
   );
-};
+});
