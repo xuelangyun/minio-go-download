@@ -89,10 +89,8 @@ jobs:
             fi
           else
             SHORT_SHA="${GITHUB_SHA::7}"
-            RAW_SUBJECT="$(git log -1 --pretty=%s | tr -d '\r\n')"
-            COMMIT_SUBJECT="${RAW_SUBJECT:0:72}"
             TAG_NAME="build-${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
-            RELEASE_NAME="build-${GITHUB_RUN_NUMBER} (${SHORT_SHA}) - ${COMMIT_SUBJECT}"
+            RELEASE_NAME="build-${GITHUB_RUN_NUMBER}"
             IS_AUTO="true"
             PRERELEASE="false"
           fi
