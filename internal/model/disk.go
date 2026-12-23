@@ -15,6 +15,7 @@ type DetectedVolume struct {
 	DeviceName     string            `json:"device_name"`     // 设备名或卷标
 	FileSystem     string            `json:"file_system"`     // 文件系统类型（NTFS/exFAT/ext4 等）
 	DriveType      string            `json:"drive_type"`      // 驱动器类型（fixed/removable/manual）
+	MediaType      string            `json:"media_type"`      // 存储介质类型（SSD/HDD，Linux 通过 sysfs rotational 自动识别）
 	TotalBytes     int64             `json:"total_bytes"`     // 总容量字节
 	FreeBytes      int64             `json:"free_bytes"`      // 当前可用容量字节
 	IsSystemDisk   bool              `json:"is_system_disk"`  // 是否受保护的系统盘
@@ -43,6 +44,7 @@ type RegisteredDisk struct {
 type RegisteredDiskView struct {
 	RegisteredDisk
 	DataRoot      string `json:"data_root"`      // 实际数据根目录 <mount>/<data_subdir>
+	MediaType     string `json:"media_type"`     // 实时识别的存储介质类型（SSD/HDD，未知为空）
 	Online        bool   `json:"online"`         // 当前是否在线可写
 	TotalBytes    int64  `json:"total_bytes"`    // 实时总容量字节
 	FreeBytes     int64  `json:"free_bytes"`     // 实时可用容量字节

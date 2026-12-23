@@ -74,10 +74,17 @@ export const DisksPage: React.FC = () => {
     {
       title: '备注名 / UUID',
       key: 'label',
-      width: 200,
+      width: 220,
       render: (_, d) => (
         <div>
-          <div style={{ fontWeight: 600 }}>{d.label}</div>
+          <Space size={6} wrap>
+            <span style={{ fontWeight: 600 }}>{d.label}</span>
+            {d.media_type === 'HDD' ? (
+              <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag>
+            ) : d.media_type === 'SSD' ? (
+              <Tag color="cyan" style={{ marginInlineEnd: 0 }}>SSD</Tag>
+            ) : null}
+          </Space>
           <div className="tabular-nums" style={{ fontSize: 11, color: '#8c8c8c' }}>
             {d.disk_uuid.slice(0, 12)}...
           </div>
@@ -145,11 +152,16 @@ export const DisksPage: React.FC = () => {
       dataIndex: 'last_speed_mbps',
       key: 'last_speed_mbps',
       width: 150,
-      render: (v: number) => {
+      render: (v: number, d) => {
         if (!v || v <= 0) return <span style={{ color: '#8c8c8c' }}>未测速</span>;
-        if (v < 100) {
+        const isHDD = d.media_type === 'HDD';
+        const warnThreshold = isHDD ? 50 : 100;
+        if (v < warnThreshold) {
+          const tip = isHDD
+            ? '实测机械盘低于 50 MB/s，疑似接口降速、SMR 缓外或存在后台 I/O 干扰（如 ext4lazyinit）'
+            : '实测低于 100 MB/s，疑似误插 USB2.0 接口或线缆降速';
           return (
-            <Tooltip title="实测低于 100 MB/s，疑似误插 USB2.0 接口或线缆降速">
+            <Tooltip title={tip}>
               <Tag color="orange" icon={<WarningOutlined />} className="tabular-nums">
                 {v.toFixed(1)} MB/s
               </Tag>

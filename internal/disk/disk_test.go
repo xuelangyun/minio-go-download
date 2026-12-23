@@ -2,7 +2,9 @@ package disk
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -89,5 +91,78 @@ func TestDiskRegisterIdentityAndBenchmark(t *testing.T) {
 	id, err := ReadIdentityFile(mountDir)
 	if err != nil || id == nil || id.DiskUUID != view.DiskUUID {
 		t.Fatalf("身份文件校验失败: id=%+v err=%v", id, err)
+	}
+}
+
+func TestReadMediaTypeFromSysfsRoot(t *testing.T) {
+	if got := ParseRotationalValue("0\n"); got != MediaTypeSSD {
+		t.Fatalf("rotational=0 期望 SSD，实际=%q", got)
+	}
+	if got := ParseRotationalValue("1\n"); got != MediaTypeHDD {
+		t.Fatalf("rotational=1 期望 HDD，实际=%q", got)
+	}
+	if got := ParseRotationalValue("invalid"); got != "" {
+		t.Fatalf("非法 rotational 期望空字符串，实际=%q", got)
+	}
+
+	sysRoot := t.TempDir()
+
+	// 1. 跨平台验证块目录解析（规避 Windows 目录名不支持冒号 ":" 的限制）
+	hddDir := filepath.Join(sysRoot, "sdah")
+	if err := os.MkdirAll(filepath.Join(hddDir, "queue"), 0o755); err != nil {
+		t.Fatalf("创建模拟 HDD 目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hddDir, "queue", "rotational"), []byte("1\n"), 0o644); err != nil {
+		t.Fatalf("写入 rotational 失败: %v", err)
+	}
+	if got := readMediaTypeFromBlockDir(hddDir); got != MediaTypeHDD {
+		t.Fatalf("整盘 rotational=1 期望 HDD，实际=%q", got)
+	}
+	// 分区子目录回溯父盘 queue/rotational
+	partDir := filepath.Join(hddDir, "sdah1")
+	if err := os.MkdirAll(partDir, 0o755); err != nil {
+		t.Fatalf("创建模拟分区目录失败: %v", err)
+	}
+	if got := readMediaTypeFromBlockDir(partDir); got != MediaTypeHDD {
+		t.Fatalf("分区回溯父盘期望 HDD，实际=%q", got)
+	}
+
+	// 2. SSD 整盘（rotational = 0 -> SSD）
+	ssdDir := filepath.Join(sysRoot, "nvme0n1")
+	if err := os.MkdirAll(filepath.Join(ssdDir, "queue"), 0o755); err != nil {
+		t.Fatalf("创建模拟 SSD 目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ssdDir, "queue", "rotational"), []byte("0\n"), 0o644); err != nil {
+		t.Fatalf("写入 SSD rotational 失败: %v", err)
+	}
+	if got := readMediaTypeFromBlockDir(ssdDir); got != MediaTypeSSD {
+		t.Fatalf("整盘 rotational=0 期望 SSD，实际=%q", got)
+	}
+
+	// 3. device-mapper slaves 回退（含任意 HDD slave 时保守识别为 HDD）
+	dmDir := filepath.Join(sysRoot, "dm-0")
+	dmSlaveDir := filepath.Join(dmDir, "slaves", "sdah1", "queue")
+	if err := os.MkdirAll(dmSlaveDir, 0o755); err != nil {
+		t.Fatalf("创建模拟 dm slave 目录失败: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dmSlaveDir, "rotational"), []byte("1\n"), 0o644); err != nil {
+		t.Fatalf("写入 dm slave rotational 失败: %v", err)
+	}
+	if got := readMediaTypeFromBlockDir(dmDir); got != MediaTypeHDD {
+		t.Fatalf("dm slaves 包含 HDD 时期望 HDD，实际=%q", got)
+	}
+
+	// 4. Linux 真实 /sys/dev/block/<major>:<minor> 路径格式验证
+	if runtime.GOOS != "windows" {
+		blockQueue := filepath.Join(sysRoot, "dev", "block", "8:0", "queue")
+		if err := os.MkdirAll(blockQueue, 0o755); err != nil {
+			t.Fatalf("创建模拟 sysfs dev/block 目录失败: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(blockQueue, "rotational"), []byte("1\n"), 0o644); err != nil {
+			t.Fatalf("写入 dev/block rotational 失败: %v", err)
+		}
+		if got := ReadMediaTypeFromSysfsRoot(sysRoot, 8, 0); got != MediaTypeHDD {
+			t.Fatalf("dev/block/8:0 rotational=1 期望 HDD，实际=%q", got)
+		}
 	}
 }

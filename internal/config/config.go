@@ -139,8 +139,8 @@ func NormalizeTuningConfig(t *model.DownloadTuningConfig) {
 	}
 	if t.WriteBufferBytes < 256*1024 {
 		t.WriteBufferBytes = def.WriteBufferBytes
-	} else if t.WriteBufferBytes > 16*1024*1024 {
-		t.WriteBufferBytes = 16 * 1024 * 1024
+	} else if t.WriteBufferBytes > 64*1024*1024 {
+		t.WriteBufferBytes = 64 * 1024 * 1024
 	}
 	if t.MaxRetries < 0 {
 		t.MaxRetries = def.MaxRetries

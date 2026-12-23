@@ -94,6 +94,7 @@ func DetectOSVolumes() ([]model.DetectedVolume, error) {
 			DeviceName:   sourceDev,
 			FileSystem:   fsType,
 			DriveType:    "fixed",
+			MediaType:    detectMediaTypeForMount(mountPoint, sourceDev),
 			TotalBytes:   space.TotalBytes,
 			FreeBytes:    space.FreeBytes,
 			IsSystemDisk: isSys,
@@ -164,6 +165,80 @@ func CheckMountIntegrity(mountPoint string, expectedDevID uint64) error {
 // RenameWithRetry Linux 同分区 os.Rename 原生原子执行。
 func RenameWithRetry(src, dst string) error {
 	return os.Rename(src, dst)
+}
+
+// DetectMediaType 通过 Linux sysfs queue/rotational 识别挂载点所属磁盘介质类型（SSD/HDD）。
+func DetectMediaType(mountPoint string) string {
+	return detectMediaTypeForMount(mountPoint, "")
+}
+
+func detectMediaTypeForMount(mountPoint, sourceDev string) string {
+	var st unix.Stat_t
+	if err := unix.Stat(mountPoint, &st); err == nil {
+		major := unix.Major(uint64(st.Dev))
+		minor := unix.Minor(uint64(st.Dev))
+		if major > 0 {
+			if mt := ReadMediaTypeFromSysfsRoot("/sys", major, minor); mt != "" {
+				return mt
+			}
+		}
+	}
+	if sourceDev == "" {
+		sourceDev = findSourceDeviceForPath(mountPoint)
+	}
+	if sourceDev != "" {
+		return detectMediaTypeByDevice(sourceDev)
+	}
+	return ""
+}
+
+func detectMediaTypeByDevice(sourceDev string) string {
+	if !strings.HasPrefix(sourceDev, "/dev/") {
+		return ""
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(sourceDev, &st); err != nil {
+		return ""
+	}
+	major := unix.Major(uint64(st.Rdev))
+	minor := unix.Minor(uint64(st.Rdev))
+	if major == 0 {
+		return ""
+	}
+	return ReadMediaTypeFromSysfsRoot("/sys", major, minor)
+}
+
+func findSourceDeviceForPath(targetPath string) string {
+	cleanTarget := filepath.Clean(targetPath)
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	bestMount := ""
+	bestDev := ""
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := scanner.Text()
+		sep := strings.Index(line, " - ")
+		if sep < 0 {
+			continue
+		}
+		leftFields := strings.Fields(line[:sep])
+		rightFields := strings.Fields(line[sep+3:])
+		if len(leftFields) < 6 || len(rightFields) < 2 {
+			continue
+		}
+		mp := filepath.Clean(unescapeMountInfoPath(leftFields[4]))
+		if cleanTarget == mp || (mp == "/" && strings.HasPrefix(cleanTarget, "/")) || strings.HasPrefix(cleanTarget, mp+"/") {
+			if len(mp) > len(bestMount) {
+				bestMount = mp
+				bestDev = rightFields[1]
+			}
+		}
+	}
+	return bestDev
 }
 
 func unescapeMountInfoPath(s string) string {

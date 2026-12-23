@@ -107,4 +107,17 @@ func TestSQLiteSeedAndRuntimeUpdate(t *testing.T) {
 	if ldt.EpisodeConcurrencyPerDisk != 2 || ldt.SmallFileConcurrency != 6 || ldt.SmallFileThresholdBytes != 4*1024*1024 || ldt.EnableFileFsync {
 		t.Fatalf("旧配置升级补全默认值异常: %+v", ldt)
 	}
+
+	// 验证写缓冲上限已放宽至 64MB 且超界值会被钳制
+	bigBuf := DefaultConfig().DownloadTuning
+	bigBuf.WriteBufferBytes = 32 * 1024 * 1024
+	NormalizeTuningConfig(&bigBuf)
+	if bigBuf.WriteBufferBytes != 32*1024*1024 {
+		t.Fatalf("32MB 写缓冲应被保留，实际=%d", bigBuf.WriteBufferBytes)
+	}
+	bigBuf.WriteBufferBytes = 128 * 1024 * 1024
+	NormalizeTuningConfig(&bigBuf)
+	if bigBuf.WriteBufferBytes != 64*1024*1024 {
+		t.Fatalf("超限写缓冲应钳制到 64MB，实际=%d", bigBuf.WriteBufferBytes)
+	}
 }

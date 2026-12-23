@@ -65,19 +65,23 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   const handleQuickRegister = async (vol: DetectedVolume) => {
     setSubmittingMount(vol.mount_point);
     try {
+      const isHDD = vol.media_type === 'HDD';
+      const prefix = isHDD ? 'HDD' : 'SSD';
       const label = vol.device_name
         ? `${vol.device_name} (${vol.mount_point})`
-        : `SSD-${vol.mount_point.replace(/[:\\/]/g, '')}`;
+        : `${prefix}-${vol.mount_point.replace(/[:\\/]/g, '')}`;
       await registerDisk({
         mount_point: vol.mount_point,
         label,
         data_subdir: vol.identity?.data_subdir || 'minio_data',
         reserve_bytes: defaultReserveBytes,
-        max_concurrency: defaultConc,
+        max_concurrency: isHDD ? 1 : defaultConc,
         enabled: true,
         force_overwrite_identity: false,
       });
-      message.success(`已注册磁盘 ${vol.mount_point} 并写入 .minio_dl_disk.json 身份文件`);
+      message.success(
+        `已注册磁盘 ${vol.mount_point}（${isHDD ? '机械盘默认 1 路顺序写' : `默认 ${defaultConc} 路并发`}）`,
+      );
       onRegistered();
       await doScan();
     } catch (err) {
@@ -90,7 +94,21 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   const columns: ColumnsType<DetectedVolume> = [
     { title: '挂载点 / 盘符', dataIndex: 'mount_point', key: 'mount_point', width: 130 },
     { title: '卷标 / 设备', dataIndex: 'device_name', key: 'device_name', width: 140, ellipsis: true },
-    { title: '文件系统', dataIndex: 'file_system', key: 'file_system', width: 90 },
+    {
+      title: '介质 / 文件系统',
+      key: 'fs_media',
+      width: 135,
+      render: (_, v) => (
+        <Space size={4} wrap>
+          {v.media_type === 'HDD' ? (
+            <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag>
+          ) : v.media_type === 'SSD' ? (
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>SSD</Tag>
+          ) : null}
+          <span>{v.file_system || '-'}</span>
+        </Space>
+      ),
+    },
     {
       title: '可用 / 总容量',
       key: 'cap',

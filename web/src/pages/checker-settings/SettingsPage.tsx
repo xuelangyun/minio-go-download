@@ -480,9 +480,9 @@ export const SettingsPage: React.FC = () => {
                   </Space>
                 }
                 name="write_buffer_mb"
-                extra="大文件顺序写内存缓冲池上限（1~16 MB，默认 8 MB），小文件自动按 256 KB 档位复用。"
+                extra="大文件顺序写内存缓冲池上限（1~64 MB，默认 8 MB；大内存服务器写机械盘可调至 16~32 MB），小文件自动按 256 KB 档位复用。"
               >
-                <InputNumber min={1} max={16} style={{ width: '100%' }} />
+                <InputNumber min={1} max={64} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col xs={24} md={6}>

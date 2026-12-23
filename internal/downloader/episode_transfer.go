@@ -21,6 +21,12 @@ import (
 	"minio-downloader/internal/model"
 )
 
+const (
+	// preallocateThresholdBytes 触发 fallocate / SetEndOfFile 连续空间预分配的最小文件大小（4 MiB）。
+	// 对 XFS / ext4 / NTFS 可显著减少大中型文件 extent 碎片、降低机械盘寻道开销。
+	preallocateThresholdBytes int64 = 4 * 1024 * 1024
+)
+
 // EpisodeTransferResult 单条 episode 原子落盘的返回统计。
 type EpisodeTransferResult struct {
 	SkippedEmpty bool  // MinIO 目录为空（无真实文件）
@@ -42,6 +48,7 @@ type EpisodeTransferOptions struct {
 	SmallFileSem *dynamicSemaphore                 // 单盘小文件独立并发槽位（动态可调，不抢占大文件流）
 	OnBytes      func(delta int64)                 // 热路径字节原子增量回调
 	OnFileActive func(delta int32)                 // 活跃并发写文件数原子回调
+	dirCache     *sync.Map                         // 单条 Episode 内已创建父目录缓存，减少小文件重复 MkdirAll
 }
 
 func (o EpisodeTransferOptions) effectiveTuning() model.DownloadTuningConfig {
@@ -131,6 +138,9 @@ func TransferEpisodeAtomic(
 	if err := os.MkdirAll(disk.ToOSSafePath(stagingDir), 0o755); err != nil {
 		return EpisodeTransferResult{}, fmt.Errorf("创建 .staging 目录失败: %w", err)
 	}
+	var dirCache sync.Map
+	dirCache.Store(filepath.Clean(stagingDir), struct{}{})
+	opts.dirCache = &dirCache
 
 	// 失败或中止时清理本条 .staging 残片，并回滚本条已上报的无效进度字节，避免已写字节虚高
 	rawOnBytes := opts.OnBytes
@@ -354,7 +364,7 @@ func downloadSingleFileWithRetry(
 	return 0, lastErr
 }
 
-// downloadStreamSequential 单流顺序写（4MB 缓冲 + io.TeeReader 零回读字节与单分片 ETag/MD5 校验 + Sync）。
+// downloadStreamSequential 单流顺序写（写缓冲池 + Linux 异步滑窗回写/页缓存释放 + io.TeeReader 零回读校验）。
 func downloadStreamSequential(
 	ctx context.Context,
 	opts EpisodeTransferOptions,
@@ -363,7 +373,7 @@ func downloadStreamSequential(
 	etag string,
 	dstFile string,
 ) (int64, error) {
-	if err := os.MkdirAll(disk.ToOSSafePath(filepath.Dir(dstFile)), 0o755); err != nil {
+	if err := ensureParentDir(dstFile, opts.dirCache); err != nil {
 		return 0, err
 	}
 
@@ -378,12 +388,13 @@ func downloadStreamSequential(
 		return 0, fmt.Errorf("创建本地文件失败(%s): %w", dstFile, err)
 	}
 
-	// 大文件预分配连续空间，降低 NTFS/ext4 碎片率
-	if expectedSize >= 64*1024*1024 {
+	// 大中型文件预分配连续空间，降低 XFS/ext4/NTFS extent 碎片与机械盘寻道
+	if expectedSize >= preallocateThresholdBytes {
 		_ = disk.PreallocateFile(f, expectedSize)
 	}
 
-	bw, wbIdx := acquireBufWriter(f, opts.Tuning.WriteBufferBytes, expectedSize)
+	wb := disk.NewFileWriteback(f, disk.DefaultWritebackWindowBytes)
+	bw, wbIdx := acquireBufWriter(wb, opts.Tuning.WriteBufferBytes, expectedSize)
 	defer releaseBufWriter(bw, wbIdx)
 
 	checkMD5 := isSinglePartMD5ETag(etag)
@@ -426,12 +437,16 @@ func downloadStreamSequential(
 		return written, fmt.Errorf("刷新写缓冲失败(%s): %w", dstFile, err)
 	}
 	// 默认关闭逐文件 f.Sync()（依靠同盘 .staging + 原子 Rename 容错），避免高频刷盘抖动；按热更新配置决定是否刷盘
+	didFsync := false
 	if opts.effectiveTuning().EnableFileFsync {
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 			return written, fmt.Errorf("Sync 落盘失败(%s): %w", dstFile, err)
 		}
+		didFsync = true
 	}
+	// Linux 下触发尾部异步回写并释放已落盘页缓存，避免挤占同机读缓存或攒出大块脏页抖动
+	wb.Finish(didFsync)
 	if err := f.Close(); err != nil {
 		return written, fmt.Errorf("关闭文件失败(%s): %w", dstFile, err)
 	}
@@ -456,7 +471,7 @@ func downloadMultiRangeFile(
 	expectedSize int64,
 	dstFile string,
 ) (int64, error) {
-	if err := os.MkdirAll(disk.ToOSSafePath(filepath.Dir(dstFile)), 0o755); err != nil {
+	if err := ensureParentDir(dstFile, opts.dirCache); err != nil {
 		return 0, err
 	}
 	f, err := os.OpenFile(disk.ToOSSafePath(dstFile), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -559,12 +574,15 @@ func downloadMultiRangeFile(
 		_ = f.Close()
 		return totalWritten.Load(), firstErr
 	}
+	didFsync := false
 	if opts.effectiveTuning().EnableFileFsync {
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 			return totalWritten.Load(), err
 		}
+		didFsync = true
 	}
+	disk.FinishFileWriteback(f, totalWritten.Load(), didFsync)
 	if err := f.Close(); err != nil {
 		return totalWritten.Load(), err
 	}
@@ -572,6 +590,22 @@ func downloadMultiRangeFile(
 		return totalWritten.Load(), fmt.Errorf("多分段字节数校验失败(%s): 期望 %d，实际 %d", key, expectedSize, totalWritten.Load())
 	}
 	return totalWritten.Load(), nil
+}
+
+func ensureParentDir(dstFile string, dirCache *sync.Map) error {
+	parent := filepath.Clean(filepath.Dir(dstFile))
+	if dirCache != nil {
+		if _, ok := dirCache.Load(parent); ok {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(disk.ToOSSafePath(parent), 0o755); err != nil {
+		return err
+	}
+	if dirCache != nil {
+		dirCache.Store(parent, struct{}{})
+	}
+	return nil
 }
 
 // isSinglePartMD5ETag 判断对象 ETag 是否为标准 32 位单分片 MD5（非分段上传含 "-N" 后缀）。

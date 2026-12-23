@@ -11,8 +11,8 @@ const (
 	MinWriteBufSize = 256 * 1024
 	// DefaultWriteBufSize 单文件顺序写缓冲区默认大小（8 MiB）。
 	DefaultWriteBufSize = 8 * 1024 * 1024
-	// MaxWriteBufSize 单文件顺序写缓冲区最大档位（16 MiB）。
-	MaxWriteBufSize = 16 * 1024 * 1024
+	// MaxWriteBufSize 单文件顺序写缓冲区最大档位（64 MiB，大内存机器可用于平滑机械盘大块写入）。
+	MaxWriteBufSize = 64 * 1024 * 1024
 	// StreamCopyBufSize 流式拷贝块大小（512 KiB）。
 	StreamCopyBufSize = 512 * 1024
 )
@@ -25,6 +25,8 @@ var writeBufBuckets = [...]int{
 	4 * 1024 * 1024,
 	8 * 1024 * 1024,
 	16 * 1024 * 1024,
+	32 * 1024 * 1024,
+	64 * 1024 * 1024,
 }
 
 var (

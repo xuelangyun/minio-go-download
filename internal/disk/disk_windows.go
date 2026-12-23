@@ -194,6 +194,11 @@ func GetMountDeviceID(mountPoint string) (uint64, error) {
 	return uint64(serial), nil
 }
 
+// DetectMediaType Windows 下暂不通过 sysfs 探测介质类型，返回空字符串表示由用户或默认策略控制。
+func DetectMediaType(_ string) string {
+	return ""
+}
+
 // CheckMountIntegrity 校验 Windows 盘符仍存在且卷序列号未异常变化。
 func CheckMountIntegrity(mountPoint string, expectedDevID uint64) error {
 	if _, err := GetDiskSpace(mountPoint); err != nil {

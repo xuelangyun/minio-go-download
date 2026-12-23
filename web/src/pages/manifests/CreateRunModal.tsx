@@ -271,17 +271,26 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
                       justifyContent: 'space-between',
                       padding: '6px 10px',
                       borderRadius: 6,
-                      border: checked ? '1px solid #91caff' : '1px solid #f0f0f0',
-                      background: disabled ? '#fafafa' : checked ? '#f0f9ff' : '#fff',
+                      border: checked ? '1px solid var(--border-active)' : '1px solid var(--border-subtle)',
+                      background: disabled
+                        ? 'var(--surface-muted)'
+                        : checked
+                          ? 'var(--surface-active)'
+                          : 'var(--surface-elevated)',
                     }}
                   >
-                    <Space>
+                    <Space wrap>
                       <Checkbox
                         disabled={disabled}
                         checked={checked}
                         onChange={(e) => toggleDisk(d.disk_uuid, e.target.checked)}
                       />
                       <strong>{d.label}</strong>
+                      {d.media_type === 'HDD' ? (
+                        <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag>
+                      ) : d.media_type === 'SSD' ? (
+                        <Tag color="cyan" style={{ marginInlineEnd: 0 }}>SSD</Tag>
+                      ) : null}
                       <Tag>{d.mount_point}</Tag>
                       {d.online ? (
                         <Tag color="success">
@@ -291,7 +300,10 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
                         <Tag color="error">离线：{d.offline_reason || '不可访问'}</Tag>
                       )}
                       {d.last_speed_mbps > 0 ? (
-                        <Tag color={d.last_speed_mbps < 100 ? 'orange' : 'blue'} className="tabular-nums">
+                        <Tag
+                          color={d.last_speed_mbps < (d.media_type === 'HDD' ? 50 : 100) ? 'orange' : 'blue'}
+                          className="tabular-nums"
+                        >
                           {d.last_speed_mbps.toFixed(1)} MB/s
                         </Tag>
                       ) : null}

@@ -152,7 +152,11 @@ func (m *Manager) RegisterDisk(ctx context.Context, req model.RegisterDiskReques
 	}
 	maxConc := req.MaxConcurrency
 	if maxConc < 1 {
-		maxConc = 4
+		if DetectMediaType(mp) == MediaTypeHDD {
+			maxConc = 1
+		} else {
+			maxConc = 4
+		}
 	} else if maxConc > 16 {
 		maxConc = 16
 	}
@@ -341,10 +345,18 @@ func (m *Manager) BenchmarkDisk(ctx context.Context, diskUUID string, req model.
 	speedMBps = math.Round(speedMBps*100) / 100
 	_ = m.store.UpdateDiskSpeed(ctx, diskUUID, speedMBps)
 
-	usb2Warn := speedMBps < 100.0
+	lowSpeedThreshold := 100.0
 	warnMsg := ""
+	if view.MediaType == MediaTypeHDD {
+		lowSpeedThreshold = 50.0
+	}
+	usb2Warn := speedMBps < lowSpeedThreshold
 	if usb2Warn {
-		warnMsg = "实测顺序写低于 100 MB/s，疑似误插 USB 2.0 接口或线缆协商降速，建议更换 USB3/Type-C 数据线"
+		if view.MediaType == MediaTypeHDD {
+			warnMsg = "实测机械盘顺序写低于 50 MB/s，疑似接口降速、SMR 缓外或存在后台 I/O 干扰（如 ext4lazyinit）"
+		} else {
+			warnMsg = "实测顺序写低于 100 MB/s，疑似误插 USB 2.0 接口或线缆协商降速，建议更换 USB3/Type-C 数据线"
+		}
 	}
 	return model.DiskBenchmarkResult{
 		DiskUUID:       diskUUID,
@@ -383,6 +395,7 @@ func (m *Manager) inspectRegisteredDisk(d model.RegisteredDisk) model.Registered
 	}
 	view.TotalBytes = space.TotalBytes
 	view.FreeBytes = space.FreeBytes
+	view.MediaType = DetectMediaType(d.MountPoint)
 	usable := space.FreeBytes - d.ReserveBytes
 	if usable < 0 {
 		usable = 0

@@ -106,6 +106,21 @@ const PRESETS: PresetProfile[] = [
     diskConc: 6,
   },
   {
+    key: 'target_hdd_seq',
+    name: '目标机械盘顺序写（HDD 推荐）',
+    desc: '单盘 1 Episode / 1 大流 / 2 小流 / 32MB 写缓冲，最大限度减少目标机械盘磁头随机寻道',
+    values: {
+      episode_concurrency_per_disk: 1,
+      default_disk_concurrency: 1,
+      small_file_concurrency: 2,
+      small_file_threshold_mb: 4,
+      write_buffer_mb: 32,
+      enable_file_fsync: false,
+      enable_multi_range: false,
+    },
+    diskConc: 1,
+  },
+  {
     key: 'conservative',
     name: '保守稳态',
     desc: '单盘 1 Episode / 3 大流 / 4 小流，出现严重慢盘或需要为业务让出源端 IO 时使用',
@@ -391,6 +406,11 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
                   >
                     <Space size={6} wrap>
                       <span style={{ fontWeight: 600 }}>{live?.label ?? rd.label}</span>
+                      {reg?.media_type === 'HDD' ? (
+                        <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag>
+                      ) : reg?.media_type === 'SSD' ? (
+                        <Tag color="cyan" style={{ marginInlineEnd: 0 }}>SSD</Tag>
+                      ) : null}
                       <Tag>{live?.mount_point ?? rd.mount_point}</Tag>
                       <StatusTag status={state} />
                       <Typography.Text type="secondary" className="tabular-nums" style={{ fontSize: 12 }}>
@@ -525,9 +545,9 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
                     </Space>
                   }
                   name="write_buffer_mb"
-                  extra="单文件顺序写内存缓冲池上限（1~16 MB，默认 8 MB），小文件会自动降至 256 KB 档位。"
+                  extra="单文件顺序写内存缓冲池上限（1~64 MB，默认 8 MB；大内存写机械盘可调至 16~32 MB），小文件会自动降至 256 KB 档位。"
                 >
-                  <InputNumber min={1} max={16} style={{ width: '100%' }} />
+                  <InputNumber min={1} max={64} style={{ width: '100%' }} />
                 </Form.Item>
               </Col>
               <Col xs={24} sm={12}>

@@ -58,3 +58,22 @@ func TestIsSinglePartMD5ETag(t *testing.T) {
 		t.Fatalf("多分片 ETag 不应作为整文件 MD5 校验")
 	}
 }
+
+func TestSelectWriteBufBucketUpTo64MB(t *testing.T) {
+	_, sz32 := selectWriteBufBucket(32*1024*1024, 200*1024*1024)
+	if sz32 != 32*1024*1024 {
+		t.Fatalf("32MB 配置期望命中 32MB 档位，实际=%d", sz32)
+	}
+	_, sz64 := selectWriteBufBucket(64*1024*1024, 512*1024*1024)
+	if sz64 != 64*1024*1024 {
+		t.Fatalf("64MB 配置期望命中 64MB 档位，实际=%d", sz64)
+	}
+	_, szClamped := selectWriteBufBucket(128*1024*1024, 512*1024*1024)
+	if szClamped != 64*1024*1024 {
+		t.Fatalf("超上限配置期望钳制到 64MB 档位，实际=%d", szClamped)
+	}
+	_, szSmall := selectWriteBufBucket(64*1024*1024, 128*1024)
+	if szSmall != 256*1024 {
+		t.Fatalf("128KB 小文件期望降档至 256KB，实际=%d", szSmall)
+	}
+}

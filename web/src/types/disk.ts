@@ -22,6 +22,8 @@ export interface DetectedVolume {
   file_system: string;
   /** 驱动器类型 */
   drive_type: string;
+  /** 存储介质类型（SSD/HDD，Linux 通过 sysfs rotational 自动识别） */
+  media_type?: string;
   /** 总容量字节 */
   total_bytes: number;
   /** 可用容量字节 */
@@ -64,6 +66,8 @@ export interface RegisteredDiskView {
   updated_at: string;
   /** 实际数据根目录 */
   data_root: string;
+  /** 实时识别的存储介质类型（SSD/HDD） */
+  media_type?: string;
   /** 是否在线可写 */
   online: boolean;
   /** 实时总容量 */
