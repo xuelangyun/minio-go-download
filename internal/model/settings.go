@@ -29,14 +29,18 @@ type MinioConnectionConfig struct {
 
 // DownloadTuningConfig 全局下载吞吐与容错调优参数。
 type DownloadTuningConfig struct {
-	DefaultReserveBytes      int64 `json:"default_reserve_bytes"`       // 默认单盘安全预留空间（默认 5GB）
-	DefaultDiskConcurrency   int   `json:"default_disk_concurrency"`    // 默认单盘并发写流数（建议 2~4）
-	DefaultDisconnectWaitSec int   `json:"default_disconnect_wait_sec"` // 默认掉盘等待原盘恢复秒数
-	EnableMultiRange         bool  `json:"enable_multi_range"`          // 是否启用大文件多 Range 并发分段写
-	MultiRangeThresholdBytes int64 `json:"multi_range_threshold_bytes"` // 触发多 Range 分段的大文件阈值
-	MultiRangeParts          int   `json:"multi_range_parts"`           // 大文件分段并发数
-	WriteBufferBytes         int   `json:"write_buffer_bytes"`          // 单文件顺序写缓冲区大小（默认 4MB）
-	MaxRetries               int   `json:"max_retries"`                 // 网络抖动单文件最大重试次数
+	DefaultReserveBytes       int64 `json:"default_reserve_bytes"`        // 默认单盘安全预留空间（默认 5GB）
+	DefaultDiskConcurrency    int   `json:"default_disk_concurrency"`     // 默认单盘大文件并发写流数（1~16，默认 4）
+	EpisodeConcurrencyPerDisk int   `json:"episode_concurrency_per_disk"` // 单盘并发 Episode 流水线数（1~6，默认 2，支持运行中热更新）
+	SmallFileConcurrency      int   `json:"small_file_concurrency"`       // 单盘小文件独立并发流数（1~16，默认 6，不抢占大文件槽位）
+	SmallFileThresholdBytes   int64 `json:"small_file_threshold_bytes"`   // 大小文件分流阈值（默认 4MB，小于该值走小文件轻量槽）
+	EnableFileFsync           bool  `json:"enable_file_fsync"`            // 是否启用逐文件强制 f.Sync() 落盘（默认 false，依赖 .staging + 原子 Rename 保障完整性）
+	DefaultDisconnectWaitSec  int   `json:"default_disconnect_wait_sec"`  // 默认掉盘等待原盘恢复秒数
+	EnableMultiRange          bool  `json:"enable_multi_range"`           // 是否启用大文件多 Range 并发分段写
+	MultiRangeThresholdBytes  int64 `json:"multi_range_threshold_bytes"`  // 触发多 Range 分段的大文件阈值
+	MultiRangeParts           int   `json:"multi_range_parts"`            // 大文件分段并发数
+	WriteBufferBytes          int   `json:"write_buffer_bytes"`           // 单文件顺序写缓冲区大小（默认 8MB）
+	MaxRetries                int   `json:"max_retries"`                  // 网络抖动单文件最大重试次数
 }
 
 // RuntimeSettingsView 返回给前端的脱敏运行时配置视图。

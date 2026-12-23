@@ -294,6 +294,40 @@ func (m *Manager) RetryOnlineDisk(ctx context.Context, runID, diskUUID string) e
 	return nil
 }
 
+// PauseDisk 手动暂停运行中批次里的指定磁盘，保留其待下队列且不影响其他磁盘继续下载。
+func (m *Manager) PauseDisk(ctx context.Context, runID, diskUUID string) error {
+	m.mu.RLock()
+	ar, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("下载批次未在运行中: %s", runID)
+	}
+	ar.mu.Lock()
+	w, exists := ar.workers[diskUUID]
+	ar.mu.Unlock()
+	if !exists {
+		return fmt.Errorf("批次未绑定该磁盘: %s", diskUUID)
+	}
+	return w.Pause()
+}
+
+// ResumeDisk 恢复运行中批次里已手动暂停的指定磁盘继续下载。
+func (m *Manager) ResumeDisk(ctx context.Context, runID, diskUUID string) error {
+	m.mu.RLock()
+	ar, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("下载批次未在运行中: %s", runID)
+	}
+	ar.mu.Lock()
+	w, exists := ar.workers[diskUUID]
+	ar.mu.Unlock()
+	if !exists {
+		return fmt.Errorf("批次未绑定该磁盘: %s", diskUUID)
+	}
+	return w.Resume()
+}
+
 // RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING 并自动重新入队或恢复运行。
 func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.RetryFailedResult, error) {
 	items, err := m.store.RequeueFailedItemsWithViews(ctx, runID)
@@ -327,7 +361,7 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 		if it.AssignedDiskUUID != "" {
 			if w, exists := ar.workers[it.AssignedDiskUUID]; exists {
 				st, _, _, _ := w.StateSnapshot()
-				if st == model.DiskStateOnline {
+				if st == model.DiskStateOnline || st == model.DiskStatePaused {
 					w.RequeueLocal(it)
 					requeuedOnline++
 					continue
@@ -503,7 +537,9 @@ func (m *Manager) startRunByID(ctx context.Context, runID string) error {
 			if rv.Online && rv.Enabled {
 				d.MountPoint = rv.MountPoint
 				d.DataRoot = rv.DataRoot
-				d.RuntimeState = model.DiskStateOnline
+				if d.RuntimeState != model.DiskStatePaused {
+					d.RuntimeState = model.DiskStateOnline
+				}
 				online = true
 			} else {
 				d.RuntimeState = model.DiskStateOffline
@@ -571,6 +607,47 @@ func (m *Manager) startRunByID(ctx context.Context, runID string) error {
 	return nil
 }
 
+// ApplyTuningUpdate 将最新的全局下载调优参数实时热更新到所有运行中的下载批次，无需暂停或重启。
+func (m *Manager) ApplyTuningUpdate(tuning model.DownloadTuningConfig) {
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for _, ar := range m.activeRuns {
+		runs = append(runs, ar)
+	}
+	m.mu.RUnlock()
+
+	for _, ar := range runs {
+		ar.mu.Lock()
+		workers := make([]*DiskWorker, 0, len(ar.workers))
+		for _, w := range ar.workers {
+			workers = append(workers, w)
+		}
+		ar.mu.Unlock()
+		for _, w := range workers {
+			w.ApplyTuning(tuning)
+		}
+	}
+}
+
+// ApplyDiskConfigUpdate 将单盘并发流数与预留空间热更新到所有运行中的下载批次，立即生效无需暂停。
+func (m *Manager) ApplyDiskConfigUpdate(diskUUID string, maxConcurrency int, reserveBytes int64) {
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for _, ar := range m.activeRuns {
+		runs = append(runs, ar)
+	}
+	m.mu.RUnlock()
+
+	for _, ar := range runs {
+		ar.mu.Lock()
+		w, ok := ar.workers[diskUUID]
+		ar.mu.Unlock()
+		if ok && w != nil {
+			w.ApplyDiskConfig(maxConcurrency, reserveBytes)
+		}
+	}
+}
+
 func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) error {
 	m.mu.RLock()
 	ar, ok := m.activeRuns[runID]
@@ -592,7 +669,10 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 			continue
 		}
 		if w, exists := ar.workers[rv.DiskUUID]; exists {
-			w.TriggerRetryOnline()
+			st, _, _, _ := w.StateSnapshot()
+			if st != model.DiskStateOnline && st != model.DiskStatePaused {
+				w.TriggerRetryOnline()
+			}
 			continue
 		}
 		// 将新发现的在线 SSD 绑定到当前批次
@@ -686,7 +766,7 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		if err != nil {
 			continue
 		}
-		usable := sp.FreeBytes - w.reserveBytes
+		usable := sp.FreeBytes - w.ReserveBytes()
 		if usable < 0 {
 			usable = 0
 		}

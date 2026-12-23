@@ -23,6 +23,7 @@ const (
 // 单盘运行状态枚举常量。
 const (
 	DiskStateOnline           = "ONLINE"
+	DiskStatePaused           = "PAUSED"
 	DiskStateWaitingReconnect = "WAITING_RECONNECT"
 	DiskStateOffline          = "OFFLINE"
 	DiskStateFull             = "FULL"

@@ -88,6 +88,22 @@ export function retryOnlineDisk(runId: string, diskUuid: string): Promise<EmptyR
   );
 }
 
+/** 手动暂停运行中批次的指定磁盘（保留其队列，不影响其他盘继续下载） */
+export function pauseRunDisk(runId: string, diskUuid: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/pause`,
+    'POST',
+  );
+}
+
+/** 恢复运行中批次里已手动暂停的指定磁盘继续下载 */
+export function resumeRunDisk(runId: string, diskUuid: string): Promise<EmptyResult> {
+  return requestJson<EmptyResult>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/resume`,
+    'POST',
+  );
+}
+
 /** 重试本批次全部 FAILED 项 */
 export function retryFailedRunItems(runId: string): Promise<RetryFailedResult> {
   return requestJson<RetryFailedResult>(`/downloads/runs/${encodeURIComponent(runId)}/retry-failed`, 'POST');

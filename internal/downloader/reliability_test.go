@@ -336,3 +336,260 @@ func TestStartRunRelocatesOfflineDiskAndRetryFailedRequeuesActiveRun(t *testing.
 		t.Fatalf("原盘重新入队不应重复增加 assignedItems（期望 1），实际 %d", onlineWorker.assignedItems.Load())
 	}
 }
+
+func TestDynamicSemaphoreHotResize(t *testing.T) {
+	sem := newDynamicSemaphore(1)
+	ctx := context.Background()
+
+	if err := sem.Acquire(ctx); err != nil {
+		t.Fatalf("首次 Acquire 失败: %v", err)
+	}
+
+	acquired := make(chan struct{})
+	go func() {
+		if err := sem.Acquire(ctx); err == nil {
+			close(acquired)
+		}
+	}()
+
+	select {
+	case <-acquired:
+		t.Fatalf("容量为 1 时第二个协程不应提前拿到槽位")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// 热调大至 2 应立即唤醒等待中的协程
+	sem.SetLimit(2)
+	select {
+	case <-acquired:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("SetLimit(2) 后未唤醒阻塞中的 Acquire 协程")
+	}
+	if sem.InUse() != 2 {
+		t.Fatalf("期望 InUse=2，实际 %d", sem.InUse())
+	}
+
+	// 热调小至 1 不影响已持有槽位，但新请求必须等待归还到 < 1
+	sem.SetLimit(1)
+	third := make(chan struct{})
+	go func() {
+		if err := sem.Acquire(ctx); err == nil {
+			close(third)
+		}
+	}()
+	sem.Release() // InUse 2 -> 1，仍等于 limit=1
+	select {
+	case <-third:
+		t.Fatalf("InUse 仍为 1 时第三个协程不应提前拿到槽位")
+	case <-time.After(40 * time.Millisecond):
+	}
+	sem.Release() // InUse 1 -> 0，此时唤醒第三个协程
+	select {
+	case <-third:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("全部归还后第三个协程未被唤醒")
+	}
+	sem.Release()
+}
+
+func TestDiskWorkerPauseResumeAndLiveHotUpdate(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "pause_test.db"))
+	if err != nil {
+		t.Fatalf("打开临时 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.DefaultConfig()
+	runtimeCfg, err := config.NewRuntimeManager(ctx, cfg, store)
+	if err != nil {
+		t.Fatalf("初始化 RuntimeManager 失败: %v", err)
+	}
+
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	minioCli := minioext.NewClient(cfg.MinIO)
+	dlMgr := NewManager(store, manifestSvc, diskMgr, minioCli, runtimeCfg)
+	defer dlMgr.Shutdown()
+
+	ar := &activeRun{
+		mgr:         dlMgr,
+		runID:       "run_disk_pause",
+		status:      model.RunStatusRunning,
+		workers:     make(map[string]*DiskWorker),
+		workerOrder: []string{"disk-p1"},
+	}
+	diskDir := t.TempDir()
+	w := NewDiskWorker(ar, model.DownloadRunDisk{
+		RunID:         ar.runID,
+		DiskUUID:      "disk-p1",
+		Label:         "SSD-P1",
+		MountPoint:    diskDir,
+		DataRoot:      filepath.Join(diskDir, "minio_data"),
+		RuntimeState:  model.DiskStateOnline,
+		AssignedItems: 2,
+	}, 5*1024*1024*1024, 4, []model.DownloadRunItemView{
+		{ID: 101, RunID: ar.runID, EpisodeID: "ep_q1", TaskGroup: "g1", AssignedDiskUUID: "disk-p1"},
+	})
+	// 模拟 1 条正在下载的 inFlight 条目
+	w.mu.Lock()
+	w.inFlight[102] = model.DownloadRunItemView{ID: 102, RunID: ar.runID, EpisodeID: "ep_inflight", TaskGroup: "g1", AssignedDiskUUID: "disk-p1"}
+	w.mu.Unlock()
+
+	ar.workers["disk-p1"] = w
+	dlMgr.mu.Lock()
+	dlMgr.activeRuns[ar.runID] = ar
+	dlMgr.mu.Unlock()
+
+	// 1. 热更新全局调优参数与单盘并发流数
+	dlMgr.ApplyTuningUpdate(model.DownloadTuningConfig{
+		EpisodeConcurrencyPerDisk: 3,
+		SmallFileConcurrency:      9,
+	})
+	dlMgr.ApplyDiskConfigUpdate("disk-p1", 8, 10*1024*1024*1024)
+
+	if w.episodeSem.Limit() != 3 || w.smallFileSem.Limit() != 9 || w.largeFileSem.Limit() != 8 {
+		t.Fatalf("热更新并发上限未生效: ep=%d small=%d large=%d",
+			w.episodeSem.Limit(), w.smallFileSem.Limit(), w.largeFileSem.Limit())
+	}
+	if w.ReserveBytes() != 10*1024*1024*1024 {
+		t.Fatalf("热更新预留空间未生效: %d", w.ReserveBytes())
+	}
+
+	// 2. 指定盘暂停：应进入 PAUSED 且保留全部未完成项（不切盘），恢复后回到 ONLINE
+	if err := dlMgr.PauseDisk(ctx, ar.runID, "disk-p1"); err != nil {
+		t.Fatalf("PauseDisk 失败: %v", err)
+	}
+	st, _, _, _ := w.StateSnapshot()
+	if st != model.DiskStatePaused {
+		t.Fatalf("期望磁盘状态 PAUSED，实际 %s", st)
+	}
+	w.restoreInFlightToQueue()
+	if w.PendingCount() != 2 {
+		t.Fatalf("暂停后原盘队列应完整保留（期望 2 条），实际 %d 条", w.PendingCount())
+	}
+	if err := dlMgr.ResumeDisk(ctx, ar.runID, "disk-p1"); err != nil {
+		t.Fatalf("ResumeDisk 失败: %v", err)
+	}
+	st2, _, _, _ := w.StateSnapshot()
+	if st2 != model.DiskStateOnline {
+		t.Fatalf("恢复后期望磁盘状态 ONLINE，实际 %s", st2)
+	}
+}
+
+func TestDiskWorkerRapidPauseResumeRestoresInFlight(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "rapid_pause.db"))
+	if err != nil {
+		t.Fatalf("打开临时 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.DefaultConfig()
+	runtimeCfg, err := config.NewRuntimeManager(ctx, cfg, store)
+	if err != nil {
+		t.Fatalf("初始化 RuntimeManager 失败: %v", err)
+	}
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	minioCli := minioext.NewClient(cfg.MinIO)
+	dlMgr := NewManager(store, manifestSvc, diskMgr, minioCli, runtimeCfg)
+	defer dlMgr.Shutdown()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	ar := &activeRun{
+		mgr:         dlMgr,
+		runID:       "run_rapid_pr",
+		status:      model.RunStatusRunning,
+		workers:     make(map[string]*DiskWorker),
+		workerOrder: []string{"disk-r1"},
+		runCtx:      runCtx,
+		cancelFunc:  runCancel,
+	}
+	diskDir := t.TempDir()
+	w := NewDiskWorker(ar, model.DownloadRunDisk{
+		RunID:         ar.runID,
+		DiskUUID:      "disk-r1",
+		Label:         "SSD-R1",
+		MountPoint:    diskDir,
+		DataRoot:      filepath.Join(diskDir, "minio_data"),
+		RuntimeState:  model.DiskStateOnline,
+		AssignedItems: 1,
+	}, 0, 4, nil)
+	ar.workers["disk-r1"] = w
+
+	// 模拟 1 条已处于 inFlight 的在途条目，并占住唯一的 Episode 并发槽，以便精准观察恢复回队头结果（不触发外部 MinIO 请求）
+	w.episodeSem.SetLimit(1)
+	if err := w.episodeSem.Acquire(ctx); err != nil {
+		t.Fatalf("占用 episodeSem 失败: %v", err)
+	}
+	defer w.episodeSem.Release()
+
+	w.mu.Lock()
+	w.inFlight[201] = model.DownloadRunItemView{
+		ID: 201, RunID: ar.runID, EpisodeID: "ep_orphan_check", TaskGroup: "g1", AssignedDiskUUID: "disk-r1",
+	}
+	w.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Run(runCtx)
+	}()
+
+	// 等待 Run 初始化第一代 onlineCancel
+	deadline := time.Now().Add(1 * time.Second)
+	ready := false
+	for time.Now().Before(deadline) {
+		w.mu.Lock()
+		ready = w.onlineCancel != nil
+		w.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("DiskWorker.Run 未按预期初始化 onlineCancel")
+	}
+
+	// 连续瞬时调用 Pause -> Resume，触发 onlineCtx 取消但 state 迅速回到 ONLINE 的竞态窗口
+	if err := w.Pause(); err != nil {
+		t.Fatalf("Pause 失败: %v", err)
+	}
+	if err := w.Resume(); err != nil {
+		t.Fatalf("Resume 失败: %v", err)
+	}
+
+	// 验证 Run 检测到旧 onlineCtx 取消后会自动将残留 inFlight 恢复回 queue 头部（不会孤儿滞留在 inFlight）
+	waitRestored := time.Now().Add(1 * time.Second)
+	restoredOK := false
+	for time.Now().Before(waitRestored) {
+		w.mu.Lock()
+		inFlightLen := len(w.inFlight)
+		queueLen := len(w.queue)
+		firstID := int64(0)
+		if queueLen > 0 {
+			firstID = w.queue[0].ID
+		}
+		w.mu.Unlock()
+		if inFlightLen == 0 && queueLen == 1 && firstID == 201 {
+			restoredOK = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	runCancel()
+	<-done
+
+	if !restoredOK {
+		w.mu.Lock()
+		t.Fatalf("瞬时 Pause->Resume 后期望 inFlight=0 且 queue=[201]，实际 inFlight=%d queue=%d", len(w.inFlight), len(w.queue))
+		w.mu.Unlock()
+	}
+}

@@ -34,8 +34,16 @@ export interface MinioConnectionConfig {
 export interface DownloadTuningConfig {
   /** 默认单盘安全预留空间（字节） */
   default_reserve_bytes: number;
-  /** 默认单盘并发写流数 */
+  /** 默认单盘大文件并发写流数（1~16） */
   default_disk_concurrency: number;
+  /** 单盘并发 Episode 流水线数（1~6，支持运行中实时热更新） */
+  episode_concurrency_per_disk: number;
+  /** 单盘小文件独立并发槽位数（1~16，支持运行中实时热更新） */
+  small_file_concurrency: number;
+  /** 大小文件分流阈值（字节，默认 4MB，小于该值走小文件轻量槽） */
+  small_file_threshold_bytes: number;
+  /** 是否启用逐文件强制 f.Sync() 落盘（默认关闭，支持运行中热切换） */
+  enable_file_fsync: boolean;
   /** 默认掉盘等待原盘恢复秒数 */
   default_disconnect_wait_sec: number;
   /** 是否启用大文件多 Range 并发写 */

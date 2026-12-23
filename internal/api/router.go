@@ -74,6 +74,7 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		// 1. 系统设置与连通性
 		v1.GET("/settings", s.handleGetSettings)
 		v1.PUT("/settings", s.handleUpdateSettings)
+		v1.PATCH("/settings/download-tuning", s.handleUpdateDownloadTuning)
 		v1.POST("/settings/test-pg", s.handleTestPG)
 		v1.POST("/settings/test-minio", s.handleTestMinio)
 
@@ -111,6 +112,8 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.POST("/downloads/runs/:runId/cancel", s.handleCancelRun)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/force-failover", s.handleForceFailover)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/retry-online", s.handleRetryOnline)
+		v1.POST("/downloads/runs/:runId/disks/:diskUuid/pause", s.handlePauseDisk)
+		v1.POST("/downloads/runs/:runId/disks/:diskUuid/resume", s.handleResumeDisk)
 		v1.POST("/downloads/runs/:runId/retry-failed", s.handleRetryFailed)
 
 		// 6. PG 数据核查中心

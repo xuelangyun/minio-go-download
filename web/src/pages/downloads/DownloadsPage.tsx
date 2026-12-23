@@ -16,6 +16,7 @@ import {
   PlayCircleOutlined,
   ReloadOutlined,
   StopOutlined,
+  ThunderboltOutlined,
 } from '@ant-design/icons';
 import {
   cancelDownloadRun,
@@ -23,7 +24,9 @@ import {
   fetchDownloadRuns,
   forceFailoverDisk,
   pauseDownloadRun,
+  pauseRunDisk,
   resumeDownloadRun,
+  resumeRunDisk,
   retryOnlineDisk,
 } from '../../api/downloadApi';
 import type { DownloadRunDetail, DownloadRunSummary } from '../../types/download';
@@ -34,6 +37,7 @@ import { DurationText } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
+import { LiveTuningDrawer } from './LiveTuningDrawer';
 import { RunItemsTable } from './RunItemsTable';
 
 /** 页面 3：多盘下载实时监控大屏 */
@@ -44,6 +48,7 @@ export const DownloadsPage: React.FC = () => {
   const [runs, setRuns] = React.useState<DownloadRunSummary[]>([]);
   const [detail, setDetail] = React.useState<DownloadRunDetail | null>(null);
   const [loadingRuns, setLoadingRuns] = React.useState(false);
+  const [tuningOpen, setTuningOpen] = React.useState(false);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
@@ -168,6 +173,28 @@ export const DownloadsPage: React.FC = () => {
     }
   };
 
+  const handlePauseDisk = async (diskUuid: string) => {
+    if (!activeRunId) return;
+    try {
+      await pauseRunDisk(activeRunId, diskUuid);
+      message.info('已暂停该盘下载，待下队列已保留（其他盘继续工作）');
+      await loadDetail();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '暂停该盘失败');
+    }
+  };
+
+  const handleResumeDisk = async (diskUuid: string) => {
+    if (!activeRunId) return;
+    try {
+      await resumeRunDisk(activeRunId, diskUuid);
+      message.success('已恢复该盘继续下载');
+      await loadDetail();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '恢复该盘失败');
+    }
+  };
+
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <DisconnectAlertBanner
@@ -213,6 +240,9 @@ export const DownloadsPage: React.FC = () => {
                 </Button>
               </Popconfirm>
             ) : null}
+            <Button icon={<ThunderboltOutlined />} onClick={() => setTuningOpen(true)}>
+              实时热调优
+            </Button>
             <Button
               icon={<ReloadOutlined />}
               loading={loadingRuns}
@@ -282,9 +312,12 @@ export const DownloadsPage: React.FC = () => {
               <Col key={d.disk_uuid} xs={24} md={12} lg={8}>
                 <DiskStatusCard
                   runId={detail.run.run_id}
+                  runStatus={curStatus}
                   fallbackDisk={d}
                   onForceFailover={(du) => void handleForceFailover(du)}
                   onRetryOnline={(du) => void handleRetryOnline(du)}
+                  onPauseDisk={handlePauseDisk}
+                  onResumeDisk={handleResumeDisk}
                 />
               </Col>
             ))}
@@ -302,6 +335,20 @@ export const DownloadsPage: React.FC = () => {
           </Card>
         </>
       ) : null}
+
+      <LiveTuningDrawer
+        open={tuningOpen}
+        onClose={() => setTuningOpen(false)}
+        runId={activeRunId}
+        runStatus={curStatus}
+        runDisks={detail?.disks ?? []}
+        liveDisks={liveRun?.disks ?? []}
+        onPauseDisk={handlePauseDisk}
+        onResumeDisk={handleResumeDisk}
+        onChanged={() => {
+          void loadDetail();
+        }}
+      />
     </Space>
   );
 };

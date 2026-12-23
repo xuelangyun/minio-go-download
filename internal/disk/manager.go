@@ -152,9 +152,9 @@ func (m *Manager) RegisterDisk(ctx context.Context, req model.RegisterDiskReques
 	}
 	maxConc := req.MaxConcurrency
 	if maxConc < 1 {
-		maxConc = 3
-	} else if maxConc > 6 {
-		maxConc = 6
+		maxConc = 4
+	} else if maxConc > 16 {
+		maxConc = 16
 	}
 
 	// 检查是否已存在 .minio_dl_disk.json 防误覆盖
@@ -235,7 +235,7 @@ func (m *Manager) UpdateDisk(ctx context.Context, diskUUID string, req model.Upd
 	if req.ReserveBytes >= 0 {
 		cur.ReserveBytes = req.ReserveBytes
 	}
-	if req.MaxConcurrency >= 1 && req.MaxConcurrency <= 6 {
+	if req.MaxConcurrency >= 1 && req.MaxConcurrency <= 16 {
 		cur.MaxConcurrency = req.MaxConcurrency
 	}
 	cur.Enabled = req.Enabled

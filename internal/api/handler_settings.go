@@ -15,21 +15,47 @@ func (s *Server) handleGetSettings(c *gin.Context) {
 	writeOK(c, s.runtimeCfg.GetMaskedView())
 }
 
-// handleUpdateSettings 持久化并热更新 PG/MinIO/下载调优参数，自动重建连接池。
+// handleUpdateSettings 持久化并热更新 PG/MinIO/下载调优参数；仅在连接配置变更时重建连接池，避免干扰在途下载。
 func (s *Server) handleUpdateSettings(c *gin.Context) {
 	var req model.UpdateSettingsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeErr(c, http.StatusBadRequest, "请求参数格式错误: "+err.Error())
 		return
 	}
+	prev := s.runtimeCfg.Get()
 	updated, err := s.runtimeCfg.Update(c.Request.Context(), req)
 	if err != nil {
 		writeErr(c, http.StatusInternalServerError, "保存配置失败: "+err.Error())
 		return
 	}
-	s.pgClient.Reconfigure(updated.PG)
-	s.minioClient.Reconfigure(updated.MinIO)
+	if updated.PG != prev.PG {
+		s.pgClient.Reconfigure(updated.PG)
+	}
+	if updated.MinIO != prev.MinIO {
+		s.minioClient.Reconfigure(updated.MinIO)
+	}
+	if s.dlMgr != nil {
+		s.dlMgr.ApplyTuningUpdate(updated.DownloadTuning)
+	}
 	writeOK(c, s.runtimeCfg.GetMaskedView())
+}
+
+// handleUpdateDownloadTuning 仅热更新下载调优参数并实时作用于运行中的下载批次，零连接抖动。
+func (s *Server) handleUpdateDownloadTuning(c *gin.Context) {
+	var req model.DownloadTuningConfig
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeErr(c, http.StatusBadRequest, "下载调优参数格式错误: "+err.Error())
+		return
+	}
+	updated, err := s.runtimeCfg.UpdateDownloadTuning(c.Request.Context(), req)
+	if err != nil {
+		writeErr(c, http.StatusInternalServerError, "保存下载调优参数失败: "+err.Error())
+		return
+	}
+	if s.dlMgr != nil {
+		s.dlMgr.ApplyTuningUpdate(updated)
+	}
+	writeOK(c, updated)
 }
 
 // handleTestPG 测试给定（或沿用当前密码）PG 连接与只读权限。

@@ -196,3 +196,22 @@ func (m *RuntimeManager) Update(ctx context.Context, req model.UpdateSettingsReq
 	m.cfg = next
 	return m.cfg, nil
 }
+
+// UpdateDownloadTuning 仅热更新下载调优参数并持久化到 SQLite，不触碰 PG/MinIO 连接配置。
+func (m *RuntimeManager) UpdateDownloadTuning(ctx context.Context, dt model.DownloadTuningConfig) (model.DownloadTuningConfig, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	NormalizeTuningConfig(&dt)
+	if m.store != nil {
+		b, err := json.Marshal(dt)
+		if err != nil {
+			return m.cfg.DownloadTuning, err
+		}
+		if err := m.store.UpsertSetting(ctx, KeyDownloadTuning, string(b)); err != nil {
+			return m.cfg.DownloadTuning, err
+		}
+	}
+	m.cfg.DownloadTuning = dt
+	return m.cfg.DownloadTuning, nil
+}

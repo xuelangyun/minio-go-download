@@ -44,9 +44,9 @@ func NewHighThroughputTransport() *http.Transport {
 		}).DialContext,
 		ForceAttemptHTTP2:     false,
 		DisableCompression:    true, // 视频与 mcap 为二进制/已压缩流，禁用 gzip 节省 CPU
-		MaxIdleConns:          128,
-		MaxIdleConnsPerHost:   64,
-		MaxConnsPerHost:       64,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   128,
+		MaxConnsPerHost:       128,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

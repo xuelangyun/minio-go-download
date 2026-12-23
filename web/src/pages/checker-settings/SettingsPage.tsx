@@ -14,14 +14,15 @@ import {
   Tag,
   message,
 } from 'antd';
-import { ApiOutlined, SaveOutlined } from '@ant-design/icons';
+import { ApiOutlined, SaveOutlined, ThunderboltOutlined } from '@ant-design/icons';
 import {
   fetchSettings,
   testMinioConnection,
   testPgConnection,
+  updateDownloadTuning,
   updateSettings,
 } from '../../api/settingsApi';
-import type { ConnectionTestResult, MinioTestResult } from '../../types/settings';
+import type { ConnectionTestResult, DownloadTuningConfig, MinioTestResult } from '../../types/settings';
 
 interface SettingsFormValues {
   pg_host: string;
@@ -38,6 +39,10 @@ interface SettingsFormValues {
   minio_region: string;
   reserve_gb: number;
   disk_concurrency: number;
+  episode_concurrency_per_disk: number;
+  small_file_concurrency: number;
+  small_file_threshold_mb: number;
+  enable_file_fsync: boolean;
   disconnect_wait_sec: number;
   enable_multi_range: boolean;
   multi_range_threshold_mb: number;
@@ -53,6 +58,7 @@ const MB = 1024 * 1024;
 export const SettingsPage: React.FC = () => {
   const [form] = Form.useForm<SettingsFormValues>();
   const [saving, setSaving] = React.useState(false);
+  const [savingTuning, setSavingTuning] = React.useState(false);
   const [testingPg, setTestingPg] = React.useState(false);
   const [testingMinio, setTestingMinio] = React.useState(false);
   const [pgResult, setPgResult] = React.useState<ConnectionTestResult | null>(null);
@@ -76,6 +82,10 @@ export const SettingsPage: React.FC = () => {
         minio_region: s.minio.region,
         reserve_gb: Number((s.download_tuning.default_reserve_bytes / GB).toFixed(2)),
         disk_concurrency: s.download_tuning.default_disk_concurrency,
+        episode_concurrency_per_disk: s.download_tuning.episode_concurrency_per_disk,
+        small_file_concurrency: s.download_tuning.small_file_concurrency,
+        small_file_threshold_mb: Number((s.download_tuning.small_file_threshold_bytes / MB).toFixed(2)),
+        enable_file_fsync: s.download_tuning.enable_file_fsync,
         disconnect_wait_sec: s.download_tuning.default_disconnect_wait_sec,
         enable_multi_range: s.download_tuning.enable_multi_range,
         multi_range_threshold_mb: Math.round(s.download_tuning.multi_range_threshold_bytes / MB),
@@ -136,6 +146,49 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const buildTuningPayload = (v: SettingsFormValues): DownloadTuningConfig => ({
+    default_reserve_bytes: Math.round((v.reserve_gb ?? 5) * GB),
+    default_disk_concurrency: v.disk_concurrency ?? 4,
+    episode_concurrency_per_disk: v.episode_concurrency_per_disk ?? 2,
+    small_file_concurrency: v.small_file_concurrency ?? 6,
+    small_file_threshold_bytes: Math.round((v.small_file_threshold_mb ?? 4) * MB),
+    enable_file_fsync: Boolean(v.enable_file_fsync),
+    default_disconnect_wait_sec: v.disconnect_wait_sec ?? 30,
+    enable_multi_range: Boolean(v.enable_multi_range),
+    multi_range_threshold_bytes: Math.round((v.multi_range_threshold_mb ?? 256) * MB),
+    multi_range_parts: v.multi_range_parts ?? 4,
+    write_buffer_bytes: Math.round((v.write_buffer_mb ?? 8) * MB),
+    max_retries: v.max_retries ?? 5,
+  });
+
+  const handleSaveTuningOnly = async () => {
+    await form.validateFields([
+      'reserve_gb',
+      'disk_concurrency',
+      'episode_concurrency_per_disk',
+      'small_file_concurrency',
+      'small_file_threshold_mb',
+      'enable_file_fsync',
+      'disconnect_wait_sec',
+      'enable_multi_range',
+      'multi_range_threshold_mb',
+      'multi_range_parts',
+      'write_buffer_mb',
+      'max_retries',
+    ]);
+    const v = form.getFieldsValue(true) as SettingsFormValues;
+    setSavingTuning(true);
+    try {
+      await updateDownloadTuning(buildTuningPayload(v));
+      message.success('下载调优参数已实时热更新到全部运行中批次（未触碰数据库连接）');
+      await loadSettings();
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '热更新下载参数失败');
+    } finally {
+      setSavingTuning(false);
+    }
+  };
+
   const handleSave = async () => {
     const v = await form.validateFields();
     setSaving(true);
@@ -157,16 +210,7 @@ export const SettingsPage: React.FC = () => {
           use_ssl: Boolean(v.minio_use_ssl),
           region: (v.minio_region ?? '').trim(),
         },
-        download_tuning: {
-          default_reserve_bytes: Math.round((v.reserve_gb ?? 5) * GB),
-          default_disk_concurrency: v.disk_concurrency ?? 3,
-          default_disconnect_wait_sec: v.disconnect_wait_sec ?? 30,
-          enable_multi_range: Boolean(v.enable_multi_range),
-          multi_range_threshold_bytes: Math.round((v.multi_range_threshold_mb ?? 256) * MB),
-          multi_range_parts: v.multi_range_parts ?? 4,
-          write_buffer_bytes: Math.round((v.write_buffer_mb ?? 8) * MB),
-          max_retries: v.max_retries ?? 5,
-        },
+        download_tuning: buildTuningPayload(v),
       });
       message.success('配置已持久化到 SQLite 并热更新生效');
       await loadSettings();
@@ -295,55 +339,198 @@ export const SettingsPage: React.FC = () => {
           ) : null}
         </Card>
 
-        <Card size="small" title="USB3 (~400 MB/s) 极速下载与防掉盘调优参数">
+        <Card
+          size="small"
+          title="多盘高速下载与防掉盘调优参数（支持运行中零中断热更新）"
+          extra={
+            <Button
+              size="small"
+              type="primary"
+              ghost
+              icon={<ThunderboltOutlined />}
+              loading={savingTuning}
+              onClick={() => void handleSaveTuningOnly()}
+            >
+              仅热更新下载参数
+            </Button>
+          }
+        >
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="热更新说明：未修改 PG/MinIO 连接地址时不会重置连接池，不会中断当前下载；单盘大文件并发流数也可直接在「多盘下载监控 → 实时热调优」或「磁盘管理」中逐盘即时调整。"
+          />
           <Row gutter={12}>
-            <Col xs={12} md={6}>
-              <Form.Item label="默认安全预留空间 (GB)" name="reserve_gb">
-                <InputNumber min={0} max={500} style={{ width: '100%' }} />
-              </Form.Item>
-            </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="默认单盘并发写流数 (1~6)" name="disk_concurrency">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>单盘并发 Episode 数 (1~6)</span>
+                    <Tag color="green">即时热生效</Tag>
+                  </Space>
+                }
+                name="episode_concurrency_per_disk"
+                extra="每块目标盘同时推进的 Episode 流水线数（推荐 2~3）。可消除尾部单文件拖尾与慢盘队头阻塞，让多组 Erasure Set 持续并行。"
+              >
                 <InputNumber min={1} max={6} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="默认掉盘等待秒数 (0切盘/-1无限)" name="disconnect_wait_sec">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>单盘小文件并发槽 (1~16)</span>
+                    <Tag color="green">即时热生效</Tag>
+                  </Space>
+                }
+                name="small_file_concurrency"
+                extra="小于分流阈值的小文件（如 .json）走独立并发槽（默认 6），不抢占大文件顺序流，防止遇到小文件批时吞吐骤降。"
+              >
+                <InputNumber min={1} max={16} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>大小文件分流阈值 (MB)</span>
+                    <Tag color="green">即时热生效</Tag>
+                  </Space>
+                }
+                name="small_file_threshold_mb"
+                extra="小于该值走小文件轻量槽，大于等于该值走单盘大文件并发流（默认 4 MB，范围 0.1~64 MB）。"
+              >
+                <InputNumber min={0.1} max={64} step={1} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>逐文件强制 f.Sync() 落盘</span>
+                    <Tag color="green">即时热生效</Tag>
+                  </Space>
+                }
+                name="enable_file_fsync"
+                valuePropName="checked"
+                extra="默认关闭。同盘 .staging + 原子 Rename + 掉盘清理已保障不落半条数据；关闭可消除每秒十余次 flush 锯齿抖动。"
+              >
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Divider style={{ margin: '6px 0 12px' }} />
+          <Row gutter={12}>
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>默认单盘大文件流数 (1~16)</span>
+                    <Tag>新盘默认</Tag>
+                  </Space>
+                }
+                name="disk_concurrency"
+                extra="新注册盘的默认大文件并发流数（推荐 4~6）；已注册盘请在「磁盘管理」或监控页「实时热调优」逐盘热改。"
+              >
+                <InputNumber min={1} max={16} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={6}>
+              <Form.Item
+                label="默认安全预留空间 (GB)"
+                name="reserve_gb"
+                extra="新注册盘默认安全水位（默认 5 GB），防止写爆目标盘。"
+              >
+                <InputNumber min={0} max={500} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={6}>
+              <Form.Item
+                label="默认掉盘等待秒数"
+                name="disconnect_wait_sec"
+                extra="0 表示掉盘立即切盘改派；-1 表示无限等待原盘重连；正数为限时等待秒数（新批次默认）。"
+              >
                 <InputNumber min={-1} max={3600} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="网络抖动重试次数" name="max_retries">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>网络抖动重试次数</span>
+                    <Tag color="blue">下个文件生效</Tag>
+                  </Space>
+                }
+                name="max_retries"
+                extra="单文件网络超时/断流时的退避重试次数（0~10，默认 5）；物理掉盘或满盘会直接触发切盘保护。"
+              >
                 <InputNumber min={0} max={10} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
           </Row>
           <Divider style={{ margin: '6px 0 12px' }} />
           <Row gutter={12}>
-            <Col xs={12} md={6}>
-              <Form.Item label="顺序写缓冲区 (MB)" name="write_buffer_mb">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>顺序写缓冲区 (MB)</span>
+                    <Tag color="blue">下个文件生效</Tag>
+                  </Space>
+                }
+                name="write_buffer_mb"
+                extra="大文件顺序写内存缓冲池上限（1~16 MB，默认 8 MB），小文件自动按 256 KB 档位复用。"
+              >
                 <InputNumber min={1} max={16} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="大文件多 Range 并发写" name="enable_multi_range" valuePropName="checked">
-                <Switch />
+            <Col xs={24} md={6}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>大文件多 Range 并发写</span>
+                    <Tag color="blue">下个文件生效</Tag>
+                  </Space>
+                }
+                name="enable_multi_range"
+                valuePropName="checked"
+                extra="高水位机械盘阵列建议关闭，避免同组 14 盘内部互相抢磁头寻道；仅在纯 SSD 源或单超大文件场景按需开启。"
+              >
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
               </Form.Item>
             </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="多 Range 触发阈值 (MB)" name="multi_range_threshold_mb">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label="多 Range 触发阈值 (MB)"
+                name="multi_range_threshold_mb"
+                extra="仅开启多 Range 时生效，大于等于此体积且非单分片 MD5 的对象才会分段并发拉取。"
+              >
                 <InputNumber min={16} max={1024} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col xs={12} md={6}>
-              <Form.Item label="大文件分段并发数 (2~8)" name="multi_range_parts">
+            <Col xs={24} md={6}>
+              <Form.Item
+                label="大文件分段并发数 (2~8)"
+                name="multi_range_parts"
+                extra="单个超大文件的并发 Range 分段数；机械盘源若短测建议不超过 2。"
+              >
                 <InputNumber min={2} max={8} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
           </Row>
-          <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => void handleSave()}>
-            保存并热更新全部配置
-          </Button>
+          <Space wrap>
+            <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={() => void handleSave()}>
+              保存并热更新全部配置
+            </Button>
+            <Button
+              icon={<ThunderboltOutlined />}
+              loading={savingTuning}
+              onClick={() => void handleSaveTuningOnly()}
+            >
+              仅热更新下载参数（零连接抖动）
+            </Button>
+          </Space>
         </Card>
       </Space>
     </Form>

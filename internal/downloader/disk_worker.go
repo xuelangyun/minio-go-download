@@ -13,33 +13,40 @@ import (
 	"minio-downloader/internal/model"
 )
 
-// DiskWorker 负责单块 SSD 的独立下载队列与掉盘限时等待状态机（单盘故障绝不阻塞其他健康盘）。
+// DiskWorker 负责单块 SSD 的独立下载队列、多 Episode 并发流水线与掉盘限时等待状态机（单盘故障绝不阻塞其他健康盘）。
 type DiskWorker struct {
-	run          *activeRun
-	diskUUID     string
-	label        string
-	priority     int
-	reserveBytes int64
-	concurrency  int
-	csvWriter    *DiskCSVWriter
+	run       *activeRun
+	diskUUID  string
+	label     string
+	priority  int
+	csvWriter *DiskCSVWriter
 
-	mu                 sync.Mutex
-	mountPoint         string
-	dataRoot           string
-	expectedDevID      uint64
-	state              string // ONLINE / WAITING_RECONNECT / OFFLINE / FULL
-	lastError          string
-	reconnectDeadline  time.Time
-	reconnectUnlimited bool
-	queue              []model.DownloadRunItemView
-	inFlight           map[int64]model.DownloadRunItemView
-	taskGroupSet       map[string]struct{}
+	mu                    sync.Mutex
+	reserveBytes          int64
+	concurrency           int
+	mountPoint            string
+	dataRoot              string
+	expectedDevID         uint64
+	state                 string // ONLINE / PAUSED / WAITING_RECONNECT / OFFLINE / FULL
+	lastError             string
+	pendingFailover       bool
+	pendingFailoverReason string
+	onlineCancel          context.CancelFunc
+	reconnectDeadline     time.Time
+	reconnectUnlimited    bool
+	queue                 []model.DownloadRunItemView
+	inFlight              map[int64]model.DownloadRunItemView
+	taskGroupSet          map[string]struct{}
 
 	// 通知信号通道（容量 1 非阻塞唤醒）
-	notifyCh       chan struct{}
-	forceFailCh    chan struct{}
-	retryOnlineCh  chan struct{}
-	fileSem        chan struct{}
+	notifyCh      chan struct{}
+	forceFailCh   chan struct{}
+	retryOnlineCh chan struct{}
+
+	// 动态可热更新的并发信号量（无需暂停批次即可实时生效）
+	episodeSem   *dynamicSemaphore
+	largeFileSem *dynamicSemaphore
+	smallFileSem *dynamicSemaphore
 
 	// 热路径原子计数器（不触碰 SQLite）
 	// transferBytes 单调累加实际传输流量供速率计算；writtenBytes 记录有效落盘进度（失败重试时回滚）。
@@ -61,9 +68,20 @@ func NewDiskWorker(
 	initialItems []model.DownloadRunItemView,
 ) *DiskWorker {
 	if concurrency < 1 {
-		concurrency = 3
-	} else if concurrency > 6 {
-		concurrency = 6
+		concurrency = 4
+	} else if concurrency > 16 {
+		concurrency = 16
+	}
+	epConc := 2
+	smallConc := 6
+	if run != nil && run.mgr != nil && run.mgr.runtimeCfg != nil {
+		t := run.mgr.runtimeCfg.Get().DownloadTuning
+		if t.EpisodeConcurrencyPerDisk >= 1 {
+			epConc = t.EpisodeConcurrencyPerDisk
+		}
+		if t.SmallFileConcurrency >= 1 {
+			smallConc = t.SmallFileConcurrency
+		}
 	}
 	devID, _ := disk.GetMountDeviceID(diskRec.MountPoint)
 
@@ -85,7 +103,9 @@ func NewDiskWorker(
 		notifyCh:      make(chan struct{}, 1),
 		forceFailCh:   make(chan struct{}, 1),
 		retryOnlineCh: make(chan struct{}, 1),
-		fileSem:       make(chan struct{}, concurrency),
+		episodeSem:    newDynamicSemaphore(epConc),
+		largeFileSem:  newDynamicSemaphore(concurrency),
+		smallFileSem:  newDynamicSemaphore(smallConc),
 	}
 	w.writtenBytes.Store(diskRec.WrittenBytes)
 	w.transferBytes.Store(0)
@@ -98,6 +118,117 @@ func NewDiskWorker(
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 	}
 	return w
+}
+
+// ApplyTuning 运行时热更新单盘 Episode 并发数与小文件并发槽位，立即唤醒调度器。
+func (w *DiskWorker) ApplyTuning(t model.DownloadTuningConfig) {
+	if t.EpisodeConcurrencyPerDisk >= 1 {
+		w.episodeSem.SetLimit(t.EpisodeConcurrencyPerDisk)
+	}
+	if t.SmallFileConcurrency >= 1 {
+		w.smallFileSem.SetLimit(t.SmallFileConcurrency)
+	}
+	w.signalNotify()
+}
+
+// ApplyDiskConfig 运行时热更新单盘大文件并发写流数与安全预留空间，立即生效无需暂停批次。
+func (w *DiskWorker) ApplyDiskConfig(maxConcurrency int, reserveBytes int64) {
+	if maxConcurrency < 1 {
+		maxConcurrency = 1
+	} else if maxConcurrency > 16 {
+		maxConcurrency = 16
+	}
+	w.mu.Lock()
+	w.concurrency = maxConcurrency
+	if reserveBytes >= 0 {
+		w.reserveBytes = reserveBytes
+	}
+	w.mu.Unlock()
+	w.largeFileSem.SetLimit(maxConcurrency)
+	w.signalNotify()
+}
+
+// ReserveBytes 线程安全返回本盘当前安全预留空间字节数。
+func (w *DiskWorker) ReserveBytes() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.reserveBytes
+}
+
+// Pause 手动暂停指定磁盘下载：取消该盘并发在途传输、清理 .staging 并将未完成项保留在本盘队列（不切盘），不影响其他盘运行。
+func (w *DiskWorker) Pause() error {
+	w.mu.Lock()
+	switch w.state {
+	case model.DiskStatePaused:
+		w.mu.Unlock()
+		return nil
+	case model.DiskStateOnline:
+		w.state = model.DiskStatePaused
+		w.lastError = "已手动暂停该盘下载"
+		mp := w.mountPoint
+		dr := w.dataRoot
+		cancel := w.onlineCancel
+		w.mu.Unlock()
+
+		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStatePaused)
+		if cancel != nil {
+			cancel()
+		}
+		w.signalNotify()
+		return nil
+	default:
+		cur := w.state
+		w.mu.Unlock()
+		return fmt.Errorf("当前磁盘状态为 %s，仅在线工作中的磁盘支持暂停", cur)
+	}
+}
+
+// Resume 恢复已手动暂停的指定磁盘继续工作，立即唤醒事件循环拉取队列。
+func (w *DiskWorker) Resume() error {
+	w.mu.Lock()
+	switch w.state {
+	case model.DiskStateOnline:
+		w.mu.Unlock()
+		return nil
+	case model.DiskStatePaused:
+		w.state = model.DiskStateOnline
+		w.lastError = ""
+		mp := w.mountPoint
+		dr := w.dataRoot
+		w.mu.Unlock()
+
+		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOnline)
+		w.signalNotify()
+		return nil
+	default:
+		cur := w.state
+		w.mu.Unlock()
+		return fmt.Errorf("当前磁盘状态为 %s，仅已暂停的磁盘支持直接恢复工作", cur)
+	}
+}
+
+// restoreInFlightToQueue 将暂停时中断的在途条目放回本盘队列头部并重置 DB 状态为 PENDING，保留同盘亲和性。
+func (w *DiskWorker) restoreInFlightToQueue() {
+	w.mu.Lock()
+	if len(w.inFlight) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	restored := make([]model.DownloadRunItemView, 0, len(w.inFlight))
+	for id, it := range w.inFlight {
+		it.Status = model.ItemStatusPending
+		restored = append(restored, it)
+		delete(w.inFlight, id)
+	}
+	w.queue = append(restored, w.queue...)
+	w.mu.Unlock()
+
+	for _, it := range restored {
+		_ = w.run.mgr.store.UpdateDownloadRunItemStatus(
+			context.Background(), it.ID, model.ItemStatusPending, w.diskUUID, it.LocalRelPath,
+			0, 0, it.RetryCount, it.ReassignCount, "",
+		)
+	}
 }
 
 // TryMarkStarted 幂等标记当前盘工作协程已启动，杜绝同一盘被重复启动双事件循环。
@@ -228,6 +359,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	w.mu.Lock()
 	state := w.state
 	mp := w.mountPoint
+	reserveBytes := w.reserveBytes
 	lastErr := w.lastError
 	remainSec := 0
 	if state == model.DiskStateWaitingReconnect {
@@ -251,7 +383,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	}
 
 	var freeBytes int64
-	if state == model.DiskStateOnline || state == model.DiskStateFull {
+	if state == model.DiskStateOnline || state == model.DiskStatePaused || state == model.DiskStateFull {
 		if sp, err := disk.GetDiskSpace(mp); err == nil {
 			freeBytes = sp.FreeBytes
 		}
@@ -264,7 +396,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		RuntimeState:       state,
 		SpeedMBps:          speedMBps,
 		FreeBytes:          freeBytes,
-		ReserveBytes:       w.reserveBytes,
+		ReserveBytes:       reserveBytes,
 		WrittenBytes:       curBytes,
 		AssignedItems:      w.assignedItems.Load(),
 		CompletedItems:     w.completedItems.Load(),
@@ -281,8 +413,29 @@ func (w *DiskWorker) signalNotify() {
 	}
 }
 
-// Run 启动该盘的独立事件循环（按顺序逐条推进 episode，episode 内文件并发数受 FileSem 控制）。
+// Run 启动该盘的独立事件循环（支持多 Episode 并发流水线与大小文件分槽，且所有并发上限支持运行时热更新）。
 func (w *DiskWorker) Run(ctx context.Context) {
+	var itemWG sync.WaitGroup
+	var onlineCtx context.Context
+	var onlineCancel context.CancelFunc
+
+	cancelOnlineAndWait := func() {
+		w.mu.Lock()
+		c := w.onlineCancel
+		w.onlineCancel = nil
+		w.mu.Unlock()
+		if c != nil {
+			c()
+		}
+		if onlineCancel != nil {
+			onlineCancel()
+			onlineCancel = nil
+		}
+		onlineCtx = nil
+		itemWG.Wait()
+	}
+	defer cancelOnlineAndWait()
+
 	for {
 		if ctx.Err() != nil {
 			return
@@ -291,35 +444,72 @@ func (w *DiskWorker) Run(ctx context.Context) {
 		// 检查人工强制重连上线信号
 		select {
 		case <-w.retryOnlineCh:
-			w.tryReconnectOnce(ctx)
+			st, _, _, _ := w.StateSnapshot()
+			if st != model.DiskStateOnline {
+				w.tryReconnectOnce(ctx)
+			}
 		default:
 		}
 
-		state, _, _, _ := w.StateSnapshot()
-		switch state {
-		case model.DiskStateWaitingReconnect:
-			w.handleReconnectWait(ctx)
-			continue
-		case model.DiskStateOffline, model.DiskStateFull:
-			// 等待人工重插恢复或批次结束
-			select {
-			case <-ctx.Done():
-				return
-			case <-w.retryOnlineCh:
-				w.tryReconnectOnce(ctx)
-			case <-w.notifyCh:
-			case <-time.After(1 * time.Second):
+		state, needFailover, failoverReason := w.controlSnapshot()
+		if state != model.DiskStateOnline {
+			// 先中止并等待本盘全部并发在途 Episode 安全清理 .staging 后再做状态切换或改派
+			cancelOnlineAndWait()
+
+			if needFailover {
+				pending := w.DrainPendingItems()
+				w.run.reassignItemsFromDisk(context.Background(), w.diskUUID, pending, failoverReason)
 			}
-			continue
+
+			switch state {
+			case model.DiskStatePaused:
+				// 将暂停中断的在途项放回本盘队头（状态回写 PENDING），静默等待恢复指令
+				w.restoreInFlightToQueue()
+				select {
+				case <-ctx.Done():
+					return
+				case <-w.notifyCh:
+				case <-time.After(1 * time.Second):
+				}
+				continue
+			case model.DiskStateWaitingReconnect:
+				w.handleReconnectWait(ctx)
+				continue
+			case model.DiskStateOffline, model.DiskStateFull:
+				// 等待人工重插恢复或批次结束
+				select {
+				case <-ctx.Done():
+					return
+				case <-w.retryOnlineCh:
+					w.tryReconnectOnce(ctx)
+				case <-w.notifyCh:
+				case <-time.After(1 * time.Second):
+				}
+				continue
+			}
 		}
 
-		// ONLINE 状态：取出下一条待下载 episode
-		item, ok := w.popNextItem()
-		if !ok {
-			w.run.checkCompletion(ctx)
+		// 确保当前 ONLINE 代次上下文有效；若旧代次上下文已被取消（例如瞬时 Pause -> Resume 切换），
+		// 必须先等待旧代次全部并发在途 Episode 退出清理并将残留 inFlight 放回队头，防止条目永久孤儿卡死。
+		if onlineCtx != nil && onlineCtx.Err() != nil {
+			cancelOnlineAndWait()
+			w.restoreInFlightToQueue()
+		}
+		if onlineCtx == nil {
+			onlineCtx, onlineCancel = context.WithCancel(ctx)
+			w.mu.Lock()
+			w.onlineCancel = onlineCancel
+			w.mu.Unlock()
+		}
+
+		if !w.hasQueuedItem() {
+			if w.PendingCount() == 0 {
+				w.run.checkCompletion(ctx)
+			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-onlineCtx.Done():
 			case <-w.notifyCh:
 			case <-w.retryOnlineCh:
 			case <-time.After(500 * time.Millisecond):
@@ -327,14 +517,53 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			continue
 		}
 
-		w.executeItem(ctx, item)
+		// 申请 1 个单盘 Episode 并发槽（支持运行时热调大立即唤醒、掉盘/满盘取消 onlineCtx 立即退出等待）
+		if err := w.episodeSem.Acquire(onlineCtx); err != nil {
+			continue
+		}
+
+		item, ok := w.popNextItemIfOnline()
+		if !ok {
+			w.episodeSem.Release()
+			continue
+		}
+
+		epCtx := onlineCtx
+		itemWG.Add(1)
+		go func(it model.DownloadRunItemView) {
+			defer itemWG.Done()
+			defer func() {
+				w.episodeSem.Release()
+				w.signalNotify()
+			}()
+			w.executeItem(ctx, epCtx, it)
+		}(item)
 	}
 }
 
-func (w *DiskWorker) popNextItem() (model.DownloadRunItemView, bool) {
+func (w *DiskWorker) controlSnapshot() (state string, needFailover bool, reason string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.queue) == 0 {
+	state = w.state
+	if w.pendingFailover {
+		needFailover = true
+		reason = w.pendingFailoverReason
+		w.pendingFailover = false
+		w.pendingFailoverReason = ""
+	}
+	return state, needFailover, reason
+}
+
+func (w *DiskWorker) hasQueuedItem() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.queue) > 0
+}
+
+func (w *DiskWorker) popNextItemIfOnline() (model.DownloadRunItemView, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != model.DiskStateOnline || len(w.queue) == 0 {
 		return model.DownloadRunItemView{}, false
 	}
 	it := w.queue[0]
@@ -343,15 +572,15 @@ func (w *DiskWorker) popNextItem() (model.DownloadRunItemView, bool) {
 	return it, true
 }
 
-func (w *DiskWorker) executeItem(ctx context.Context, item model.DownloadRunItemView) {
+func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.DownloadRunItemView) {
 	rawMinio, err := w.run.mgr.minioClient.Raw()
 	if err != nil {
-		w.finishItemFailed(ctx, item, fmt.Sprintf("MinIO 客户端未就绪: %v", err))
+		w.finishItemFailed(runCtx, item, fmt.Sprintf("MinIO 客户端未就绪: %v", err))
 		return
 	}
 
 	_ = w.run.mgr.store.UpdateDownloadRunItemStatus(
-		ctx, item.ID, model.ItemStatusDownloading, w.diskUUID, item.LocalRelPath,
+		runCtx, item.ID, model.ItemStatusDownloading, w.diskUUID, item.LocalRelPath,
 		0, 0, item.RetryCount, item.ReassignCount, "",
 	)
 
@@ -359,18 +588,23 @@ func (w *DiskWorker) executeItem(ctx context.Context, item model.DownloadRunItem
 	mp := w.mountPoint
 	dr := w.dataRoot
 	devID := w.expectedDevID
+	reserveBytes := w.reserveBytes
 	w.mu.Unlock()
 
-	tuning := w.run.mgr.runtimeCfg.Get().DownloadTuning
-	res, txErr := TransferEpisodeAtomic(ctx, item, EpisodeTransferOptions{
+	getTuning := func() model.DownloadTuningConfig {
+		return w.run.mgr.runtimeCfg.Get().DownloadTuning
+	}
+	res, txErr := TransferEpisodeAtomic(epCtx, item, EpisodeTransferOptions{
 		MinioClient:  rawMinio,
 		RunID:        w.run.runID,
 		MountPoint:   mp,
 		DataRoot:     dr,
-		ReserveBytes: w.reserveBytes,
+		ReserveBytes: reserveBytes,
 		ExpectedDev:  devID,
-		Tuning:       tuning,
-		FileSem:      w.fileSem,
+		Tuning:       getTuning(),
+		GetTuning:    getTuning,
+		LargeFileSem: w.largeFileSem,
+		SmallFileSem: w.smallFileSem,
 		OnBytes: func(delta int64) {
 			if delta > 0 {
 				w.transferBytes.Add(delta)
@@ -409,12 +643,14 @@ func (w *DiskWorker) executeItem(ctx context.Context, item model.DownloadRunItem
 			// 写入随盘 UTF-8 BOM manifest_<run_id>.csv
 			_ = w.csvWriter.AppendCompleted(item, w.diskUUID)
 		}
-		w.run.checkCompletion(ctx)
+		if w.PendingCount() == 0 {
+			w.run.checkCompletion(runCtx)
+		}
 		return
 	}
 
 	// 批次被主动暂停或取消：将当前项放回 PENDING，不记为失败
-	if ctx.Err() != nil {
+	if runCtx.Err() != nil {
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
 		w.mu.Unlock()
@@ -425,28 +661,71 @@ func (w *DiskWorker) executeItem(ctx context.Context, item model.DownloadRunItem
 		return
 	}
 
+	// 同盘另一条并发 Episode 已触发满盘或掉盘，取消了本代次 epCtx：保留在 inFlight 交由主循环统一改派或重连续写
+	if epCtx.Err() != nil {
+		return
+	}
+
 	mountOK := disk.CheckMountIntegrity(mp, devID) == nil
 	fault := ClassifyTransferError(txErr, mountOK)
 
 	switch fault {
 	case FaultDiskFull:
-		// 满盘立即标记 FULL 并将本条与剩余队列改派给其他健康盘
-		w.mu.Lock()
-		w.state = model.DiskStateFull
-		w.lastError = txErr.Error()
-		w.mu.Unlock()
-		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateFull)
-		pending := w.DrainPendingItems()
-		w.run.reassignItemsFromDisk(context.Background(), w.diskUUID, pending, "磁盘剩余空间不足，自动溢出改派")
-
+		w.triggerDiskFault(FaultDiskFull, txErr.Error())
 	case FaultDiskOffline:
-		// 掉盘/I/O 故障：进入单盘独立掉盘限时等待状态机
-		w.enterDisconnectState(ctx, txErr.Error())
-
+		w.triggerDiskFault(FaultDiskOffline, txErr.Error())
 	default:
 		// 普通网络或对象异常：重试已由单文件逻辑耗尽，标记 FAILED 不阻塞本盘其余条目
-		w.finishItemFailed(ctx, item, txErr.Error())
+		w.finishItemFailed(runCtx, item, txErr.Error())
 	}
+}
+
+// triggerDiskFault 幂等迁移本盘至满盘/掉盘状态，并取消当前 ONLINE 代次上下文以收拢全部并发在途 Episode。
+func (w *DiskWorker) triggerDiskFault(fault FaultKind, reason string) {
+	w.mu.Lock()
+	if w.state != model.DiskStateOnline {
+		w.mu.Unlock()
+		return
+	}
+	mp := w.mountPoint
+	dr := w.dataRoot
+	cancel := w.onlineCancel
+	nextState := model.DiskStateOffline
+
+	switch fault {
+	case FaultDiskFull:
+		w.state = model.DiskStateFull
+		w.lastError = reason
+		w.pendingFailover = true
+		w.pendingFailoverReason = "磁盘剩余空间不足，自动溢出改派"
+		nextState = model.DiskStateFull
+	case FaultDiskOffline:
+		waitSec := w.run.disconnectWaitSec
+		if waitSec == 0 {
+			w.state = model.DiskStateOffline
+			w.lastError = reason
+			w.pendingFailover = true
+			w.pendingFailoverReason = reason
+			nextState = model.DiskStateOffline
+		} else {
+			w.state = model.DiskStateWaitingReconnect
+			w.lastError = fmt.Sprintf("检测到磁盘掉线或 I/O 故障: %s", reason)
+			if waitSec < 0 {
+				w.reconnectUnlimited = true
+			} else {
+				w.reconnectUnlimited = false
+				w.reconnectDeadline = time.Now().Add(time.Duration(waitSec) * time.Second)
+			}
+			nextState = model.DiskStateWaitingReconnect
+		}
+	}
+	w.mu.Unlock()
+
+	_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, nextState)
+	if cancel != nil {
+		cancel()
+	}
+	w.signalNotify()
 }
 
 func (w *DiskWorker) finishItemFailed(ctx context.Context, item model.DownloadRunItemView, errMsg string) {
@@ -460,30 +739,6 @@ func (w *DiskWorker) finishItemFailed(ctx context.Context, item model.DownloadRu
 		0, 0, item.RetryCount+1, item.ReassignCount, errMsg,
 	)
 	w.run.checkCompletion(ctx)
-}
-
-func (w *DiskWorker) enterDisconnectState(ctx context.Context, reason string) {
-	waitSec := w.run.disconnectWaitSec
-	if waitSec == 0 {
-		// 配置 0 秒：立即离线并切盘改派
-		w.transitionToOfflineAndFailover(reason)
-		return
-	}
-
-	w.mu.Lock()
-	w.state = model.DiskStateWaitingReconnect
-	w.lastError = fmt.Sprintf("检测到磁盘掉线或 I/O 故障: %s", reason)
-	if waitSec < 0 {
-		w.reconnectUnlimited = true
-	} else {
-		w.reconnectUnlimited = false
-		w.reconnectDeadline = time.Now().Add(time.Duration(waitSec) * time.Second)
-	}
-	mp := w.mountPoint
-	dr := w.dataRoot
-	w.mu.Unlock()
-
-	_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateWaitingReconnect)
 }
 
 func (w *DiskWorker) handleReconnectWait(ctx context.Context) {

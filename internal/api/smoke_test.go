@@ -119,6 +119,36 @@ func TestEndToEndSmokeRouterAndEmbeddedSPA(t *testing.T) {
 		t.Fatalf("settings 脱敏返回值异常: %+v", setOut)
 	}
 
+	// 2.1 验证 PATCH /api/v1/settings/download-tuning 零中断热更新接口
+	tuningBody, _ := json.Marshal(model.DownloadTuningConfig{
+		DefaultReserveBytes:       5 * 1024 * 1024 * 1024,
+		DefaultDiskConcurrency:    6,
+		EpisodeConcurrencyPerDisk: 3,
+		SmallFileConcurrency:      8,
+		SmallFileThresholdBytes:   4 * 1024 * 1024,
+		EnableFileFsync:           false,
+		DefaultDisconnectWaitSec:  30,
+		EnableMultiRange:          false,
+		MultiRangeThresholdBytes:  256 * 1024 * 1024,
+		MultiRangeParts:           2,
+		WriteBufferBytes:          8 * 1024 * 1024,
+		MaxRetries:                5,
+	})
+	patchTuningReq, _ := http.NewRequest(http.MethodPatch, ts.URL+"/api/v1/settings/download-tuning", bytes.NewReader(tuningBody))
+	patchTuningReq.Header.Set("Content-Type", "application/json")
+	respPatchTuning, err := http.DefaultClient.Do(patchTuningReq)
+	if err != nil {
+		t.Fatalf("PATCH download-tuning 失败: %v", err)
+	}
+	var tuningOut model.ApiResponse[model.DownloadTuningConfig]
+	if err := json.NewDecoder(respPatchTuning.Body).Decode(&tuningOut); err != nil {
+		t.Fatalf("解析 PATCH download-tuning 响应失败: %v", err)
+	}
+	_ = respPatchTuning.Body.Close()
+	if tuningOut.Code != 0 || tuningOut.Data.EpisodeConcurrencyPerDisk != 3 || tuningOut.Data.SmallFileConcurrency != 8 || tuningOut.Data.DefaultDiskConcurrency != 6 {
+		t.Fatalf("PATCH download-tuning 返回异常: %+v", tuningOut)
+	}
+
 	// 3. 验证 GET /api/v1/templates 返回 4 套内置模板
 	respTpl, err := http.Get(ts.URL + "/api/v1/templates")
 	if err != nil {

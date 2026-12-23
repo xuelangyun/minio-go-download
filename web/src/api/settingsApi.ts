@@ -1,6 +1,7 @@
 import { requestJson } from './http';
 import type {
   ConnectionTestResult,
+  DownloadTuningConfig,
   MinioConnectionConfig,
   MinioTestResult,
   PgConnectionConfig,
@@ -16,6 +17,11 @@ export function fetchSettings(): Promise<RuntimeSettingsView> {
 /** 保存并热更新系统设置 */
 export function updateSettings(req: UpdateSettingsRequest): Promise<RuntimeSettingsView> {
   return requestJson<RuntimeSettingsView, UpdateSettingsRequest>('/settings', 'PUT', req);
+}
+
+/** 仅热更新下载调优参数并实时作用于运行中的下载批次（不重建 PG/MinIO 连接池） */
+export function updateDownloadTuning(req: DownloadTuningConfig): Promise<DownloadTuningConfig> {
+  return requestJson<DownloadTuningConfig, DownloadTuningConfig>('/settings/download-tuning', 'PATCH', req);
 }
 
 /** 测试 PG 连接与只读权限 */

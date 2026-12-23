@@ -3,6 +3,7 @@ import { Alert, Button, Modal, Space, Table, Tag, message } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { registerDisk, scanVolumes } from '../../api/diskApi';
+import { fetchSettings } from '../../api/settingsApi';
 import type { DetectedVolume } from '../../types/disk';
 import { BytesText } from '../../components/BytesText';
 
@@ -27,6 +28,8 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   const [volumes, setVolumes] = React.useState<DetectedVolume[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [submittingMount, setSubmittingMount] = React.useState('');
+  const [defaultReserveBytes, setDefaultReserveBytes] = React.useState(DEFAULT_RESERVE);
+  const [defaultConc, setDefaultConc] = React.useState(4);
 
   const doScan = React.useCallback(async () => {
     setLoading(true);
@@ -48,6 +51,14 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   React.useEffect(() => {
     if (open) {
       void doScan();
+      void fetchSettings()
+        .then((s) => {
+          setDefaultReserveBytes(s.download_tuning.default_reserve_bytes ?? DEFAULT_RESERVE);
+          setDefaultConc(s.download_tuning.default_disk_concurrency ?? 4);
+        })
+        .catch(() => {
+          // 读取失败时沿用内置默认值
+        });
     }
   }, [open, doScan]);
 
@@ -61,8 +72,8 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
         mount_point: vol.mount_point,
         label,
         data_subdir: vol.identity?.data_subdir || 'minio_data',
-        reserve_bytes: DEFAULT_RESERVE,
-        max_concurrency: 3,
+        reserve_bytes: defaultReserveBytes,
+        max_concurrency: defaultConc,
         enabled: true,
         force_overwrite_identity: false,
       });

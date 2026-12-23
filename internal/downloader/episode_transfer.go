@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,16 +30,25 @@ type EpisodeTransferResult struct {
 
 // EpisodeTransferOptions 单条 episode 传输上下文与调优参数。
 type EpisodeTransferOptions struct {
-	MinioClient  *minio.Client              // 高吞吐 MinIO 客户端
-	RunID        string                     // 批次 ID
-	MountPoint   string                     // 磁盘挂载点
-	DataRoot     string                     // 盘数据根目录
-	ReserveBytes int64                      // 安全预留空间字节
-	ExpectedDev  uint64                     // 挂载设备号（Linux 防卸载写爆根分区）
-	Tuning       model.DownloadTuningConfig // 调优参数
-	FileSem      chan struct{}              // 单盘并发写流信号量（由 DiskWorker 共享，默认 3）
-	OnBytes      func(delta int64)          // 热路径字节原子增量回调
-	OnFileActive func(delta int32)          // 活跃并发写文件数原子回调
+	MinioClient  *minio.Client                     // 高吞吐 MinIO 客户端
+	RunID        string                            // 批次 ID
+	MountPoint   string                            // 磁盘挂载点
+	DataRoot     string                            // 盘数据根目录
+	ReserveBytes int64                             // 安全预留空间字节
+	ExpectedDev  uint64                            // 挂载设备号（Linux 防卸载写爆根分区）
+	Tuning       model.DownloadTuningConfig        // 初始调优参数快照
+	GetTuning    func() model.DownloadTuningConfig // 实时读取最新热更新调优参数（非空时优先）
+	LargeFileSem *dynamicSemaphore                 // 单盘大文件并发流信号量（动态可调）
+	SmallFileSem *dynamicSemaphore                 // 单盘小文件独立并发槽位（动态可调，不抢占大文件流）
+	OnBytes      func(delta int64)                 // 热路径字节原子增量回调
+	OnFileActive func(delta int32)                 // 活跃并发写文件数原子回调
+}
+
+func (o EpisodeTransferOptions) effectiveTuning() model.DownloadTuningConfig {
+	if o.GetTuning != nil {
+		return o.GetTuning()
+	}
+	return o.Tuning
 }
 
 // TransferEpisodeAtomic 将整条 episode 从 MinIO 原样拉取到同盘 .staging 校验后原子 Rename 到正式目录。
@@ -88,6 +98,11 @@ func TransferEpisodeAtomic(
 		return EpisodeTransferResult{SkippedEmpty: true}, nil
 	}
 
+	// 按文件体积降序优先拉取大对象，避免大文件留在末尾造成尾部单流空转
+	sort.SliceStable(objs, func(i, j int) bool {
+		return objs[i].Size > objs[j].Size
+	})
+
 	// 3. 实时核验目标盘可用空间（扣除安全预留）
 	space, err := disk.GetDiskSpace(opts.MountPoint)
 	if err != nil {
@@ -135,7 +150,7 @@ func TransferEpisodeAtomic(
 		}
 	}()
 
-	// 5. 并发拉取 episode 内全部文件（受单盘 FileSem 并发流数上限控制）
+	// 5. 并发拉取 episode 内全部文件（大小文件分槽调度，小文件不抢占大文件顺序流槽位）
 	fileCtx, fileCancel := context.WithCancel(ctx)
 	defer fileCancel()
 
@@ -156,6 +171,15 @@ func TransferEpisodeAtomic(
 		errMu.Unlock()
 	}
 
+	largeSem := opts.LargeFileSem
+	if largeSem == nil {
+		largeSem = newDynamicSemaphore(4)
+	}
+	smallSem := opts.SmallFileSem
+	if smallSem == nil {
+		smallSem = largeSem
+	}
+
 	for _, o := range objs {
 		if fileCtx.Err() != nil {
 			break
@@ -167,22 +191,27 @@ func TransferEpisodeAtomic(
 		}
 		dstFile := filepath.Join(stagingDir, rel)
 
-		// 获取单盘并发写流令牌
-		select {
-		case opts.FileSem <- struct{}{}:
-		case <-fileCtx.Done():
-			break
+		// 实时读取大小文件分流阈值，分别申请对应动态信号量槽位
+		curTuning := opts.effectiveTuning()
+		threshold := curTuning.SmallFileThresholdBytes
+		if threshold <= 0 {
+			threshold = 4 * 1024 * 1024
 		}
-		if fileCtx.Err() != nil {
-			<-opts.FileSem
+		sem := largeSem
+		if o.Size < threshold {
+			sem = smallSem
+		}
+
+		if err := sem.Acquire(fileCtx); err != nil {
 			break
 		}
 
 		wg.Add(1)
 		objCopy := o
+		activeSem := sem
 		go func() {
 			defer wg.Done()
-			defer func() { <-opts.FileSem }()
+			defer activeSem.Release()
 			if opts.OnFileActive != nil {
 				opts.OnFileActive(1)
 				defer opts.OnFileActive(-1)
@@ -244,7 +273,7 @@ func downloadSingleFileWithRetry(
 	etag string,
 	dstFile string,
 ) (int64, error) {
-	maxRetries := opts.Tuning.MaxRetries
+	maxRetries := opts.effectiveTuning().MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 3
 	}
@@ -276,11 +305,14 @@ func downloadSingleFileWithRetry(
 			}
 		}
 
+		curTuning := attemptOpts.effectiveTuning()
+		attemptOpts.Tuning = curTuning
+
 		var written int64
 		var err error
-		if attemptOpts.Tuning.EnableMultiRange &&
-			expectedSize >= attemptOpts.Tuning.MultiRangeThresholdBytes &&
-			attemptOpts.Tuning.MultiRangeParts > 1 &&
+		if curTuning.EnableMultiRange &&
+			expectedSize >= curTuning.MultiRangeThresholdBytes &&
+			curTuning.MultiRangeParts > 1 &&
 			!isSinglePartMD5ETag(etag) {
 			// 大文件可选多 Range 分段并发 WriteAt（预分配后并发写不同偏移）
 			written, err = downloadMultiRangeFile(ctx, attemptOpts, bucket, key, expectedSize, dstFile)
@@ -379,9 +411,12 @@ func downloadStreamSequential(
 		_ = f.Close()
 		return written, fmt.Errorf("刷新写缓冲失败(%s): %w", dstFile, err)
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return written, fmt.Errorf("Sync 落盘失败(%s): %w", dstFile, err)
+	// 默认关闭逐文件 f.Sync()（依靠同盘 .staging + 原子 Rename 容错），避免高频刷盘抖动；按热更新配置决定是否刷盘
+	if opts.effectiveTuning().EnableFileFsync {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return written, fmt.Errorf("Sync 落盘失败(%s): %w", dstFile, err)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return written, fmt.Errorf("关闭文件失败(%s): %w", dstFile, err)
@@ -510,9 +545,11 @@ func downloadMultiRangeFile(
 		_ = f.Close()
 		return totalWritten.Load(), firstErr
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return totalWritten.Load(), err
+	if opts.effectiveTuning().EnableFileFsync {
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return totalWritten.Load(), err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return totalWritten.Load(), err

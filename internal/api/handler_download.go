@@ -126,6 +126,24 @@ func (s *Server) handleRetryOnline(c *gin.Context) {
 	writeOK(c, model.EmptyResult{})
 }
 
+// handlePauseDisk 手动暂停运行中批次的指定磁盘，保留其队列不影响其他盘。
+func (s *Server) handlePauseDisk(c *gin.Context) {
+	if err := s.dlMgr.PauseDisk(c.Request.Context(), c.Param("runId"), c.Param("diskUuid")); err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, model.EmptyResult{})
+}
+
+// handleResumeDisk 恢复运行中批次里已暂停的指定磁盘继续下载。
+func (s *Server) handleResumeDisk(c *gin.Context) {
+	if err := s.dlMgr.ResumeDisk(c.Request.Context(), c.Param("runId"), c.Param("diskUuid")); err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, model.EmptyResult{})
+}
+
 // handleRetryFailed 重试本批次全部 FAILED 项。
 func (s *Server) handleRetryFailed(c *gin.Context) {
 	res, err := s.dlMgr.RetryFailedItems(c.Request.Context(), c.Param("runId"))

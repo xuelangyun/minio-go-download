@@ -43,7 +43,7 @@ func (s *Server) handleRegisterDisk(c *gin.Context) {
 	writeOK(c, view)
 }
 
-// handleUpdateDisk 更新已注册磁盘备注、数据子目录、预留空间、并发流数与启用状态。
+// handleUpdateDisk 更新已注册磁盘备注、数据子目录、预留空间、并发流数与启用状态，并实时热更新到在途下载批次。
 func (s *Server) handleUpdateDisk(c *gin.Context) {
 	uuid := c.Param("uuid")
 	var req model.UpdateDiskRequest
@@ -55,6 +55,9 @@ func (s *Server) handleUpdateDisk(c *gin.Context) {
 	if err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.dlMgr != nil {
+		s.dlMgr.ApplyDiskConfigUpdate(view.DiskUUID, view.MaxConcurrency, view.ReserveBytes)
 	}
 	writeOK(c, view)
 }

@@ -42,14 +42,18 @@ func DefaultConfig() AppConfig {
 			Region:    "",
 		},
 		DownloadTuning: model.DownloadTuningConfig{
-			DefaultReserveBytes:      5 * 1024 * 1024 * 1024,
-			DefaultDiskConcurrency:   3,
-			DefaultDisconnectWaitSec: 30,
-			EnableMultiRange:         false,
-			MultiRangeThresholdBytes: 256 * 1024 * 1024,
-			MultiRangeParts:          4,
-			WriteBufferBytes:         8 * 1024 * 1024,
-			MaxRetries:               5,
+			DefaultReserveBytes:       5 * 1024 * 1024 * 1024,
+			DefaultDiskConcurrency:    4,
+			EpisodeConcurrencyPerDisk: 2,
+			SmallFileConcurrency:      6,
+			SmallFileThresholdBytes:   4 * 1024 * 1024,
+			EnableFileFsync:           false,
+			DefaultDisconnectWaitSec:  30,
+			EnableMultiRange:          false,
+			MultiRangeThresholdBytes:  256 * 1024 * 1024,
+			MultiRangeParts:           4,
+			WriteBufferBytes:          8 * 1024 * 1024,
+			MaxRetries:                5,
 		},
 	}
 }
@@ -94,7 +98,7 @@ func NormalizeMinioConfig(m *model.MinioConnectionConfig) {
 	m.Endpoint = strings.TrimRight(ep, "/")
 }
 
-// NormalizeTuningConfig 校验并约束下载调优参数在安全范围内。
+// NormalizeTuningConfig 校验并约束下载调优参数在安全范围内（零值自动补全默认值，兼容旧库升级）。
 func NormalizeTuningConfig(t *model.DownloadTuningConfig) {
 	def := DefaultConfig().DownloadTuning
 	if t.DefaultReserveBytes < 0 {
@@ -102,8 +106,25 @@ func NormalizeTuningConfig(t *model.DownloadTuningConfig) {
 	}
 	if t.DefaultDiskConcurrency < 1 {
 		t.DefaultDiskConcurrency = def.DefaultDiskConcurrency
-	} else if t.DefaultDiskConcurrency > 6 {
-		t.DefaultDiskConcurrency = 6
+	} else if t.DefaultDiskConcurrency > 16 {
+		t.DefaultDiskConcurrency = 16
+	}
+	if t.EpisodeConcurrencyPerDisk < 1 {
+		t.EpisodeConcurrencyPerDisk = def.EpisodeConcurrencyPerDisk
+	} else if t.EpisodeConcurrencyPerDisk > 6 {
+		t.EpisodeConcurrencyPerDisk = 6
+	}
+	if t.SmallFileConcurrency < 1 {
+		t.SmallFileConcurrency = def.SmallFileConcurrency
+	} else if t.SmallFileConcurrency > 16 {
+		t.SmallFileConcurrency = 16
+	}
+	if t.SmallFileThresholdBytes <= 0 {
+		t.SmallFileThresholdBytes = def.SmallFileThresholdBytes
+	} else if t.SmallFileThresholdBytes < 64*1024 {
+		t.SmallFileThresholdBytes = 64 * 1024
+	} else if t.SmallFileThresholdBytes > 64*1024*1024 {
+		t.SmallFileThresholdBytes = 64 * 1024 * 1024
 	}
 	if t.DefaultDisconnectWaitSec < -1 {
 		t.DefaultDisconnectWaitSec = def.DefaultDisconnectWaitSec

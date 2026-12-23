@@ -1,6 +1,7 @@
 import React from 'react';
 import { Form, Input, InputNumber, Modal, Switch, message } from 'antd';
 import { registerDisk } from '../../api/diskApi';
+import { fetchSettings } from '../../api/settingsApi';
 
 /** 手动添加目录路径弹窗属性 */
 export interface RegisterManualModalProps {
@@ -39,9 +40,19 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
         label: '',
         data_subdir: 'minio_data',
         reserve_gb: 5,
-        max_concurrency: 3,
+        max_concurrency: 4,
         enabled: true,
       });
+      void fetchSettings()
+        .then((s) => {
+          form.setFieldsValue({
+            reserve_gb: Number((s.download_tuning.default_reserve_bytes / GB_BYTES).toFixed(2)),
+            max_concurrency: s.download_tuning.default_disk_concurrency || 4,
+          });
+        })
+        .catch(() => {
+          // 忽略配置拉取失败，保留表单默认值
+        });
     }
   }, [open, form]);
 
@@ -55,7 +66,7 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
         label: (vals.label ?? '').trim() || mountPoint,
         data_subdir: (vals.data_subdir ?? '').trim() || 'minio_data',
         reserve_bytes: Math.round((vals.reserve_gb ?? 5) * GB_BYTES),
-        max_concurrency: vals.max_concurrency ?? 3,
+        max_concurrency: vals.max_concurrency ?? 4,
         enabled: Boolean(vals.enabled),
         force_overwrite_identity: false,
       });
@@ -94,8 +105,12 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
         <Form.Item label="安全预留空间 (GB)" name="reserve_gb">
           <InputNumber min={0} max={500} style={{ width: '100%' }} />
         </Form.Item>
-        <Form.Item label="单盘并发写流数 (建议 2~4)" name="max_concurrency">
-          <InputNumber min={1} max={6} style={{ width: '100%' }} />
+        <Form.Item
+          label="单盘大文件并发流数 (1~16)"
+          name="max_concurrency"
+          extra="单盘同时拉取的大文件流数（默认 4，后续可在磁盘配置或监控页实时热调）。"
+        >
+          <InputNumber min={1} max={16} style={{ width: '100%' }} />
         </Form.Item>
         <Form.Item label="启用参与下载调度" name="enabled" valuePropName="checked">
           <Switch />

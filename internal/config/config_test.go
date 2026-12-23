@@ -75,4 +75,36 @@ func TestSQLiteSeedAndRuntimeUpdate(t *testing.T) {
 	if got.PG.Host != "127.0.0.1" || got.DownloadTuning.DefaultDiskConcurrency != 4 {
 		t.Fatalf("重启后未能从 SQLite 恢复配置: %+v", got)
 	}
+
+	// 验证仅热更新下载调优参数（含新字段）不影响既有 PG/MinIO 配置
+	dt := got.DownloadTuning
+	dt.EpisodeConcurrencyPerDisk = 3
+	dt.SmallFileConcurrency = 8
+	dt.SmallFileThresholdBytes = 2 * 1024 * 1024
+	dt.EnableFileFsync = true
+	updatedDT, err := rmRestarted.UpdateDownloadTuning(context.Background(), dt)
+	if err != nil {
+		t.Fatalf("UpdateDownloadTuning 失败: %v", err)
+	}
+	if updatedDT.EpisodeConcurrencyPerDisk != 3 || updatedDT.SmallFileConcurrency != 8 || !updatedDT.EnableFileFsync {
+		t.Fatalf("下载调优热更新值异常: %+v", updatedDT)
+	}
+	if rmRestarted.Get().PG.Host != "127.0.0.1" || rmRestarted.Get().PG.Password != "postgres@123" {
+		t.Fatalf("仅更新下载调优不应影响 PG 配置")
+	}
+
+	// 验证旧库升级兼容：SQLite 中缺少新增调优字段时自动补全合理默认值
+	legacyStore := &memSettingsStore{
+		data: map[string]string{
+			KeyDownloadTuning: `{"default_reserve_bytes":5368709120,"default_disk_concurrency":3,"default_disconnect_wait_sec":30,"enable_multi_range":false,"multi_range_threshold_bytes":268435456,"multi_range_parts":4,"write_buffer_bytes":8388608,"max_retries":5}`,
+		},
+	}
+	rmLegacy, err := NewRuntimeManager(context.Background(), DefaultConfig(), legacyStore)
+	if err != nil {
+		t.Fatalf("旧配置升级加载失败: %v", err)
+	}
+	ldt := rmLegacy.Get().DownloadTuning
+	if ldt.EpisodeConcurrencyPerDisk != 2 || ldt.SmallFileConcurrency != 6 || ldt.SmallFileThresholdBytes != 4*1024*1024 || ldt.EnableFileFsync {
+		t.Fatalf("旧配置升级补全默认值异常: %+v", ldt)
+	}
 }
