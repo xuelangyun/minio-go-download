@@ -5,6 +5,7 @@ type DiskTelemetry struct {
 	DiskUUID           string  `json:"disk_uuid"`            // 磁盘 UUID
 	Label              string  `json:"label"`                // 磁盘备注名
 	MountPoint         string  `json:"mount_point"`          // 挂载点
+	MediaType          string  `json:"media_type"`           // 磁盘介质类型（SSD/HDD，未知为空）
 	RuntimeState       string  `json:"runtime_state"`        // ONLINE/WAITING_RECONNECT/OFFLINE/FULL
 	SpeedMBps          float64 `json:"speed_mbps"`           // 瞬时写入速率（MB/s）
 	FreeBytes          int64   `json:"free_bytes"`           // 实时剩余空间
@@ -13,6 +14,9 @@ type DiskTelemetry struct {
 	AssignedItems      int64   `json:"assigned_items"`       // 当前归属总条数
 	CompletedItems     int64   `json:"completed_items"`      // 已完成条数
 	ActiveFiles        int     `json:"active_files"`         // 当前并发写入文件数
+	SerialWriteActive  bool    `json:"serial_write_active"`  // 是否启用单盘大内存缓冲串行顺序写
+	BufferUsedBytes    int64   `json:"buffer_used_bytes"`    // 当前内存缓冲占用字节
+	BufferCapBytes     int64   `json:"buffer_cap_bytes"`     // 当前内存缓冲配额上限字节
 	ReconnectRemainSec int     `json:"reconnect_remain_sec"` // WAITING_RECONNECT 状态剩余等待秒数
 	LastError          string  `json:"last_error"`           // 最近错误提示
 }

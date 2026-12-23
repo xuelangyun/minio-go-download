@@ -107,17 +107,32 @@ func TestSQLiteSeedAndRuntimeUpdate(t *testing.T) {
 	if ldt.EpisodeConcurrencyPerDisk != 2 || ldt.SmallFileConcurrency != 6 || ldt.SmallFileThresholdBytes != 4*1024*1024 || ldt.EnableFileFsync {
 		t.Fatalf("旧配置升级补全默认值异常: %+v", ldt)
 	}
+	if ldt.SerialWriteMode != model.SerialWriteModeAuto || ldt.DiskMemBufferMB != 1024 || ldt.SerialFlushChunkMB != 32 {
+		t.Fatalf("旧配置升级串行写默认值异常: %+v", ldt)
+	}
 
-	// 验证写缓冲上限已放宽至 64MB 且超界值会被钳制
+	// 验证写缓冲上限已放宽至 64MB 且超界值会被钳制，同时校验串行写参数边界
 	bigBuf := DefaultConfig().DownloadTuning
 	bigBuf.WriteBufferBytes = 32 * 1024 * 1024
+	bigBuf.SerialWriteMode = "ON"
+	bigBuf.DiskMemBufferMB = 8192
+	bigBuf.SerialFlushChunkMB = 48
 	NormalizeTuningConfig(&bigBuf)
 	if bigBuf.WriteBufferBytes != 32*1024*1024 {
 		t.Fatalf("32MB 写缓冲应被保留，实际=%d", bigBuf.WriteBufferBytes)
 	}
+	if bigBuf.SerialWriteMode != model.SerialWriteModeOn || bigBuf.DiskMemBufferMB != 4096 || bigBuf.SerialFlushChunkMB != 64 {
+		t.Fatalf("串行写参数规范化异常: %+v", bigBuf)
+	}
 	bigBuf.WriteBufferBytes = 128 * 1024 * 1024
+	bigBuf.SerialWriteMode = "invalid"
+	bigBuf.DiskMemBufferMB = 32
+	bigBuf.SerialFlushChunkMB = 12
 	NormalizeTuningConfig(&bigBuf)
 	if bigBuf.WriteBufferBytes != 64*1024*1024 {
 		t.Fatalf("超限写缓冲应钳制到 64MB，实际=%d", bigBuf.WriteBufferBytes)
+	}
+	if bigBuf.SerialWriteMode != model.SerialWriteModeAuto || bigBuf.DiskMemBufferMB != 128 || bigBuf.SerialFlushChunkMB != 16 {
+		t.Fatalf("串行写参数下限/非法值规范化异常: %+v", bigBuf)
 	}
 }

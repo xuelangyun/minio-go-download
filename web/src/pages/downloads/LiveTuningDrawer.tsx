@@ -9,6 +9,7 @@ import {
   Form,
   InputNumber,
   Row,
+  Select,
   Space,
   Switch,
   Tag,
@@ -23,7 +24,7 @@ import {
 } from '@ant-design/icons';
 import { fetchSettings, updateDownloadTuning } from '../../api/settingsApi';
 import { fetchDisks, updateDisk } from '../../api/diskApi';
-import type { DownloadTuningConfig } from '../../types/settings';
+import type { DownloadTuningConfig, SerialWriteMode } from '../../types/settings';
 import type { RegisteredDiskView } from '../../types/disk';
 import type { DownloadRunDisk } from '../../types/download';
 import type { DiskTelemetry } from '../../types/telemetry';
@@ -63,6 +64,9 @@ interface TuningFormValues {
   multi_range_parts: number;
   reserve_gb: number;
   disconnect_wait_sec: number;
+  serial_write_mode: SerialWriteMode;
+  disk_mem_buffer_mb: number;
+  serial_flush_chunk_mb: number;
 }
 
 const GB = 1024 * 1024 * 1024;
@@ -88,6 +92,7 @@ const PRESETS: PresetProfile[] = [
       small_file_threshold_mb: 4,
       enable_file_fsync: false,
       enable_multi_range: false,
+      serial_write_mode: 'auto',
     },
     diskConc: 4,
   },
@@ -102,23 +107,27 @@ const PRESETS: PresetProfile[] = [
       small_file_threshold_mb: 4,
       enable_file_fsync: false,
       enable_multi_range: false,
+      serial_write_mode: 'auto',
     },
     diskConc: 6,
   },
   {
     key: 'target_hdd_seq',
-    name: '目标机械盘顺序写（HDD 推荐）',
-    desc: '单盘 1 Episode / 1 大流 / 2 小流 / 32MB 写缓冲，最大限度减少目标机械盘磁头随机寻道',
+    name: '目标机械盘大内存串行写（XFS/HDD 极速推荐）',
+    desc: '开启大内存有界缓冲(1GB/盘, 32MB突发) + 单盘 2 Episode / 3 大流 / 6 小流并发拉取 + 单协程顺序落盘',
     values: {
-      episode_concurrency_per_disk: 1,
-      default_disk_concurrency: 1,
-      small_file_concurrency: 2,
+      episode_concurrency_per_disk: 2,
+      default_disk_concurrency: 3,
+      small_file_concurrency: 6,
       small_file_threshold_mb: 4,
-      write_buffer_mb: 32,
+      write_buffer_mb: 16,
       enable_file_fsync: false,
       enable_multi_range: false,
+      serial_write_mode: 'on',
+      disk_mem_buffer_mb: 1024,
+      serial_flush_chunk_mb: 32,
     },
-    diskConc: 1,
+    diskConc: 3,
   },
   {
     key: 'conservative',
@@ -131,6 +140,7 @@ const PRESETS: PresetProfile[] = [
       small_file_threshold_mb: 4,
       enable_file_fsync: false,
       enable_multi_range: false,
+      serial_write_mode: 'auto',
     },
     diskConc: 3,
   },
@@ -174,6 +184,9 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
         multi_range_parts: dt.multi_range_parts,
         reserve_gb: Number((dt.default_reserve_bytes / GB).toFixed(2)),
         disconnect_wait_sec: dt.default_disconnect_wait_sec,
+        serial_write_mode: dt.serial_write_mode || 'auto',
+        disk_mem_buffer_mb: dt.disk_mem_buffer_mb || 1024,
+        serial_flush_chunk_mb: dt.serial_flush_chunk_mb || 32,
       });
       setRegDisks(disks);
       const nextDraft: Record<string, number> = {};
@@ -219,6 +232,9 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
     multi_range_parts: v.multi_range_parts ?? 4,
     write_buffer_bytes: Math.round((v.write_buffer_mb ?? 8) * MB),
     max_retries: v.max_retries ?? 5,
+    serial_write_mode: v.serial_write_mode ?? 'auto',
+    disk_mem_buffer_mb: v.disk_mem_buffer_mb ?? 1024,
+    serial_flush_chunk_mb: v.serial_flush_chunk_mb ?? 32,
   });
 
   const handleApplyGlobal = async () => {
@@ -590,6 +606,53 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
                     </Form.Item>
                     <Form.Item name="multi_range_parts" noStyle>
                       <InputNumber min={2} max={8} style={{ width: '40%' }} addonAfter="段" />
+                    </Form.Item>
+                  </Space.Compact>
+                </Form.Item>
+              </Col>
+            </Row>
+
+            <Divider style={{ margin: '4px 0 12px' }} />
+
+            <Row gutter={12}>
+              <Col xs={24} sm={12}>
+                <Form.Item
+                  label={
+                    <Space size={4}>
+                      <span>单盘串行顺序写模式</span>
+                      <Tag color="blue">下个 Episode 生效</Tag>
+                    </Space>
+                  }
+                  name="serial_write_mode"
+                  extra="auto 下机械盘自动启用「并发拉取 + 大内存缓冲 + 单盘单协程顺序写」，SSD 保持直写。"
+                >
+                  <Select
+                    options={[
+                      { label: 'auto（HDD 自动开启 / SSD 直写）', value: 'auto' },
+                      { label: 'on（强制开启）', value: 'on' },
+                      { label: 'off（关闭直写）', value: 'off' },
+                    ]}
+                  />
+                </Form.Item>
+              </Col>
+              <Col xs={24} sm={12}>
+                <Form.Item
+                  label="单盘缓冲配额 / 突发写块"
+                  extra="配额上限 128~4096 MB（自动钳制在总内存 40% 内）；突发写块 16/32/64 MB 下个文件生效。"
+                >
+                  <Space.Compact style={{ width: '100%' }}>
+                    <Form.Item name="disk_mem_buffer_mb" noStyle>
+                      <InputNumber min={128} max={4096} step={128} style={{ width: '58%' }} addonAfter="MB" />
+                    </Form.Item>
+                    <Form.Item name="serial_flush_chunk_mb" noStyle>
+                      <Select
+                        style={{ width: '42%' }}
+                        options={[
+                          { label: '16 MB 块', value: 16 },
+                          { label: '32 MB 块', value: 32 },
+                          { label: '64 MB 块', value: 64 },
+                        ]}
+                      />
                     </Form.Item>
                   </Space.Compact>
                 </Form.Item>

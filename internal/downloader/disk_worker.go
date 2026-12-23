@@ -29,6 +29,7 @@ type DiskWorker struct {
 	csvWriter *DiskCSVWriter
 
 	mu                    sync.Mutex
+	mediaType             string // 磁盘介质类型（SSD/HDD，Linux 通过 sysfs rotational 自动识别）
 	reserveBytes          int64
 	concurrency           int
 	mountPoint            string
@@ -39,6 +40,7 @@ type DiskWorker struct {
 	pendingFailover       bool
 	pendingFailoverReason string
 	onlineCancel          context.CancelFunc
+	serialWriter          *SerialDiskWriter
 	reconnectDeadline     time.Time
 	reconnectUnlimited    bool
 	queue                 []model.DownloadRunItemView
@@ -95,12 +97,14 @@ func NewDiskWorker(
 		}
 	}
 	devID, _ := disk.GetMountDeviceID(diskRec.MountPoint)
+	mediaType := disk.DetectMediaType(diskRec.MountPoint)
 
 	w := &DiskWorker{
 		run:           run,
 		diskUUID:      diskRec.DiskUUID,
 		label:         diskRec.Label,
 		priority:      diskRec.PriorityOrder,
+		mediaType:     mediaType,
 		reserveBytes:  reserveBytes,
 		concurrency:   concurrency,
 		csvWriter:     NewDiskCSVWriter(diskRec.DataRoot, run.runID),
@@ -187,6 +191,54 @@ func (w *DiskWorker) InMemoryQueueLen() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return len(w.queue)
+}
+
+// shouldUseSerialWrite 判断当前配置与磁盘介质类型是否需要启用单盘大内存缓冲串行顺序写。
+func (w *DiskWorker) shouldUseSerialWrite(t model.DownloadTuningConfig) bool {
+	switch t.SerialWriteMode {
+	case model.SerialWriteModeOn:
+		return true
+	case model.SerialWriteModeOff:
+		return false
+	default: // auto：机械盘自动启用，SSD 保持零开销直写
+		w.mu.Lock()
+		mt := w.mediaType
+		w.mu.Unlock()
+		return mt == disk.MediaTypeHDD
+	}
+}
+
+// acquireSerialWriter 按当前热更新配置返回单盘串行写引擎（需要时惰性创建，关闭时返回 nil）。
+func (w *DiskWorker) acquireSerialWriter(t model.DownloadTuningConfig) *SerialDiskWriter {
+	if !w.shouldUseSerialWrite(t) {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.serialWriter != nil {
+		return w.serialWriter
+	}
+	diskCount := 1
+	if w.run != nil {
+		// 使用原子计数读取当前批次磁盘数以约束整机 40% 内存安全红线，避免竞态与锁序冲突
+		if cnt := int(w.run.workerCount.Load()); cnt > 0 {
+			diskCount = cnt
+		}
+	}
+	budgetBytes := clampDiskBufferBytes(t.DiskMemBufferMB, diskCount)
+	w.serialWriter = NewSerialDiskWriter(NewDiskMemPool(budgetBytes))
+	return w.serialWriter
+}
+
+// stopSerialWriter 停止并释放当前盘的串行写引擎及缓存 Slab（仅在所有在途 Episode 收拢后调用）。
+func (w *DiskWorker) stopSerialWriter() {
+	w.mu.Lock()
+	sw := w.serialWriter
+	w.serialWriter = nil
+	w.mu.Unlock()
+	if sw != nil {
+		sw.Close()
+	}
 }
 
 // ApplyTuning 运行时热更新单盘 Episode 并发数与小文件并发槽位，立即唤醒调度器。
@@ -524,8 +576,10 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	w.mu.Lock()
 	state := w.state
 	mp := w.mountPoint
+	mt := w.mediaType
 	reserveBytes := w.reserveBytes
 	lastErr := w.lastError
+	sw := w.serialWriter
 	remainSec := 0
 	if state == model.DiskStateWaitingReconnect {
 		if w.reconnectUnlimited {
@@ -539,6 +593,20 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		}
 	}
 	w.mu.Unlock()
+
+	var bufUsed, bufCap int64
+	serialActive := false
+	if sw != nil {
+		bufUsed, bufCap = sw.BufferStats()
+		serialActive = bufUsed > 0
+		if !serialActive {
+			if w.run != nil && w.run.mgr != nil && w.run.mgr.runtimeCfg != nil {
+				serialActive = w.shouldUseSerialWrite(w.run.mgr.runtimeCfg.Get().DownloadTuning)
+			} else {
+				serialActive = true
+			}
+		}
+	}
 
 	var speedMBps float64
 	if state == model.DiskStateOnline {
@@ -558,6 +626,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		DiskUUID:           w.diskUUID,
 		Label:              w.label,
 		MountPoint:         mp,
+		MediaType:          mt,
 		RuntimeState:       state,
 		SpeedMBps:          speedMBps,
 		FreeBytes:          freeBytes,
@@ -566,6 +635,9 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		AssignedItems:      w.assignedItems.Load(),
 		CompletedItems:     w.completedItems.Load(),
 		ActiveFiles:        int(w.activeFiles.Load()),
+		SerialWriteActive:  serialActive,
+		BufferUsedBytes:    bufUsed,
+		BufferCapBytes:     bufCap,
 		ReconnectRemainSec: remainSec,
 		LastError:          lastErr,
 	}
@@ -598,6 +670,7 @@ func (w *DiskWorker) Run(ctx context.Context) {
 		}
 		onlineCtx = nil
 		itemWG.Wait()
+		w.stopSerialWriter()
 	}
 	defer cancelOnlineAndWait()
 
@@ -762,6 +835,8 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	getTuning := func() model.DownloadTuningConfig {
 		return w.run.mgr.runtimeCfg.Get().DownloadTuning
 	}
+	curTuning := getTuning()
+	serialWriter := w.acquireSerialWriter(curTuning)
 	res, txErr := TransferEpisodeAtomic(epCtx, item, EpisodeTransferOptions{
 		MinioClient:  rawMinio,
 		RunID:        w.run.runID,
@@ -769,10 +844,11 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 		DataRoot:     dr,
 		ReserveBytes: reserveBytes,
 		ExpectedDev:  devID,
-		Tuning:       getTuning(),
+		Tuning:       curTuning,
 		GetTuning:    getTuning,
 		LargeFileSem: w.largeFileSem,
 		SmallFileSem: w.smallFileSem,
+		SerialWriter: serialWriter,
 		OnBytes: func(delta int64) {
 			if delta > 0 {
 				w.transferBytes.Add(delta)
@@ -959,6 +1035,7 @@ func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	w.mountPoint = newMount
 	w.dataRoot = newDataRoot
 	w.expectedDevID = newDevID
+	w.mediaType = disk.DetectMediaType(newMount)
 	w.state = model.DiskStateOnline
 	w.lastError = ""
 	// 将刚才中断的 inFlight 项放回队列头部优先续写，保住任务同盘亲和性

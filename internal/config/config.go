@@ -54,6 +54,9 @@ func DefaultConfig() AppConfig {
 			MultiRangeParts:           4,
 			WriteBufferBytes:          8 * 1024 * 1024,
 			MaxRetries:                5,
+			SerialWriteMode:           model.SerialWriteModeAuto,
+			DiskMemBufferMB:           1024,
+			SerialFlushChunkMB:        32,
 		},
 	}
 }
@@ -144,5 +147,28 @@ func NormalizeTuningConfig(t *model.DownloadTuningConfig) {
 	}
 	if t.MaxRetries < 0 {
 		t.MaxRetries = def.MaxRetries
+	}
+	mode := strings.ToLower(strings.TrimSpace(t.SerialWriteMode))
+	switch mode {
+	case model.SerialWriteModeAuto, model.SerialWriteModeOn, model.SerialWriteModeOff:
+		t.SerialWriteMode = mode
+	default:
+		t.SerialWriteMode = def.SerialWriteMode
+	}
+	if t.DiskMemBufferMB <= 0 {
+		t.DiskMemBufferMB = def.DiskMemBufferMB
+	} else if t.DiskMemBufferMB < 128 {
+		t.DiskMemBufferMB = 128
+	} else if t.DiskMemBufferMB > 4096 {
+		t.DiskMemBufferMB = 4096
+	}
+	if t.SerialFlushChunkMB <= 0 {
+		t.SerialFlushChunkMB = def.SerialFlushChunkMB
+	} else if t.SerialFlushChunkMB <= 16 {
+		t.SerialFlushChunkMB = 16
+	} else if t.SerialFlushChunkMB <= 32 {
+		t.SerialFlushChunkMB = 32
+	} else {
+		t.SerialFlushChunkMB = 64
 	}
 }

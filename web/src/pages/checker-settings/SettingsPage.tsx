@@ -9,6 +9,7 @@ import {
   Input,
   InputNumber,
   Row,
+  Select,
   Space,
   Switch,
   Tag,
@@ -22,7 +23,12 @@ import {
   updateDownloadTuning,
   updateSettings,
 } from '../../api/settingsApi';
-import type { ConnectionTestResult, DownloadTuningConfig, MinioTestResult } from '../../types/settings';
+import type {
+  ConnectionTestResult,
+  DownloadTuningConfig,
+  MinioTestResult,
+  SerialWriteMode,
+} from '../../types/settings';
 
 interface SettingsFormValues {
   pg_host: string;
@@ -49,6 +55,9 @@ interface SettingsFormValues {
   multi_range_parts: number;
   write_buffer_mb: number;
   max_retries: number;
+  serial_write_mode: SerialWriteMode;
+  disk_mem_buffer_mb: number;
+  serial_flush_chunk_mb: number;
 }
 
 const GB = 1024 * 1024 * 1024;
@@ -92,6 +101,9 @@ export const SettingsPage: React.FC = () => {
         multi_range_parts: s.download_tuning.multi_range_parts,
         write_buffer_mb: Math.max(1, Math.round(s.download_tuning.write_buffer_bytes / MB)),
         max_retries: s.download_tuning.max_retries,
+        serial_write_mode: s.download_tuning.serial_write_mode || 'auto',
+        disk_mem_buffer_mb: s.download_tuning.disk_mem_buffer_mb || 1024,
+        serial_flush_chunk_mb: s.download_tuning.serial_flush_chunk_mb || 32,
       });
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载系统设置失败');
@@ -159,6 +171,9 @@ export const SettingsPage: React.FC = () => {
     multi_range_parts: v.multi_range_parts ?? 4,
     write_buffer_bytes: Math.round((v.write_buffer_mb ?? 8) * MB),
     max_retries: v.max_retries ?? 5,
+    serial_write_mode: v.serial_write_mode ?? 'auto',
+    disk_mem_buffer_mb: v.disk_mem_buffer_mb ?? 1024,
+    serial_flush_chunk_mb: v.serial_flush_chunk_mb ?? 32,
   });
 
   const handleSaveTuningOnly = async () => {
@@ -175,6 +190,9 @@ export const SettingsPage: React.FC = () => {
       'multi_range_parts',
       'write_buffer_mb',
       'max_retries',
+      'serial_write_mode',
+      'disk_mem_buffer_mb',
+      'serial_flush_chunk_mb',
     ]);
     const v = form.getFieldsValue(true) as SettingsFormValues;
     setSavingTuning(true);
@@ -516,6 +534,63 @@ export const SettingsPage: React.FC = () => {
                 extra="单个超大文件的并发 Range 分段数；机械盘源若短测建议不超过 2。"
               >
                 <InputNumber min={2} max={8} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Divider style={{ margin: '6px 0 12px' }} />
+          <Row gutter={12}>
+            <Col xs={24} md={8}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>大内存缓冲 + 单盘串行顺序写</span>
+                    <Tag color="blue">下个 Episode 生效</Tag>
+                  </Space>
+                }
+                name="serial_write_mode"
+                extra="多连接并发吃满 MinIO 读带宽 + 固定 4MB Slab 有界缓冲 + 单盘单协程大块顺序写盘，消灭机械盘磁头随机寻道。"
+              >
+                <Select
+                  options={[
+                    { label: 'auto（自动：机械盘 HDD 开启，SSD 直写）', value: 'auto' },
+                    { label: 'on（强制对所有目标盘开启）', value: 'on' },
+                    { label: 'off（关闭，全部常规直写）', value: 'off' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>单盘有界缓冲配额 (MB)</span>
+                    <Tag>新批次/重连生效</Tag>
+                  </Space>
+                }
+                name="disk_mem_buffer_mb"
+                extra="每块目标盘最大内存缓冲上限（128~4096 MB，默认 1024 MB），后端自动钳制在宿主机总内存 40% 安全线内。"
+              >
+                <InputNumber min={128} max={4096} step={128} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={8}>
+              <Form.Item
+                label={
+                  <Space size={4}>
+                    <span>串行突发写块大小 (MB)</span>
+                    <Tag color="blue">下个文件生效</Tag>
+                  </Space>
+                }
+                name="serial_flush_chunk_mb"
+                extra="超大文件单次连续顺写提交粒度（默认 32 MB；大内存写机械盘可选 64 MB 进一步压缩寻道占比）。"
+              >
+                <Select
+                  options={[
+                    { label: '16 MB（小内存/保守）', value: 16 },
+                    { label: '32 MB（推荐平衡）', value: 32 },
+                    { label: '64 MB（大内存极速顺写）', value: 64 },
+                  ]}
+                />
               </Form.Item>
             </Col>
           </Row>

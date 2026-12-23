@@ -8,6 +8,8 @@ export interface DiskTelemetry {
   label: string;
   /** 挂载点 */
   mount_point: string;
+  /** 磁盘介质类型（SSD/HDD） */
+  media_type?: string;
   /** 运行状态枚举 */
   runtime_state: string;
   /** 瞬时写入速率（MB/s） */
@@ -24,6 +26,12 @@ export interface DiskTelemetry {
   completed_items: number;
   /** 当前活跃并发写文件数 */
   active_files: number;
+  /** 是否启用单盘大内存缓冲串行顺序写 */
+  serial_write_active?: boolean;
+  /** 当前内存缓冲占用字节 */
+  buffer_used_bytes?: number;
+  /** 当前内存缓冲配额上限字节 */
+  buffer_cap_bytes?: number;
   /** WAITING_RECONNECT 剩余等待秒数（-1 无限等待） */
   reconnect_remain_sec: number;
   /** 最近错误 */

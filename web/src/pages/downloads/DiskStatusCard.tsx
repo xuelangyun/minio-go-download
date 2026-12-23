@@ -45,6 +45,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
 
   const label = live?.label ?? fallbackDisk.label;
   const mountPoint = live?.mount_point ?? fallbackDisk.mount_point;
+  const mediaType = live?.media_type ?? '';
   const state = live?.runtime_state ?? fallbackDisk.runtime_state;
   const speed = live?.speed_mbps ?? 0;
   const assigned = live?.assigned_items ?? fallbackDisk.assigned_items;
@@ -53,6 +54,11 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
   const freeBytes = live?.free_bytes ?? 0;
   const reserveBytes = live?.reserve_bytes ?? 0;
   const activeFiles = live?.active_files ?? 0;
+  const serialWriteActive = Boolean(live?.serial_write_active);
+  const bufferUsedBytes = live?.buffer_used_bytes ?? 0;
+  const bufferCapBytes = live?.buffer_cap_bytes ?? 0;
+  const bufferPct =
+    bufferCapBytes > 0 ? Math.min(100, Math.round((bufferUsedBytes / bufferCapBytes) * 100)) : 0;
   const remainSec = live?.reconnect_remain_sec ?? 0;
   const lastError = live?.last_error ?? '';
 
@@ -79,9 +85,19 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
     <Card
       size="small"
       title={
-        <Space size={6}>
+        <Space size={6} wrap>
           <span>{label}</span>
-          <Tag>{mountPoint}</Tag>
+          {mediaType === 'HDD' ? (
+            <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag>
+          ) : mediaType === 'SSD' ? (
+            <Tag color="cyan" style={{ marginInlineEnd: 0 }}>SSD</Tag>
+          ) : null}
+          {serialWriteActive ? (
+            <Tooltip title="已启用大内存有界缓冲 + 单盘串行顺序写，减少机械盘随机寻道">
+              <Tag color="purple" style={{ marginInlineEnd: 0 }}>串行缓冲</Tag>
+            </Tooltip>
+          ) : null}
+          <Tag style={{ marginInlineEnd: 0 }}>{mountPoint}</Tag>
         </Space>
       }
       extra={
@@ -152,6 +168,28 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = ({
             已写：<BytesText bytes={writtenBytes} />
           </span>
         </div>
+
+        {serialWriteActive && bufferCapBytes > 0 ? (
+          <div style={{ marginTop: 2 }}>
+            <div
+              style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}
+              className="tabular-nums"
+            >
+              <span>
+                内存缓冲水位：<BytesText bytes={bufferUsedBytes} /> / <BytesText bytes={bufferCapBytes} /> ({bufferPct}%)
+              </span>
+              <span>
+                {bufferPct >= 85 ? '盘写满载' : bufferPct <= 20 && activeFiles > 0 ? '上游拉取偏慢' : '缓冲平衡'}
+              </span>
+            </div>
+            <Progress
+              percent={bufferPct}
+              size="small"
+              showInfo={false}
+              strokeColor={bufferPct >= 85 ? '#722ed1' : '#1677ff'}
+            />
+          </div>
+        ) : null}
 
         {freeBytes > 0 ? (
           <div style={{ fontSize: 12, color: lowFreeWarn ? '#fa8c16' : 'var(--text-secondary)' }} className="tabular-nums">

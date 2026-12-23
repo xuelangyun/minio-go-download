@@ -78,6 +78,7 @@ type activeRun struct {
 	skippedEmptyItems atomic.Int64
 	failedItems       atomic.Int64
 	downloadedBytes   atomic.Int64
+	workerCount       atomic.Int32
 }
 
 func (ar *activeRun) unassignedTotalLocked() int64 {
@@ -588,6 +589,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		ar.workers[d.DiskUUID] = w
 		ar.workerOrder = append(ar.workerOrder, d.DiskUUID)
 	}
+	ar.workerCount.Store(int32(len(ar.workerOrder)))
 
 	// 处理归属到未知盘 UUID 的孤儿待执行项
 	for du, cnt := range pendingByDisk {
@@ -725,6 +727,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 		w := NewDiskWorker(ar, newDisk, rv.ReserveBytes, rv.MaxConcurrency, nil)
 		ar.workers[rv.DiskUUID] = w
 		ar.workerOrder = append(ar.workerOrder, rv.DiskUUID)
+		ar.workerCount.Store(int32(len(ar.workerOrder)))
 		newlyAdded = append(newlyAdded, w)
 	}
 

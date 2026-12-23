@@ -30,6 +30,9 @@ export interface MinioConnectionConfig {
   region: string;
 }
 
+/** 单盘串行顺序写模式：auto(机械盘自动启用) / on(强制开启) / off(关闭直写) */
+export type SerialWriteMode = 'auto' | 'on' | 'off';
+
 /** 全局下载吞吐与容错调优参数 */
 export interface DownloadTuningConfig {
   /** 默认单盘安全预留空间（字节） */
@@ -56,6 +59,12 @@ export interface DownloadTuningConfig {
   write_buffer_bytes: number;
   /** 网络抖动单文件最大重试次数 */
   max_retries: number;
+  /** 单盘串行顺序写模式（auto/on/off） */
+  serial_write_mode: SerialWriteMode;
+  /** 单盘大内存有界缓冲配额上限（MB，128~4096） */
+  disk_mem_buffer_mb: number;
+  /** 串行写超大文件单次突发提交块大小（MB，16/32/64） */
+  serial_flush_chunk_mb: number;
 }
 
 /** 运行时配置脱敏视图 */

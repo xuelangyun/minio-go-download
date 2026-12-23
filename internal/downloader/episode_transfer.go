@@ -46,6 +46,7 @@ type EpisodeTransferOptions struct {
 	GetTuning    func() model.DownloadTuningConfig // 实时读取最新热更新调优参数（非空时优先）
 	LargeFileSem *dynamicSemaphore                 // 单盘大文件并发流信号量（动态可调）
 	SmallFileSem *dynamicSemaphore                 // 单盘小文件独立并发槽位（动态可调，不抢占大文件流）
+	SerialWriter *SerialDiskWriter                 // 可选单盘串行顺序写引擎（非空时走大内存有界缓冲 + 单协程顺写）
 	OnBytes      func(delta int64)                 // 热路径字节原子增量回调
 	OnFileActive func(delta int32)                 // 活跃并发写文件数原子回调
 	dirCache     *sync.Map                         // 单条 Episode 内已创建父目录缓存，减少小文件重复 MkdirAll
@@ -334,7 +335,10 @@ func downloadSingleFileWithRetry(
 
 		var written int64
 		var err error
-		if curTuning.EnableMultiRange &&
+		if opts.SerialWriter != nil {
+			// 单盘大内存有界缓冲 + 串行顺序写模式：多连接从 MinIO 并发拉取，由单盘独占写协程按大块顺序落盘
+			written, err = downloadStreamSerialBuffered(ctx, attemptOpts, bucket, key, expectedSize, etag, dstFile)
+		} else if curTuning.EnableMultiRange &&
 			expectedSize >= curTuning.MultiRangeThresholdBytes &&
 			curTuning.MultiRangeParts > 1 &&
 			!isSinglePartMD5ETag(etag) {
@@ -362,6 +366,31 @@ func downloadSingleFileWithRetry(
 		}
 	}
 	return 0, lastErr
+}
+
+// downloadStreamSerialBuffered 通过单盘有界内存缓冲池与独占串行写协程拉取并顺序落盘单个文件。
+func downloadStreamSerialBuffered(
+	ctx context.Context,
+	opts EpisodeTransferOptions,
+	bucket, key string,
+	expectedSize int64,
+	etag string,
+	dstFile string,
+) (int64, error) {
+	obj, err := opts.MinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("请求 MinIO 对象失败(%s): %w", key, err)
+	}
+	defer obj.Close()
+
+	activeLargeConc := 4
+	if opts.LargeFileSem != nil && opts.LargeFileSem.Limit() > 0 {
+		activeLargeConc = opts.LargeFileSem.Limit()
+	}
+	return opts.SerialWriter.WriteFromReader(
+		ctx, obj, key, expectedSize, etag, dstFile, opts.dirCache,
+		opts.OnBytes, opts.effectiveTuning(), activeLargeConc,
+	)
 }
 
 // downloadStreamSequential 单流顺序写（写缓冲池 + Linux 异步滑窗回写/页缓存释放 + io.TeeReader 零回读校验）。
