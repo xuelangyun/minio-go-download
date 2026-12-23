@@ -17,10 +17,12 @@ import (
 	"minio-downloader/internal/model"
 )
 
-// DiskSpaceStat 磁盘容量统计结果。
+// DiskSpaceStat 磁盘容量与 inode 统计结果。
 type DiskSpaceStat struct {
-	TotalBytes int64 // 总字节数
-	FreeBytes  int64 // 当前用户可用字节数
+	TotalBytes  int64  // 总字节数
+	FreeBytes   int64  // 当前用户可用字节数
+	TotalInodes uint64 // 文件系统总 inode 数（Windows 为 0）
+	FreeInodes  uint64 // 文件系统可用 inode 数（Windows 为 0）
 }
 
 // DetectOSVolumes 枚举 Windows 当前全部有效逻辑盘符并标注系统盘保护状态。

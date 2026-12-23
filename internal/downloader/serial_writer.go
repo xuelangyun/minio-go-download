@@ -801,7 +801,7 @@ func (sw *SerialDiskWriter) WriteFromReader(
 			return 0, fmt.Errorf("文件字节数校验失败(%s): 期望 0，实际大于 0", key)
 		}
 		if rErr != nil && !errors.Is(rErr, io.EOF) {
-			return 0, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, rErr)
+			return 0, wrapRemoteReadError("读取 MinIO 流失败", key, rErr)
 		}
 		if checkMD5 {
 			gotHex := hex.EncodeToString(hasher.Sum(nil))
@@ -887,7 +887,7 @@ func (sw *SerialDiskWriter) writeSmallWholeFile(
 	buf := make([]byte, expectedSize)
 	n, rErr := readFullOrEOF(ctx, srcReader, buf)
 	if rErr != nil {
-		return 0, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, rErr)
+		return 0, wrapRemoteReadError("读取 MinIO 流失败", key, rErr)
 	}
 	if int64(n) != expectedSize {
 		return 0, fmt.Errorf("文件字节数校验失败(%s): 期望 %d，实际 %d", key, expectedSize, n)
@@ -897,7 +897,7 @@ func (sw *SerialDiskWriter) writeSmallWholeFile(
 	if en, eErr := srcReader.Read(extra[:]); en > 0 {
 		return 0, fmt.Errorf("文件字节数校验失败(%s): 期望 %d，实际超过期望", key, expectedSize)
 	} else if eErr != nil && !errors.Is(eErr, io.EOF) {
-		return 0, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, eErr)
+		return 0, wrapRemoteReadError("读取 MinIO 流失败", key, eErr)
 	}
 	if checkMD5 {
 		gotHex := hex.EncodeToString(hasher.(interface{ Sum([]byte) []byte }).Sum(nil))
@@ -992,7 +992,7 @@ func (sw *SerialDiskWriter) writeMediumWholeFile(
 		}
 		n, rErr := readFullOrEOF(ctx, srcReader, slab[:target])
 		if rErr != nil {
-			return 0, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, rErr)
+			return 0, wrapRemoteReadError("读取 MinIO 流失败", key, rErr)
 		}
 		if n == 0 {
 			// 提前遇 EOF，归还刚申请的空 Slab
@@ -1014,7 +1014,7 @@ func (sw *SerialDiskWriter) writeMediumWholeFile(
 	if en, eErr := srcReader.Read(extra[:]); en > 0 {
 		return 0, fmt.Errorf("文件字节数校验失败(%s): 期望 %d，实际超过期望", key, expectedSize)
 	} else if eErr != nil && !errors.Is(eErr, io.EOF) {
-		return 0, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, eErr)
+		return 0, wrapRemoteReadError("读取 MinIO 流失败", key, eErr)
 	}
 	if checkMD5 {
 		gotHex := hex.EncodeToString(hasher.(interface{ Sum([]byte) []byte }).Sum(nil))
@@ -1218,7 +1218,7 @@ func (sw *SerialDiskWriter) writeStreamingLargeFile(
 		}
 
 		if rErr != nil {
-			return totalRead, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, rErr)
+			return totalRead, wrapRemoteReadError("读取 MinIO 流失败", key, rErr)
 		}
 		if n < slabSize {
 			eofReached = true

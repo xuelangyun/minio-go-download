@@ -14,10 +14,12 @@ import (
 	"minio-downloader/internal/model"
 )
 
-// DiskSpaceStat 磁盘容量统计结果。
+// DiskSpaceStat 磁盘容量与 inode 统计结果。
 type DiskSpaceStat struct {
-	TotalBytes int64 // 总字节数
-	FreeBytes  int64 // 当前用户可用字节数
+	TotalBytes  int64  // 总字节数
+	FreeBytes   int64  // 当前用户可用字节数
+	TotalInodes uint64 // 文件系统总 inode 数（Linux 可用）
+	FreeInodes  uint64 // 文件系统可用 inode 数（Linux 可用）
 }
 
 var linuxPseudoFS = map[string]struct{}{
@@ -105,7 +107,7 @@ func DetectOSVolumes() ([]model.DetectedVolume, error) {
 	return out, scanner.Err()
 }
 
-// GetDiskSpace 调用 unix.Statfs 获取容量与可用字节数。
+// GetDiskSpace 调用 unix.Statfs 获取容量、可用字节数与 inode 统计。
 func GetDiskSpace(path string) (DiskSpaceStat, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(path, &st); err != nil {
@@ -113,8 +115,10 @@ func GetDiskSpace(path string) (DiskSpaceStat, error) {
 	}
 	bsize := uint64(st.Bsize)
 	return DiskSpaceStat{
-		TotalBytes: int64(st.Blocks * bsize),
-		FreeBytes:  int64(st.Bavail * bsize),
+		TotalBytes:  int64(st.Blocks * bsize),
+		FreeBytes:   int64(st.Bavail * bsize),
+		TotalInodes: st.Files,
+		FreeInodes:  st.Ffree,
 	}, nil
 }
 

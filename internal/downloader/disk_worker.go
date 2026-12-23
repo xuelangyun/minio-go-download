@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -47,6 +48,8 @@ type DiskWorker struct {
 	inFlight              map[int64]model.DownloadRunItemView
 	queuedIDs             map[int64]struct{}
 	taskGroupSet          map[string]struct{}
+	spaceWaiters          int
+	inFlightCh            chan struct{}
 	dbCursorID            int64
 	dbRemainingCount      int64
 	dbExhausted           bool
@@ -117,6 +120,7 @@ func NewDiskWorker(
 		inFlight:      make(map[int64]model.DownloadRunItemView),
 		queuedIDs:     make(map[int64]struct{}, len(initialItems)),
 		taskGroupSet:  make(map[string]struct{}),
+		inFlightCh:    make(chan struct{}),
 		dbExhausted:   true,
 		notifyCh:      make(chan struct{}, 1),
 		forceFailCh:   make(chan struct{}, 1),
@@ -824,6 +828,58 @@ func (w *DiskWorker) popNextItemIfOnline() (model.DownloadRunItemView, bool) {
 	return it, true
 }
 
+// broadcastInFlightChangeLocked 在持有 w.mu 时广播在途 Episode 集合变化，唤醒等待并发空间复核的协程。
+func (w *DiskWorker) broadcastInFlightChangeLocked() {
+	if w.inFlightCh != nil {
+		close(w.inFlightCh)
+	}
+	w.inFlightCh = make(chan struct{})
+}
+
+// waitForOtherInFlightForSpaceRecheck 当单条 Episode 预检遇 ErrInsufficientSpace 且同盘仍有其他活跃写入中的 Episode 时，
+// 等待至少一条其他在途 Episode 完成（释放 .staging / 重跑旧目录）后再复检，避免并发 fallocate 瞬时占位误杀整盘为 FULL。
+// 若不存在其他活跃在途 Episode（避免多条空间不足项互相死等），立即返回 false。
+func (w *DiskWorker) waitForOtherInFlightForSpaceRecheck(ctx context.Context, selfID int64, maxWait time.Duration) bool {
+	if maxWait <= 0 {
+		maxWait = 10 * time.Second
+	}
+	w.mu.Lock()
+	activeOthers := len(w.inFlight) - 1 - w.spaceWaiters
+	if _, selfIn := w.inFlight[selfID]; !selfIn {
+		activeOthers = len(w.inFlight) - w.spaceWaiters
+	}
+	if activeOthers <= 0 {
+		w.mu.Unlock()
+		return false
+	}
+	w.spaceWaiters++
+	ch := w.inFlightCh
+	if ch == nil {
+		ch = make(chan struct{})
+		w.inFlightCh = ch
+	}
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		if w.spaceWaiters > 0 {
+			w.spaceWaiters--
+		}
+		w.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.DownloadRunItemView) {
 	rawMinio, err := w.run.mgr.minioClient.Raw()
 	if err != nil {
@@ -846,36 +902,48 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	getTuning := func() model.DownloadTuningConfig {
 		return w.run.mgr.runtimeCfg.Get().DownloadTuning
 	}
-	curTuning := getTuning()
-	serialWriter := w.acquireSerialWriter(curTuning)
-	res, txErr := TransferEpisodeAtomic(epCtx, item, EpisodeTransferOptions{
-		MinioClient:  rawMinio,
-		RunID:        w.run.runID,
-		MountPoint:   mp,
-		DataRoot:     dr,
-		ReserveBytes: reserveBytes,
-		ExpectedDev:  devID,
-		Tuning:       curTuning,
-		GetTuning:    getTuning,
-		LargeFileSem: w.largeFileSem,
-		SmallFileSem: w.smallFileSem,
-		SerialWriter: serialWriter,
-		OnBytes: func(delta int64) {
-			if delta > 0 {
-				w.transferBytes.Add(delta)
+	var res EpisodeTransferResult
+	var txErr error
+	for spaceAttempt := 0; spaceAttempt < 2; spaceAttempt++ {
+		curTuning := getTuning()
+		serialWriter := w.acquireSerialWriter(curTuning)
+		res, txErr = TransferEpisodeAtomic(epCtx, item, EpisodeTransferOptions{
+			MinioClient:  rawMinio,
+			RunID:        w.run.runID,
+			MountPoint:   mp,
+			DataRoot:     dr,
+			ReserveBytes: reserveBytes,
+			ExpectedDev:  devID,
+			Tuning:       curTuning,
+			GetTuning:    getTuning,
+			LargeFileSem: w.largeFileSem,
+			SmallFileSem: w.smallFileSem,
+			SerialWriter: serialWriter,
+			OnBytes: func(delta int64) {
+				if delta > 0 {
+					w.transferBytes.Add(delta)
+				}
+				addClampedAtomic(&w.writtenBytes, delta)
+				addClampedAtomic(&w.run.downloadedBytes, delta)
+			},
+			OnFileActive: func(delta int32) {
+				w.activeFiles.Add(delta)
+			},
+		})
+		if txErr != nil && spaceAttempt == 0 && errors.Is(txErr, ErrInsufficientSpace) && epCtx.Err() == nil {
+			// 并发预检二次复核：若同盘仍有其他在途写入，等待至少一条落盘释放临时空间后再复检一次，防止瞬时占位误报 FULL
+			if w.waitForOtherInFlightForSpaceRecheck(epCtx, item.ID, 10*time.Second) && epCtx.Err() == nil {
+				continue
 			}
-			addClampedAtomic(&w.writtenBytes, delta)
-			addClampedAtomic(&w.run.downloadedBytes, delta)
-		},
-		OnFileActive: func(delta int32) {
-			w.activeFiles.Add(delta)
-		},
-	})
+		}
+		break
+	}
 
 	if txErr == nil {
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
 		delete(w.queuedIDs, item.ID)
+		w.broadcastInFlightChangeLocked()
 		w.mu.Unlock()
 
 		status := model.ItemStatusCompleted
@@ -910,6 +978,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
 		delete(w.queuedIDs, item.ID)
+		w.broadcastInFlightChangeLocked()
 		w.mu.Unlock()
 		_ = w.run.mgr.store.UpdateDownloadRunItemStatus(
 			context.Background(), item.ID, model.ItemStatusPending, w.diskUUID, item.LocalRelPath,
@@ -928,7 +997,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 
 	switch fault {
 	case FaultDiskFull:
-		w.triggerDiskFault(FaultDiskFull, txErr.Error())
+		w.triggerDiskFault(FaultDiskFull, FormatDiskFullDiagnostic(mp, reserveBytes, txErr))
 	case FaultDiskOffline:
 		w.triggerDiskFault(FaultDiskOffline, txErr.Error())
 	default:
@@ -989,6 +1058,7 @@ func (w *DiskWorker) finishItemFailed(ctx context.Context, item model.DownloadRu
 	w.mu.Lock()
 	delete(w.inFlight, item.ID)
 	delete(w.queuedIDs, item.ID)
+	w.broadcastInFlightChangeLocked()
 	w.mu.Unlock()
 
 	w.run.failedItems.Add(1)

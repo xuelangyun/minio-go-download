@@ -88,7 +88,7 @@ func TransferEpisodeAtomic(
 	for obj := range objCh {
 		if obj.Err != nil {
 			listCancel()
-			return EpisodeTransferResult{}, fmt.Errorf("列举 MinIO 前缀失败(%s/%s): %w", item.Bucket, item.MinioPrefix, obj.Err)
+			return EpisodeTransferResult{}, wrapRemoteReadError("列举 MinIO 前缀失败", item.Bucket+"/"+item.MinioPrefix, obj.Err)
 		}
 		if strings.HasSuffix(obj.Key, "/") {
 			continue
@@ -379,7 +379,7 @@ func downloadStreamSerialBuffered(
 ) (int64, error) {
 	obj, err := opts.MinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return 0, fmt.Errorf("请求 MinIO 对象失败(%s): %w", key, err)
+		return 0, wrapRemoteReadError("请求 MinIO 对象失败", key, err)
 	}
 	defer obj.Close()
 
@@ -408,7 +408,7 @@ func downloadStreamSequential(
 
 	obj, err := opts.MinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return 0, fmt.Errorf("请求 MinIO 对象失败(%s): %w", key, err)
+		return 0, wrapRemoteReadError("请求 MinIO 对象失败", key, err)
 	}
 	defer obj.Close()
 
@@ -457,7 +457,7 @@ func downloadStreamSequential(
 				break
 			}
 			_ = f.Close()
-			return written, fmt.Errorf("读取 MinIO 流失败(%s): %w", key, rErr)
+			return written, wrapRemoteReadError("读取 MinIO 流失败", key, rErr)
 		}
 	}
 
@@ -550,7 +550,7 @@ func downloadMultiRangeFile(
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
-					firstErr = err
+					firstErr = wrapRemoteReadError("请求 MinIO 分段对象失败", key, err)
 					cancel()
 				}
 				errMu.Unlock()
@@ -588,7 +588,7 @@ func downloadMultiRangeFile(
 					}
 					errMu.Lock()
 					if firstErr == nil {
-						firstErr = rErr
+						firstErr = wrapRemoteReadError("读取 MinIO 分段流失败", key, rErr)
 						cancel()
 					}
 					errMu.Unlock()

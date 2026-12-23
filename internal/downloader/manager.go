@@ -617,7 +617,21 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		return nil
 	}
 	m.activeRuns[runID] = ar
+	activeIDs := make(map[string]struct{}, len(m.activeRuns))
+	for id := range m.activeRuns {
+		activeIDs[id] = struct{}{}
+	}
 	m.mu.Unlock()
+
+	// 批次启动前自动清理各在线盘 .staging 下非当前活跃批次的历史孤儿暂存目录，防止旧残片占用空间导致误报 FULL
+	for _, du := range ar.workerOrder {
+		if w := ar.workers[du]; w != nil {
+			st, _, dr, _ := w.StateSnapshot()
+			if st == model.DiskStateOnline && dr != "" {
+				_, _ = cleanupOrphanStagingDirs(dr, activeIDs)
+			}
+		}
+	}
 
 	if unassignedDBCount > 0 {
 		if allowAutoAttach {
