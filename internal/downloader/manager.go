@@ -549,10 +549,15 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 			reserve = rv.ReserveBytes
 			conc = rv.MaxConcurrency
 			if rv.Online && rv.Enabled {
+				prevMount, prevRoot, prevState := d.MountPoint, d.DataRoot, d.RuntimeState
 				d.MountPoint = rv.MountPoint
 				d.DataRoot = rv.DataRoot
 				if d.RuntimeState != model.DiskStatePaused {
 					d.RuntimeState = model.DiskStateOnline
+				}
+				// 暂停期间发生盘符/挂载点漂移或离线盘重新上线时，立即将最新路径与状态回写 DB，保证前端与重启一致
+				if d.MountPoint != prevMount || d.DataRoot != prevRoot || d.RuntimeState != prevState {
+					_ = m.store.UpdateDownloadRunDiskState(ctx, runID, d.DiskUUID, d.MountPoint, d.DataRoot, d.RuntimeState)
 				}
 				online = true
 			} else {
@@ -714,8 +719,9 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 		ar.mu.Unlock()
 		return nil
 	}
-	// 1. 尝试恢复已有离线盘或绑定新插在线盘
+	// 1. 收集需同步恢复的离线/掉盘 worker，以及绑定新插在线盘
 	var newlyAdded []*DiskWorker
+	var toReconnect []*DiskWorker
 	for _, rv := range regViews {
 		if !rv.Enabled || !rv.Online {
 			continue
@@ -723,7 +729,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 		if w, exists := ar.workers[rv.DiskUUID]; exists {
 			st, _, _, _ := w.StateSnapshot()
 			if st != model.DiskStateOnline && st != model.DiskStatePaused {
-				w.TriggerRetryOnline()
+				toReconnect = append(toReconnect, w)
 			}
 			continue
 		}
@@ -752,6 +758,10 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 	ar.unassignedDBCount = 0
 	ar.mu.Unlock()
 
+	// 先同步唤醒已重插上线的原盘，确保后续 reassignItemsFromDisk 立刻将其识别为 ONLINE 参与分盘
+	for _, w := range toReconnect {
+		_ = w.ReconnectNow(ctx)
+	}
 	for _, w := range newlyAdded {
 		ar.startWorker(w)
 	}
@@ -822,6 +832,24 @@ func (ar *activeRun) stopWorkers() {
 		ar.cancelFunc()
 	}
 	ar.wg.Wait()
+	// 所有在途下载协程收拢后，为存在新完成项的在线/满盘/暂停盘统一原子导出随盘交付清单
+	ar.exportAllDiskCSVs(context.Background())
+}
+
+// exportAllDiskCSVs 为当前批次中所有存在增量完成记录的磁盘一次性原子导出 manifest_<run_id>.csv。
+func (ar *activeRun) exportAllDiskCSVs(ctx context.Context) {
+	ar.mu.Lock()
+	workers := make([]*DiskWorker, 0, len(ar.workerOrder))
+	for _, du := range ar.workerOrder {
+		if w, ok := ar.workers[du]; ok {
+			workers = append(workers, w)
+		}
+	}
+	ar.mu.Unlock()
+
+	for _, w := range workers {
+		_ = w.ExportManifestCSV(ctx, false)
+	}
 }
 
 // reassignItemsFromDisk 将掉线盘或满盘的未完成项按亲和性与剩余空间改派到其他健康盘；无盘可用时挂起 PAUSED_WAIT_DISK。
@@ -977,6 +1005,9 @@ func (ar *activeRun) checkCompletion(ctx context.Context) {
 	ar.status = finalStatus
 	cancel := ar.cancelFunc
 	ar.mu.Unlock()
+
+	// 批次结束收尾：确保所有含已完成条目的目标盘均已原子落盘最新随盘交付清单
+	ar.exportAllDiskCSVs(context.Background())
 
 	_ = ar.mgr.store.SyncDownloadRunStats(context.Background(), ar.runID, finalStatus, "", true)
 	ar.mgr.mu.Lock()

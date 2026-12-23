@@ -28,6 +28,7 @@ type DiskWorker struct {
 	label     string
 	priority  int
 	csvWriter *DiskCSVWriter
+	csvDirty  atomic.Bool
 
 	mu                    sync.Mutex
 	mediaType             string // 磁盘介质类型（SSD/HDD，Linux 通过 sysfs rotational 自动识别）
@@ -135,6 +136,9 @@ func NewDiskWorker(
 	w.ioMon = disk.NewIOMonitor()
 	w.assignedItems.Store(diskRec.AssignedItems)
 	w.completedItems.Store(diskRec.CompletedItems)
+	if diskRec.CompletedItems > 0 {
+		w.csvDirty.Store(true)
+	}
 
 	for _, it := range initialItems {
 		w.queue = append(w.queue, it)
@@ -310,7 +314,7 @@ func (w *DiskWorker) Pause() error {
 	}
 }
 
-// Resume 恢复已手动暂停的指定磁盘继续工作，立即唤醒事件循环拉取队列。
+// Resume 恢复已手动暂停的指定磁盘继续工作：恢复前先重新定位盘符/挂载点并刷新设备号（支持暂停期间安全拔插或盘符漂移）。
 func (w *DiskWorker) Resume() error {
 	w.mu.Lock()
 	switch w.state {
@@ -318,13 +322,49 @@ func (w *DiskWorker) Resume() error {
 		w.mu.Unlock()
 		return nil
 	case model.DiskStatePaused:
-		w.state = model.DiskStateOnline
-		w.lastError = ""
 		mp := w.mountPoint
 		dr := w.dataRoot
 		w.mu.Unlock()
 
-		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOnline)
+		// 暂停期间用户可能拔插过硬盘或发生盘符/设备号漂移：恢复前先重新定位并校验在线
+		if w.run != nil && w.run.mgr != nil && w.run.mgr.diskMgr != nil {
+			if newMount, newDataRoot, found := w.run.mgr.diskMgr.LocateDiskByUUID(context.Background(), w.diskUUID); found {
+				mp = newMount
+				dr = newDataRoot
+			} else if w.run.mgr.store != nil {
+				if _, regExists, _ := w.run.mgr.store.GetRegisteredDisk(context.Background(), w.diskUUID); regExists {
+					return fmt.Errorf("未检测到该磁盘在线（可能已拔出或未挂载），请重新插回后再点击恢复工作")
+				}
+			}
+		}
+		newDevID, _ := disk.GetMountDeviceID(mp)
+		newMedia := disk.DetectMediaType(mp)
+
+		// 清理该盘本批次可能残留的 .staging 残片，确保恢复续写无污染
+		if dr != "" && w.run != nil {
+			safeRun := disk.SanitizePathSegment(w.run.runID, 64)
+			_ = os.RemoveAll(disk.ToOSSafePath(filepath.Join(dr, ".staging", safeRun)))
+		}
+
+		w.mu.Lock()
+		if w.state != model.DiskStatePaused {
+			w.mu.Unlock()
+			return nil
+		}
+		w.mountPoint = mp
+		w.dataRoot = dr
+		w.expectedDevID = newDevID
+		w.mediaType = newMedia
+		w.state = model.DiskStateOnline
+		w.lastError = ""
+		w.mu.Unlock()
+
+		if w.csvWriter != nil && w.run != nil {
+			w.csvWriter.UpdateDataRoot(dr, w.run.runID)
+		}
+		if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+			_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOnline)
+		}
 		w.signalNotify()
 		return nil
 	default:
@@ -566,6 +606,37 @@ func (w *DiskWorker) refillQueueFromDB(ctx context.Context) {
 	}
 }
 
+// ExportManifestCSV 从 SQLite 分页读取本盘全部 COMPLETED 记录并一次性原子导出 manifest_<run_id>.csv。
+// 仅在有新完成项（csvDirty=true）或 force=true 且挂载健康时执行，避免运行中额外磁盘 I/O。
+func (w *DiskWorker) ExportManifestCSV(ctx context.Context, force bool) error {
+	if !force && !w.csvDirty.Load() {
+		return nil
+	}
+	if w.run == nil || w.run.mgr == nil || w.run.mgr.store == nil || w.csvWriter == nil {
+		return nil
+	}
+	w.mu.Lock()
+	state := w.state
+	mp := w.mountPoint
+	dr := w.dataRoot
+	devID := w.expectedDevID
+	w.mu.Unlock()
+
+	if dr == "" || state == model.DiskStateOffline || state == model.DiskStateWaitingReconnect {
+		return nil
+	}
+	if mp != "" {
+		if err := disk.CheckMountIntegrity(mp, devID); err != nil {
+			return err
+		}
+	}
+	if _, err := w.csvWriter.ExportAtomicFromStore(ctx, w.run.mgr.store, w.run.runID, w.diskUUID); err != nil {
+		return err
+	}
+	w.csvDirty.Store(false)
+	return nil
+}
+
 // StateSnapshot 返回当前单盘状态、挂载路径与错误。
 func (w *DiskWorker) StateSnapshot() (state, mountPoint, dataRoot, lastErr string) {
 	w.mu.Lock()
@@ -716,8 +787,9 @@ func (w *DiskWorker) Run(ctx context.Context) {
 
 			switch state {
 			case model.DiskStatePaused:
-				// 将暂停中断的在途项放回本盘队头（状态回写 PENDING），静默等待恢复指令
+				// 将暂停中断的在途项放回本盘队头（状态回写 PENDING），并导出当前已完成清单后静默等待恢复指令
 				w.restoreInFlightToQueue()
+				_ = w.ExportManifestCSV(context.Background(), false)
 				select {
 				case <-ctx.Done():
 					return
@@ -729,6 +801,10 @@ func (w *DiskWorker) Run(ctx context.Context) {
 				w.handleReconnectWait(ctx)
 				continue
 			case model.DiskStateOffline, model.DiskStateFull:
+				if state == model.DiskStateFull {
+					// 满盘（仍保留安全预留空间）时一次性从 SQLite 原子导出随盘交付清单
+					_ = w.ExportManifestCSV(context.Background(), false)
+				}
 				// 等待人工重插恢复或批次结束
 				select {
 				case <-ctx.Done():
@@ -760,6 +836,8 @@ func (w *DiskWorker) Run(ctx context.Context) {
 
 		if !w.hasQueuedItem() {
 			if !w.HasPendingWork() {
+				// 本盘队列已全部落盘完成：从 SQLite 一次性原子导出随盘交付清单（无增量变更时自动跳过）
+				_ = w.ExportManifestCSV(context.Background(), false)
 				w.run.checkCompletion(ctx)
 			}
 			select {
@@ -964,8 +1042,8 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 			res.FileCount, res.ActualBytes, item.RetryCount, item.ReassignCount, "",
 		)
 		if !res.SkippedEmpty {
-			// 写入随盘 UTF-8 BOM manifest_<run_id>.csv
-			_ = w.csvWriter.AppendCompleted(item, w.diskUUID)
+			// 仅标记清单有新完成项，待单盘完成、FULL 满盘或批次收尾时一次性原子导出，避免下载热路径产生额外根目录随机写
+			w.csvDirty.Store(true)
 		}
 		if !w.HasPendingWork() {
 			w.run.checkCompletion(runCtx)
@@ -1100,6 +1178,15 @@ func (w *DiskWorker) handleReconnectWait(ctx context.Context) {
 	}
 }
 
+// ReconnectNow 同步探测并尝试将非在线盘恢复至 ONLINE（用于换盘重分配前避免异步信号竞态）。
+func (w *DiskWorker) ReconnectNow(ctx context.Context) bool {
+	ok := w.tryReconnectOnce(ctx)
+	if ok {
+		w.signalNotify()
+	}
+	return ok
+}
+
 // tryReconnectOnce 每秒遍历 OS 挂载卷匹配 .minio_dl_disk.json UUID；恢复时清 .staging 并续写原盘。
 func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	newMount, newDataRoot, found := w.run.mgr.diskMgr.LocateDiskByUUID(ctx, w.diskUUID)
@@ -1129,6 +1216,10 @@ func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	w.queue = append(restored, w.queue...)
 	w.mu.Unlock()
 
+	if w.completedItems.Load() > 0 {
+		// 掉盘前可能尚未落盘随盘清单，重连后标记为脏以便后续收尾补齐导出
+		w.csvDirty.Store(true)
+	}
 	w.csvWriter.UpdateDataRoot(newDataRoot, w.run.runID)
 	_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, newMount, newDataRoot, model.DiskStateOnline)
 	for _, it := range restored {

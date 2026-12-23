@@ -1,10 +1,10 @@
 package downloader
 
 import (
+	"bufio"
+	"context"
 	"encoding/csv"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +14,11 @@ import (
 
 	"minio-downloader/internal/disk"
 	"minio-downloader/internal/model"
+)
+
+const (
+	csvExportPageSize    = 2000
+	csvExportBufSizeByte = 256 * 1024
 )
 
 var csvHeader = []string{
@@ -33,164 +38,200 @@ var csvHeader = []string{
 	"extra_meta_json",
 }
 
-// DiskCSVWriter 维护单块 SSD 根目录的随盘交付清单 manifest_<run_id>.csv（UTF-8 BOM + 去重增量写入）。
-type DiskCSVWriter struct {
-	mu       sync.Mutex
-	filePath string
-	seen     map[string]struct{}
-	initialized bool
+// completedItemsPager 抽象从 SQLite 按主键游标分页读取某盘已完成条目的能力。
+type completedItemsPager interface {
+	FetchDiskCompletedItemsPage(ctx context.Context, runID, diskUUID string, afterID int64, limit int) ([]model.DownloadRunItemView, error)
 }
 
-// NewDiskCSVWriter 创建指定盘的随盘清单写入器（支持断点续传自动加载已有记录去重）。
+// DiskCSVWriter 维护单块磁盘根目录的随盘交付清单 manifest_<run_id>.csv（UTF-8 BOM + 临时文件原子替换）。
+type DiskCSVWriter struct {
+	mu       sync.Mutex
+	exportMu sync.Mutex
+	filePath string
+}
+
+// NewDiskCSVWriter 创建指定盘的随盘清单原子导出器。
 func NewDiskCSVWriter(dataRoot, runID string) *DiskCSVWriter {
 	fileName := fmt.Sprintf("manifest_%s.csv", disk.SanitizePathSegment(runID, 80))
 	return &DiskCSVWriter{
 		filePath: filepath.Join(dataRoot, fileName),
-		seen:     make(map[string]struct{}),
 	}
 }
 
-// UpdateDataRoot 在盘符重插变化后同步更新 CSV 输出目录路径。
+// UpdateDataRoot 在盘符/挂载点重插变化后同步更新 CSV 输出路径。
 func (w *DiskCSVWriter) UpdateDataRoot(dataRoot, runID string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	fileName := fmt.Sprintf("manifest_%s.csv", disk.SanitizePathSegment(runID, 80))
 	w.filePath = filepath.Join(dataRoot, fileName)
-	w.initialized = false
 }
 
-// AppendCompleted 增量追加一条已完成 episode 到随盘 CSV（自动去重并立即 Flush）。
-func (w *DiskCSVWriter) AppendCompleted(item model.DownloadRunItemView, diskUUID string) error {
+// FilePath 返回当前随盘清单完整目标路径。
+func (w *DiskCSVWriter) FilePath() string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-
-	if err := w.ensureInitLocked(); err != nil {
-		return err
-	}
-
-	dedupKey := item.EpisodeID + "\x00" + item.LocalRelPath
-	if _, exists := w.seen[dedupKey]; exists {
-		return nil
-	}
-
-	safePath := disk.ToOSSafePath(w.filePath)
-	f, err := os.OpenFile(safePath, os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	cw := csv.NewWriter(f)
-	rec := []string{
-		item.EpisodeID,
-		item.DatasetType,
-		item.TaskGroup,
-		item.ParentDir,
-		item.FolderName,
-		item.Bucket,
-		item.MinioPrefix,
-		item.LocalRelPath,
-		strconv.Itoa(item.FileCount),
-		strconv.FormatInt(item.ActualBytes, 10),
-		strconv.FormatFloat(item.DurationSec, 'f', 3, 64),
-		diskUUID,
-		time.Now().Format(time.RFC3339),
-		item.ExtraMetaJSON,
-	}
-	if err := cw.Write(rec); err != nil {
-		return err
-	}
-	cw.Flush()
-	if err := cw.Error(); err != nil {
-		return err
-	}
-	w.seen[dedupKey] = struct{}{}
-	return nil
+	return w.filePath
 }
 
-// ensureInitLocked 确保 CSV 文件存在（新建时强制写 UTF-8 BOM 与表头，已存在则加载去重集合）。
-func (w *DiskCSVWriter) ensureInitLocked() error {
-	if w.initialized {
-		return nil
+// ExportAtomicFromStore 从 SQLite 分页读取指定磁盘的全部 COMPLETED 条目，
+// 先写入同目录临时文件并 Sync，再通过原子 Rename 替换正式 manifest_<run_id>.csv。
+// 若该盘没有任何已完成条目，则不生成空文件并返回 (0, nil)。
+func (w *DiskCSVWriter) ExportAtomicFromStore(
+	ctx context.Context,
+	store completedItemsPager,
+	runID, diskUUID string,
+) (int, error) {
+	if store == nil {
+		return 0, nil
 	}
-	safePath := disk.ToOSSafePath(w.filePath)
-	if err := os.MkdirAll(disk.ToOSSafePath(filepath.Dir(w.filePath)), 0o755); err != nil {
-		return err
+	firstPage, err := store.FetchDiskCompletedItemsPage(ctx, runID, diskUUID, 0, csvExportPageSize)
+	if err != nil {
+		return 0, fmt.Errorf("读取随盘清单已完成条目失败: %w", err)
 	}
-
-	info, err := os.Stat(safePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if errors.Is(err, os.ErrNotExist) || info.Size() == 0 {
-		f, createErr := os.OpenFile(safePath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if createErr != nil {
-			return createErr
-		}
-		// 强制写入 UTF-8 BOM (\xEF\xBB\xBF)，保证 Windows Excel 双击中文不乱码
-		if _, wErr := f.Write([]byte{0xEF, 0xBB, 0xBF}); wErr != nil {
-			_ = f.Close()
-			return wErr
-		}
-		cw := csv.NewWriter(f)
-		if wErr := cw.Write(csvHeader); wErr != nil {
-			_ = f.Close()
-			return wErr
-		}
-		cw.Flush()
-		if wErr := cw.Error(); wErr != nil {
-			_ = f.Close()
-			return wErr
-		}
-		_ = f.Sync()
-		_ = f.Close()
-		w.initialized = true
-		return nil
+	if len(firstPage) == 0 {
+		return 0, nil
 	}
 
-	// 加载已有行用于断点续传去重
-	f, openErr := os.Open(safePath)
-	if openErr != nil {
-		return openErr
-	}
-	defer f.Close()
-
-	// 跳过可能存在的 UTF-8 BOM
-	bom := make([]byte, 3)
-	n, _ := f.Read(bom)
-	if !(n == 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF) {
-		_, _ = f.Seek(0, io.SeekStart)
-	}
-
-	cr := csv.NewReader(f)
-	rowIdx := 0
-	epCol := 0
-	relCol := 7
-	for {
-		rec, rErr := cr.Read()
-		if errors.Is(rErr, io.EOF) {
-			break
-		}
-		if rErr != nil {
-			break
-		}
-		rowIdx++
-		if rowIdx == 1 {
-			for idx, col := range rec {
-				switch strings.TrimSpace(col) {
-				case "episode_id":
-					epCol = idx
-				case "local_rel_path":
-					relCol = idx
+	return w.exportAtomicWithPages(diskUUID, func(emit func(model.DownloadRunItemView) error) error {
+		page := firstPage
+		for len(page) > 0 {
+			for _, it := range page {
+				if err := emit(it); err != nil {
+					return err
 				}
 			}
-			continue // 跳过表头并动态识别去重列索引
+			if len(page) < csvExportPageSize {
+				break
+			}
+			lastID := page[len(page)-1].ID
+			nextPage, qErr := store.FetchDiskCompletedItemsPage(ctx, runID, diskUUID, lastID, csvExportPageSize)
+			if qErr != nil {
+				return fmt.Errorf("分页读取随盘清单已完成条目失败: %w", qErr)
+			}
+			page = nextPage
 		}
-		if epCol < len(rec) && relCol < len(rec) {
-			key := strings.TrimSpace(rec[epCol]) + "\x00" + strings.TrimSpace(rec[relCol])
-			w.seen[key] = struct{}{}
-		}
+		return nil
+	})
+}
+
+// ExportAtomicFromItems 直接将内存中的已完成条目列表一次性原子导出为随盘 manifest_<run_id>.csv（主要用于单测或离线导出）。
+func (w *DiskCSVWriter) ExportAtomicFromItems(items []model.DownloadRunItemView, diskUUID string) (int, error) {
+	if len(items) == 0 {
+		return 0, nil
 	}
-	w.initialized = true
-	return nil
+	return w.exportAtomicWithPages(diskUUID, func(emit func(model.DownloadRunItemView) error) error {
+		for _, it := range items {
+			if err := emit(it); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (w *DiskCSVWriter) exportAtomicWithPages(
+	diskUUID string,
+	iterate func(emit func(model.DownloadRunItemView) error) error,
+) (int, error) {
+	w.exportMu.Lock()
+	defer w.exportMu.Unlock()
+
+	w.mu.Lock()
+	targetPath := w.filePath
+	w.mu.Unlock()
+
+	if strings.TrimSpace(targetPath) == "" {
+		return 0, nil
+	}
+
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(disk.ToOSSafePath(dir), 0o755); err != nil {
+		return 0, fmt.Errorf("创建随盘清单目录失败: %w", err)
+	}
+
+	tmpPath := fmt.Sprintf("%s.tmp.%d_%d", targetPath, os.Getpid(), time.Now().UnixNano())
+	safeTmp := disk.ToOSSafePath(tmpPath)
+	f, err := os.OpenFile(safeTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 0, fmt.Errorf("创建随盘清单临时文件失败: %w", err)
+	}
+
+	committed := false
+	defer func() {
+		if !committed {
+			_ = f.Close()
+			_ = os.Remove(safeTmp)
+		}
+	}()
+
+	bw := bufio.NewWriterSize(f, csvExportBufSizeByte)
+	// 强制写入 UTF-8 BOM (\xEF\xBB\xBF)，保证 Windows Excel 双击中文不乱码
+	if _, err := bw.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
+		return 0, err
+	}
+	cw := csv.NewWriter(bw)
+	if err := cw.Write(csvHeader); err != nil {
+		return 0, err
+	}
+
+	seen := make(map[string]struct{}, 256)
+	exported := 0
+	fallbackNow := time.Now().Format(time.RFC3339)
+
+	err = iterate(func(item model.DownloadRunItemView) error {
+		dedupKey := item.EpisodeID + "\x00" + item.LocalRelPath
+		if _, dup := seen[dedupKey]; dup {
+			return nil
+		}
+		seen[dedupKey] = struct{}{}
+
+		completedAt := strings.TrimSpace(item.UpdatedAt)
+		if completedAt == "" {
+			completedAt = fallbackNow
+		}
+		rec := []string{
+			item.EpisodeID,
+			item.DatasetType,
+			item.TaskGroup,
+			item.ParentDir,
+			item.FolderName,
+			item.Bucket,
+			item.MinioPrefix,
+			item.LocalRelPath,
+			strconv.Itoa(item.FileCount),
+			strconv.FormatInt(item.ActualBytes, 10),
+			strconv.FormatFloat(item.DurationSec, 'f', 3, 64),
+			diskUUID,
+			completedAt,
+			item.ExtraMetaJSON,
+		}
+		if wErr := cw.Write(rec); wErr != nil {
+			return wErr
+		}
+		exported++
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		return 0, err
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, err
+	}
+	if err := f.Sync(); err != nil {
+		return 0, fmt.Errorf("随盘清单 Sync 落盘失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return 0, fmt.Errorf("关闭随盘清单临时文件失败: %w", err)
+	}
+	if err := disk.RenameWithRetry(tmpPath, targetPath); err != nil {
+		_ = os.Remove(safeTmp)
+		return 0, fmt.Errorf("原子替换随盘清单失败: %w", err)
+	}
+	committed = true
+	return exported, nil
 }

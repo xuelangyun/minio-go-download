@@ -635,6 +635,38 @@ func (s *Store) FetchDiskPendingItemsPage(
 	return items, rows.Err()
 }
 
+// FetchDiskCompletedItemsPage 按主键游标（id > afterID）分页拉取指定磁盘的 COMPLETED 明细（走 idx_run_items_dispatch 覆盖索引），
+// 供单盘完成、FULL 满盘或批次收尾时一次性原子导出随盘交付清单 manifest_<run_id>.csv。
+func (s *Store) FetchDiskCompletedItemsPage(
+	ctx context.Context,
+	runID, diskUUID string,
+	afterID int64,
+	limit int,
+) ([]model.DownloadRunItemView, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
+		WHERE i.run_id = ? AND i.status = 'COMPLETED' AND i.assigned_disk_uuid = ? AND i.id > ?
+		ORDER BY i.id ASC
+		LIMIT ?
+	`, runID, diskUUID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.DownloadRunItemView, 0, minInt(limit, 256))
+	for rows.Next() {
+		it, err := scanRunItemView(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
 // FetchDiskPendingItemsAfter 读取指定磁盘尚未分页载入内存的剩余全部 PENDING 明细（仅在掉盘/满盘切盘时调用）。
 func (s *Store) FetchDiskPendingItemsAfter(
 	ctx context.Context,
