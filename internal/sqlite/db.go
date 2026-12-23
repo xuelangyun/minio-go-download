@@ -96,8 +96,8 @@ func (s *Store) Close() error {
 		}
 	}
 	if s.writeDB != nil {
-		// 退出前尽力尝试一次轻量 WAL checkpoint
-		_, _ = s.writeDB.Exec("PRAGMA wal_checkpoint(PASSIVE);")
+		// 所有只读连接已关闭，退出前尽力执行 TRUNCATE WAL checkpoint 将事务日志安全刷回主库文件
+		_, _ = s.writeDB.Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}

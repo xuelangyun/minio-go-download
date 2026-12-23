@@ -18,6 +18,15 @@ type PageResult[T any] struct {
 // EmptyResult 无数据载荷时的空响应结构体。
 type EmptyResult struct{}
 
+// SystemShutdownResult 安全退出请求响应结构。
+type SystemShutdownResult struct {
+	Accepted            bool   `json:"accepted"`              // 是否已受理安全退出请求
+	AlreadyShuttingDown bool   `json:"already_shutting_down"` // 是否已在优雅停机流程中
+	ActiveRunsCount     int    `json:"active_runs_count"`     // 触发时活跃下载批次数
+	HasActiveCheck      bool   `json:"has_active_check"`      // 触发时是否存在运行中的核查任务
+	Message             string `json:"message"`               // 中文状态说明
+}
+
 // OkResponse 构造成功的统一 API 响应。
 func OkResponse[T any](data T) ApiResponse[T] {
 	return ApiResponse[T]{

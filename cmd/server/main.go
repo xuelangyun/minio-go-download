@@ -100,6 +100,13 @@ func main() {
 		runtimeCfg, store, pgClient, minioClient,
 		querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub,
 	)
+	webShutdownCh := make(chan string, 1)
+	apiServer.SetShutdownTrigger(func(reason string) {
+		select {
+		case webShutdownCh <- reason:
+		default:
+		}
+	})
 	router, err := apiServer.NewRouter()
 	if err != nil {
 		log.Fatalf("初始化 HTTP 路由失败: %v", err)
@@ -115,9 +122,10 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	// 监听 SIGINT / SIGTERM 优雅停机
+	// 监听 SIGINT / SIGTERM 与 Web UI 安全退出请求
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	go func() {
 		log.Printf("MinIO 多盘高速核查与下载系统已启动: http://%s (SQLite: %s)", addr, dbPath)
@@ -126,11 +134,15 @@ func main() {
 		}
 	}()
 
-	sig := <-sigCh
-	log.Printf("收到系统信号 %v，开始优雅停机...", sig)
+	select {
+	case sig := <-sigCh:
+		log.Printf("收到系统信号 %v，开始优雅停机...", sig)
+	case reason := <-webShutdownCh:
+		log.Printf("收到安全退出指令 (%s)，开始优雅停机...", reason)
+	}
 	rootCancel()
 
-	// 先暂停在途下载与核查，确保当前批次状态刷新到 SQLite
+	// 先暂停在途下载与核查，确保 .staging 清理完毕且当前批次状态刷新到 SQLite
 	dlMgr.Shutdown()
 	checkerEng.StopAll()
 

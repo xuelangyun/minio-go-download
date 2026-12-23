@@ -73,6 +73,10 @@ func TestEndToEndSmokeRouterAndEmbeddedSPA(t *testing.T) {
 	go hub.Run(ctx)
 
 	srv := NewServer(rtCfg, store, pgCli, minioCli, querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub)
+	shutdownTriggeredCh := make(chan string, 2)
+	srv.SetShutdownTrigger(func(reason string) {
+		shutdownTriggeredCh <- reason
+	})
 	router, err := srv.NewRouter()
 	if err != nil {
 		t.Fatalf("构建路由失败: %v", err)
@@ -280,6 +284,42 @@ func TestEndToEndSmokeRouterAndEmbeddedSPA(t *testing.T) {
 	}
 	if !gotEvent || !gotData {
 		t.Fatalf("未收到完整 SSE telemetry 首帧: gotEvent=%v gotData=%v", gotEvent, gotData)
+	}
+
+	// 6.1 验证 POST /api/v1/system/shutdown 安全退出接口与幂等防重
+	respShut1, err := http.Post(ts.URL+"/api/v1/system/shutdown", "application/json", nil)
+	if err != nil {
+		t.Fatalf("首次调用安全退出接口失败: %v", err)
+	}
+	var shutOut1 model.ApiResponse[model.SystemShutdownResult]
+	if err := json.NewDecoder(respShut1.Body).Decode(&shutOut1); err != nil {
+		t.Fatalf("解析首次安全退出响应失败: %v", err)
+	}
+	_ = respShut1.Body.Close()
+	if shutOut1.Code != 0 || !shutOut1.Data.Accepted || shutOut1.Data.AlreadyShuttingDown {
+		t.Fatalf("首次安全退出返回异常: %+v", shutOut1)
+	}
+
+	respShut2, err := http.Post(ts.URL+"/api/v1/system/shutdown", "application/json", nil)
+	if err != nil {
+		t.Fatalf("重复调用安全退出接口失败: %v", err)
+	}
+	var shutOut2 model.ApiResponse[model.SystemShutdownResult]
+	if err := json.NewDecoder(respShut2.Body).Decode(&shutOut2); err != nil {
+		t.Fatalf("解析重复安全退出响应失败: %v", err)
+	}
+	_ = respShut2.Body.Close()
+	if shutOut2.Code != 0 || !shutOut2.Data.Accepted || !shutOut2.Data.AlreadyShuttingDown {
+		t.Fatalf("重复安全退出应返回幂等 already_shutting_down=true，实际: %+v", shutOut2)
+	}
+
+	select {
+	case reason := <-shutdownTriggeredCh:
+		if reason == "" {
+			t.Fatalf("安全退出回调原因不应为空")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("安全退出触发器未按预期在 1s 内被调用")
 	}
 
 	// 7. 探测内网默认 PG 与 MinIO 连通性（仅输出实测日志，不因离线环境阻断单元测试）

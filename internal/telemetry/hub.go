@@ -19,6 +19,7 @@ type Hub struct {
 	sampler Sampler
 
 	mu      sync.RWMutex
+	closed  bool
 	clients map[chan []byte]struct{}
 	lastRaw []byte
 }
@@ -52,10 +53,15 @@ func (h *Hub) Run(ctx context.Context) {
 	}
 }
 
-// Subscribe 注册一个 SSE 订阅通道并返回取消订阅函数。
+// Subscribe 注册一个 SSE 订阅通道并返回取消订阅函数；若 Hub 已关闭则立即返回已关闭通道，避免阻塞优雅停机。
 func (h *Hub) Subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 4)
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		close(ch)
+		return ch, func() {}
+	}
 	h.clients[ch] = struct{}{}
 	latest := h.lastRaw
 	h.mu.Unlock()
@@ -94,6 +100,7 @@ func (h *Hub) broadcast(raw []byte) {
 
 func (h *Hub) closeAll() {
 	h.mu.Lock()
+	h.closed = true
 	for ch := range h.clients {
 		delete(h.clients, ch)
 		close(ch)

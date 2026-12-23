@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gin-gonic/gin"
 
@@ -33,6 +35,17 @@ type Server struct {
 	dlMgr       *downloader.Manager
 	checkerEng  *checker.Engine
 	hub         *telemetry.Hub
+
+	shutdownMu   sync.RWMutex
+	onShutdown   func(reason string)
+	shuttingDown atomic.Bool
+}
+
+// SetShutdownTrigger 注册优雅停机触发回调（供 Web UI 点击「安全退出」时触发主进程有序停机）。
+func (s *Server) SetShutdownTrigger(fn func(reason string)) {
+	s.shutdownMu.Lock()
+	s.onShutdown = fn
+	s.shutdownMu.Unlock()
 }
 
 // NewServer 构造 HTTP API 服务器实例。
@@ -71,12 +84,13 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 
 	v1 := r.Group("/api/v1")
 	{
-		// 1. 系统设置与连通性
+		// 1. 系统设置、连通性与安全退出
 		v1.GET("/settings", s.handleGetSettings)
 		v1.PUT("/settings", s.handleUpdateSettings)
 		v1.PATCH("/settings/download-tuning", s.handleUpdateDownloadTuning)
 		v1.POST("/settings/test-pg", s.handleTestPG)
 		v1.POST("/settings/test-minio", s.handleTestMinio)
+		v1.POST("/system/shutdown", s.handleSystemShutdown)
 
 		// 2. PG 元数据、SQL 模板与查询预览
 		v1.GET("/pg/tables", s.handleListPGTables)

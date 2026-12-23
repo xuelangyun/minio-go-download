@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -80,4 +81,47 @@ func (s *Server) handleTestMinio(c *gin.Context) {
 	resolved := s.runtimeCfg.ResolveMinioConfig(req)
 	res := minioext.TestConnection(c.Request.Context(), resolved)
 	writeOK(c, res)
+}
+
+// handleSystemShutdown 触发服务端有序安全退出（暂停在途下载、清理 .staging、停止核查、刷新 SQLite 后退出进程）。
+func (s *Server) handleSystemShutdown(c *gin.Context) {
+	s.shutdownMu.RLock()
+	trigger := s.onShutdown
+	s.shutdownMu.RUnlock()
+
+	if trigger == nil {
+		writeErr(c, http.StatusServiceUnavailable, "当前运行模式未挂载安全退出触发器")
+		return
+	}
+
+	activeRuns := 0
+	if s.dlMgr != nil {
+		activeRuns = len(s.dlMgr.ActiveRunsTelemetry())
+	}
+	hasCheck := s.checkerEng != nil && s.checkerEng.ActiveJobSnapshot() != nil
+
+	if !s.shuttingDown.CompareAndSwap(false, true) {
+		writeOK(c, model.SystemShutdownResult{
+			Accepted:            true,
+			AlreadyShuttingDown: true,
+			ActiveRunsCount:     activeRuns,
+			HasActiveCheck:      hasCheck,
+			Message:             "服务正在执行安全退出流程，请稍候",
+		})
+		return
+	}
+
+	// 延迟 150ms 触发停机，确保当前 HTTP 200 响应已完整刷回前端页面
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		trigger("Web UI 用户点击安全退出")
+	}()
+
+	writeOK(c, model.SystemShutdownResult{
+		Accepted:            true,
+		AlreadyShuttingDown: false,
+		ActiveRunsCount:     activeRuns,
+		HasActiveCheck:      hasCheck,
+		Message:             "已受理安全退出请求：正在暂停在途下载、停止核查并刷新 SQLite 后关闭服务",
+	})
 }

@@ -22,3 +22,17 @@ export interface PageResult<T> {
 
 /** 无载荷响应占位类型 */
 export type EmptyResult = Record<string, never>;
+
+/** 服务端安全退出接口返回结构 */
+export interface SystemShutdownResult {
+  /** 是否已受理安全退出请求 */
+  accepted: boolean;
+  /** 是否已处于安全退出流程中 */
+  already_shutting_down: boolean;
+  /** 触发时活跃下载批次数 */
+  active_runs_count: number;
+  /** 触发时是否有运行中的核查任务 */
+  has_active_check: boolean;
+  /** 状态说明 */
+  message: string;
+}

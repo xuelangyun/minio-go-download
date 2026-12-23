@@ -9,7 +9,7 @@
 ```text
 web/src/
 ├── main.tsx                           # 入口：挂载 Ant Design ConfigProvider (zhCN)
-├── App.tsx                            # 侧栏/顶栏统一导航骨架与 SSE 全局连接初始化
+├── App.tsx                            # 侧栏/顶栏统一导航骨架、SSE 全局连接初始化与一键安全退出控制
 ├── types/                             # 与 Go model 一一对应的强类型接口（严禁 any）
 │   ├── common.ts                      # ApiResponse<T>, PageResult<T>
 │   ├── settings.ts                    # RuntimeSettingsView, ConnectionTestResult 等

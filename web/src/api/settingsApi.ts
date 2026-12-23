@@ -1,4 +1,5 @@
 import { requestJson } from './http';
+import type { SystemShutdownResult } from '../types/common';
 import type {
   ConnectionTestResult,
   DownloadTuningConfig,
@@ -32,4 +33,9 @@ export function testPgConnection(cfg: PgConnectionConfig): Promise<ConnectionTes
 /** 测试 MinIO 连接并获取桶列表 */
 export function testMinioConnection(cfg: MinioConnectionConfig): Promise<MinioTestResult> {
   return requestJson<MinioTestResult, MinioConnectionConfig>('/settings/test-minio', 'POST', cfg, 15000);
+}
+
+/** 触发服务端安全退出（暂停在途下载、清理 .staging、停止核查并刷盘关闭 SQLite 后退出进程） */
+export function requestSafeShutdown(): Promise<SystemShutdownResult> {
+  return requestJson<SystemShutdownResult>('/system/shutdown', 'POST', undefined, 15000);
 }
