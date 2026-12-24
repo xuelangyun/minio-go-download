@@ -93,6 +93,9 @@ func TestDiskRegisterIdentityAndBenchmark(t *testing.T) {
 	if err != nil || id == nil || id.DiskUUID != view.DiskUUID {
 		t.Fatalf("身份文件校验失败: id=%+v err=%v", id, err)
 	}
+	if _, err := os.Stat(view.DataRoot); !os.IsNotExist(err) {
+		t.Fatalf("注册磁盘时不应预先创建数据子目录(%s): err=%v", view.DataRoot, err)
+	}
 }
 
 func TestReadMediaTypeFromSysfsRoot(t *testing.T) {
@@ -274,13 +277,10 @@ func TestBenchmarkAlignedBufAndConcurrentMultiDisk(t *testing.T) {
 	if batchRes.TotalBytes != 128*1024*1024 || batchRes.AggregateSpeedMBps <= 0 || batchRes.SummaryMessage == "" {
 		t.Fatalf("聚合测速统计异常: %+v", batchRes)
 	}
-	// 验证测速临时文件均已自动清理
+	// 验证测速临时文件及空盘遗留的数据子目录均已自动清理
 	for _, root := range []string{d1.DataRoot, d2.DataRoot} {
-		entries, _ := os.ReadDir(filepath.Join(root, ".staging"))
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), "_bench_") {
-				t.Fatalf("测速临时文件未清理: %s", e.Name())
-			}
+		if _, err := os.Stat(root); !os.IsNotExist(err) {
+			t.Fatalf("空盘测速结束后不应残留空数据目录(%s): err=%v", root, err)
 		}
 	}
 }

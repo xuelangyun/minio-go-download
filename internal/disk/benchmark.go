@@ -58,6 +58,7 @@ func normalizeBenchmarkSizeMB(sizeMB int) int {
 
 type preparedBenchDisk struct {
 	view       model.RegisteredDiskView
+	stagingDir string
 	benchPath  string
 	file       *os.File
 	directIO   bool
@@ -76,6 +77,14 @@ func (p *preparedBenchDisk) cleanup() {
 	if p.benchPath != "" {
 		_ = os.Remove(ToOSSafePath(p.benchPath))
 		p.benchPath = ""
+	}
+	// 若测速前盘内尚未产生业务数据，顺手清理空 .staging 与空数据子目录（os.Remove 仅删除空目录，不会影响已有数据）
+	if p.stagingDir != "" {
+		_ = os.Remove(ToOSSafePath(p.stagingDir))
+		p.stagingDir = ""
+	}
+	if p.view.DataRoot != "" {
+		_ = os.Remove(ToOSSafePath(p.view.DataRoot))
 	}
 }
 
@@ -98,6 +107,7 @@ func (m *Manager) prepareDiskBenchmark(view model.RegisteredDiskView, sizeMB int
 		p.prepErr = fmt.Errorf("创建测速目录失败: %w", err)
 		return p
 	}
+	p.stagingDir = stagingDir
 	benchPath := filepath.Join(stagingDir, fmt.Sprintf("_bench_%d_%s.tmp", time.Now().UnixNano(), SanitizePathSegment(view.DiskUUID, 16)))
 	f, directIO, err := openBenchmarkFile(benchPath, totalBytes)
 	if err != nil {

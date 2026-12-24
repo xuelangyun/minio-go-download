@@ -202,11 +202,6 @@ func (m *Manager) RegisterDisk(ctx context.Context, req model.RegisterDiskReques
 		return model.RegisteredDiskView{}, err
 	}
 
-	dataRoot := BuildDataRoot(mp, dataSubdir)
-	if err := os.MkdirAll(ToOSSafePath(dataRoot), 0o755); err != nil {
-		return model.RegisteredDiskView{}, fmt.Errorf("创建盘内数据目录失败(%s): %w", dataRoot, err)
-	}
-
 	diskRec := model.RegisteredDisk{
 		DiskUUID:       diskUUID,
 		Label:          label,
