@@ -2,6 +2,8 @@ import { requestJson } from './http';
 import type { EmptyResult } from '../types/common';
 import type {
   DetectedVolume,
+  DiskBatchBenchmarkRequest,
+  DiskBatchBenchmarkResult,
   DiskBenchmarkRequest,
   DiskBenchmarkResult,
   RegisterDiskRequest,
@@ -34,12 +36,22 @@ export function deleteDisk(diskUuid: string): Promise<EmptyResult> {
   return requestJson<EmptyResult>(`/disks/${encodeURIComponent(diskUuid)}`, 'DELETE');
 }
 
-/** 对指定 SSD 执行顺序写测速 */
+/** 对指定磁盘执行高精度顺序写测速 */
 export function benchmarkDisk(diskUuid: string, req: DiskBenchmarkRequest): Promise<DiskBenchmarkResult> {
   return requestJson<DiskBenchmarkResult, DiskBenchmarkRequest>(
     `/disks/${encodeURIComponent(diskUuid)}/benchmark`,
     'POST',
     req,
-    180000,
+    300000,
+  );
+}
+
+/** 对多块磁盘同步起跑并发测速，验证聚合带宽与硬盘盒/总线瓶颈 */
+export function benchmarkDisksBatch(req: DiskBatchBenchmarkRequest): Promise<DiskBatchBenchmarkResult> {
+  return requestJson<DiskBatchBenchmarkResult, DiskBatchBenchmarkRequest>(
+    '/disks/benchmark/batch',
+    'POST',
+    req,
+    360000,
   );
 }

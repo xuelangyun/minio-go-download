@@ -1,5 +1,18 @@
 import React from 'react';
-import { Button, Card, Popconfirm, Progress, Space, Switch, Table, Tag, Tooltip, message } from 'antd';
+import {
+  Alert,
+  Button,
+  Card,
+  Popconfirm,
+  Progress,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Tooltip,
+  message,
+} from 'antd';
 import {
   DashboardOutlined,
   DeleteOutlined,
@@ -7,11 +20,12 @@ import {
   ReloadOutlined,
   ScanOutlined,
   SettingOutlined,
+  ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { benchmarkDisk, deleteDisk, fetchDisks } from '../../api/diskApi';
-import type { RegisteredDiskView } from '../../types/disk';
+import { benchmarkDisk, benchmarkDisksBatch, deleteDisk, fetchDisks } from '../../api/diskApi';
+import type { DiskBatchBenchmarkResult, RegisteredDiskView } from '../../types/disk';
 import { BytesText } from '../../components/BytesText';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
 import { DetectedVolumesModal } from './DetectedVolumesModal';
@@ -24,17 +38,21 @@ export const DisksPage: React.FC = () => {
   const [loading, setLoading] = React.useState(false);
   const [autoRefresh, setAutoRefresh] = React.useState(true);
   const [lastUpdated, setLastUpdated] = React.useState('');
-  const [benchingUuid, setBenchingUuid] = React.useState('');
+  const [benchSizeMB, setBenchSizeMB] = React.useState<number>(1024);
+  const [benchingUuids, setBenchingUuids] = React.useState<string[]>([]);
+  const [batchBenching, setBatchBenching] = React.useState(false);
+  const [selectedRowKeys, setSelectedRowKeys] = React.useState<React.Key[]>([]);
+  const [batchResult, setBatchResult] = React.useState<DiskBatchBenchmarkResult | null>(null);
 
   const [scanOpen, setScanOpen] = React.useState(false);
   const [manualOpen, setManualOpen] = React.useState(false);
   const [configDisk, setConfigDisk] = React.useState<RegisteredDiskView | null>(null);
   const inFlightRef = React.useRef(false);
-  const benchingRef = React.useRef('');
-  benchingRef.current = benchingUuid;
+  const benchingActiveRef = React.useRef(false);
+  benchingActiveRef.current = benchingUuids.length > 0 || batchBenching;
 
   const loadDisks = React.useCallback(async (silent = false) => {
-    if (silent && (inFlightRef.current || document.hidden || benchingRef.current !== '')) {
+    if (silent && (inFlightRef.current || document.hidden || benchingActiveRef.current)) {
       return;
     }
     inFlightRef.current = true;
@@ -67,23 +85,60 @@ export const DisksPage: React.FC = () => {
 
   const handleBenchmark = React.useCallback(
     async (d: RegisteredDiskView) => {
-      setBenchingUuid(d.disk_uuid);
+      setBenchingUuids((prev) => (prev.includes(d.disk_uuid) ? prev : [...prev, d.disk_uuid]));
       try {
-        const res = await benchmarkDisk(d.disk_uuid, { size_mb: 512 });
+        const res = await benchmarkDisk(d.disk_uuid, { size_mb: benchSizeMB });
+        const modeTag = res.direct_io ? '直写' : '滑窗同步';
+        const steadyText =
+          res.steady_speed_mbps && res.steady_speed_mbps > 0
+            ? `，稳态 ${res.steady_speed_mbps.toFixed(1)} MB/s`
+            : '';
         if (res.usb2_warning) {
-          message.warning(`${d.label} 实测 ${res.speed_mbps.toFixed(1)} MB/s：${res.warning_message}`, 6);
+          message.warning(
+            `${d.label} [${modeTag}] 实测 ${res.speed_mbps.toFixed(1)} MB/s${steadyText}：${res.warning_message}`,
+            6,
+          );
         } else {
-          message.success(`${d.label} 顺序写测速完成：${res.speed_mbps.toFixed(1)} MB/s`);
+          message.success(`${d.label} [${modeTag}] 顺序写 ${res.speed_mbps.toFixed(1)} MB/s${steadyText}`);
         }
         await loadDisks(false);
       } catch (err) {
         message.error(err instanceof Error ? err.message : '顺序写测速失败');
       } finally {
-        setBenchingUuid('');
+        setBenchingUuids((prev) => prev.filter((id) => id !== d.disk_uuid));
       }
     },
-    [loadDisks],
+    [benchSizeMB, loadDisks],
   );
+
+  const handleBatchBenchmark = React.useCallback(async () => {
+    const onlineUuids = disks.filter((d) => d.online).map((d) => d.disk_uuid);
+    const chosen = selectedRowKeys
+      .map((k) => String(k))
+      .filter((id) => onlineUuids.includes(id));
+    const targets = chosen.length > 0 ? chosen : onlineUuids;
+    if (targets.length === 0) {
+      message.warning('当前没有在线可测速的磁盘');
+      return;
+    }
+    setBatchBenching(true);
+    setBenchingUuids((prev) => Array.from(new Set([...prev, ...targets])));
+    try {
+      const res = await benchmarkDisksBatch({ disk_uuids: targets, size_mb: benchSizeMB });
+      setBatchResult(res);
+      if (res.bottleneck_warning) {
+        message.warning(res.summary_message, 7);
+      } else {
+        message.success(res.summary_message, 5);
+      }
+      await loadDisks(false);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '多盘并发测速失败');
+    } finally {
+      setBatchBenching(false);
+      setBenchingUuids((prev) => prev.filter((id) => !targets.includes(id)));
+    }
+  }, [disks, selectedRowKeys, benchSizeMB, loadDisks]);
 
   const handleDelete = React.useCallback(
     async (uuid: string) => {
@@ -253,8 +308,8 @@ export const DisksPage: React.FC = () => {
             <Button
               size="small"
               icon={<DashboardOutlined />}
-              disabled={!d.online}
-              loading={benchingUuid === d.disk_uuid}
+              disabled={!d.online || batchBenching}
+              loading={benchingUuids.includes(d.disk_uuid)}
               onClick={() => void handleBenchmark(d)}
             >
               测速
@@ -272,8 +327,13 @@ export const DisksPage: React.FC = () => {
         ),
       },
     ],
-    [benchingUuid, handleBenchmark, handleDelete],
+    [benchingUuids, batchBenching, handleBenchmark, handleDelete],
   );
+
+  const onlineDiskCount = disks.filter((d) => d.online).length;
+  const selectedOnlineCount = selectedRowKeys.filter((k) =>
+    disks.some((d) => d.disk_uuid === String(k) && d.online),
+  ).length;
 
   return (
     <Card
@@ -294,6 +354,28 @@ export const DisksPage: React.FC = () => {
             <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>自动刷新</span>
             <Switch size="small" checked={autoRefresh} onChange={setAutoRefresh} />
           </Space>
+          <Select
+            size="small"
+            style={{ width: 92 }}
+            value={benchSizeMB}
+            disabled={batchBenching}
+            onChange={setBenchSizeMB}
+            options={[
+              { label: '512 MB', value: 512 },
+              { label: '1 GB', value: 1024 },
+              { label: '2 GB', value: 2048 },
+            ]}
+          />
+          <Tooltip title="同步发令同时向多块盘写入不可压缩直写大块，真实测出硬盘盒/单线总线共享带宽瓶颈">
+            <Button
+              icon={<ThunderboltOutlined />}
+              disabled={onlineDiskCount === 0}
+              loading={batchBenching}
+              onClick={() => void handleBatchBenchmark()}
+            >
+              {selectedOnlineCount > 0 ? `同时测速 (${selectedOnlineCount} 盘)` : `全部同时测速`}
+            </Button>
+          </Tooltip>
           <Button type="primary" icon={<ScanOutlined />} onClick={() => setScanOpen(true)}>
             扫描挂载盘
           </Button>
@@ -306,13 +388,63 @@ export const DisksPage: React.FC = () => {
         </Space>
       }
     >
+      {batchResult ? (
+        <Alert
+          type={batchResult.bottleneck_warning ? 'warning' : 'success'}
+          showIcon
+          closable
+          onClose={() => setBatchResult(null)}
+          style={{ marginBottom: 12 }}
+          message={
+            <Space wrap size={12} className="tabular-nums">
+              <span>
+                <strong>
+                  多盘并发测速完成（{batchResult.success_count}/{batchResult.disk_count} 盘）
+                </strong>
+              </span>
+              <span>
+                聚合总速率：<strong>{batchResult.aggregate_speed_mbps.toFixed(1)} MB/s</strong>
+              </span>
+              <span>墙钟耗时：{(batchResult.wall_elapsed_ms / 1000).toFixed(1)} s</span>
+              <span>
+                累计写入：<BytesText bytes={batchResult.total_bytes} />
+              </span>
+            </Space>
+          }
+          description={
+            <div>
+              <div style={{ marginBottom: 8 }}>{batchResult.summary_message}</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }} className="tabular-nums">
+                {batchResult.results.map((r) => (
+                  <Tag
+                    key={r.disk_uuid}
+                    color={r.error ? 'error' : r.usb2_warning ? 'orange' : 'green'}
+                    style={{ padding: '2px 8px', marginInlineEnd: 0 }}
+                  >
+                    {r.label || r.disk_uuid.slice(0, 8)}：
+                    {r.error
+                      ? `失败 (${r.error})`
+                      : `${r.speed_mbps.toFixed(1)} MB/s (稳态 ${(r.steady_speed_mbps ?? r.speed_mbps).toFixed(1)} · ${r.direct_io ? '直写' : '滑窗'})`}
+                  </Tag>
+                ))}
+              </div>
+            </div>
+          }
+        />
+      ) : null}
+
       <Table
         size="small"
         rowKey="disk_uuid"
         loading={loading}
+        rowSelection={{
+          selectedRowKeys,
+          onChange: setSelectedRowKeys,
+          getCheckboxProps: (d) => ({ disabled: !d.online }),
+        }}
         columns={columns}
         dataSource={disks}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 1160 }}
         pagination={false}
       />
 

@@ -198,3 +198,89 @@ func TestParseSysfsBlockStatAndComputeIO(t *testing.T) {
 		t.Fatalf("期望 w_await=20.0 ms，实际=%.1f", io.WriteAwaitMs)
 	}
 }
+
+func TestBenchmarkAlignedBufAndConcurrentMultiDisk(t *testing.T) {
+	// 1. 验证 4 KiB 内存对齐与不可压缩随机内容
+	buf := allocAlignedBenchmarkBuf(benchChunkBytes)
+	if len(buf) != benchChunkBytes {
+		t.Fatalf("期望缓冲长度 %d，实际 %d", benchChunkBytes, len(buf))
+	}
+	nonZero := 0
+	for i := 0; i < 1024; i++ {
+		if buf[i] != 0 {
+			nonZero++
+		}
+	}
+	if nonZero < 900 {
+		t.Fatalf("伪随机缓冲区熵过低: nonZero=%d", nonZero)
+	}
+
+	// 2. 验证多盘同步并发测速：同时测 2 块盘并汇总聚合总速率，且不覆盖单盘历史 last_speed_mbps
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmp, "bench_multi.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	mgr := NewManager(store)
+	dir1 := filepath.Join(tmp, "disk1")
+	dir2 := filepath.Join(tmp, "disk2")
+	_ = os.MkdirAll(dir1, 0o755)
+	_ = os.MkdirAll(dir2, 0o755)
+
+	d1, err := mgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     dir1,
+		Label:          "盘1",
+		DataSubdir:     "data",
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册盘1失败: %v", err)
+	}
+	d2, err := mgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     dir2,
+		Label:          "盘2",
+		DataSubdir:     "data",
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册盘2失败: %v", err)
+	}
+
+	// 先单盘测 64MB 验证稳态字段与 last_speed_mbps 更新
+	singleRes, err := mgr.BenchmarkDisk(ctx, d1.DiskUUID, model.DiskBenchmarkRequest{SizeMB: 64})
+	if err != nil {
+		t.Fatalf("单盘测速失败: %v", err)
+	}
+	if singleRes.BytesWritten != 64*1024*1024 || singleRes.SpeedMBps <= 0 || singleRes.SteadySpeedMBps <= 0 {
+		t.Fatalf("单盘测速结果异常: %+v", singleRes)
+	}
+
+	// 再两盘同时测 64MB 验证并发同步起跑与聚合统计
+	batchRes, err := mgr.BenchmarkDisksConcurrent(ctx, model.DiskBatchBenchmarkRequest{
+		DiskUUIDs: []string{d1.DiskUUID, d2.DiskUUID},
+		SizeMB:    64,
+	})
+	if err != nil {
+		t.Fatalf("多盘同时测速失败: %v", err)
+	}
+	if batchRes.DiskCount != 2 || batchRes.SuccessCount != 2 {
+		t.Fatalf("期望 2 盘全部成功，实际: %+v", batchRes)
+	}
+	if batchRes.TotalBytes != 128*1024*1024 || batchRes.AggregateSpeedMBps <= 0 || batchRes.SummaryMessage == "" {
+		t.Fatalf("聚合测速统计异常: %+v", batchRes)
+	}
+	// 验证测速临时文件均已自动清理
+	for _, root := range []string{d1.DataRoot, d2.DataRoot} {
+		entries, _ := os.ReadDir(filepath.Join(root, ".staging"))
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "_bench_") {
+				t.Fatalf("测速临时文件未清理: %s", e.Name())
+			}
+		}
+	}
+}

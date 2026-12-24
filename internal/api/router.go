@@ -113,6 +113,7 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.POST("/disks/register", s.handleRegisterDisk)
 		v1.PATCH("/disks/:uuid", s.handleUpdateDisk)
 		v1.DELETE("/disks/:uuid", s.handleDeleteDisk)
+		v1.POST("/disks/benchmark/batch", s.handleBenchmarkDisksBatch)
 		v1.POST("/disks/:uuid/benchmark", s.handleBenchmarkDisk)
 
 		// 5. 分盘预演与下载批次控制

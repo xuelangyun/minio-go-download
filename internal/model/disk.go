@@ -88,17 +88,42 @@ type UpdateDiskRequest struct {
 
 // DiskBenchmarkRequest 单盘顺序写测速请求参数。
 type DiskBenchmarkRequest struct {
-	SizeMB int `json:"size_mb"` // 测速写入总大小（MB，默认 1024，范围 64~2048）
+	SizeMB int `json:"size_mb"` // 测速写入总大小（MB，默认 1024，范围 64~4096）
 }
 
 // DiskBenchmarkResult 单盘顺序写测速结果。
 type DiskBenchmarkResult struct {
-	DiskUUID       string  `json:"disk_uuid"`       // 磁盘 UUID
-	BytesWritten   int64   `json:"bytes_written"`   // 实际写入字节数
-	ElapsedMs      int64   `json:"elapsed_ms"`      // 耗时（毫秒）
-	SpeedMBps      float64 `json:"speed_mbps"`      // 顺序写速率（MB/s）
-	USB2Warning    bool    `json:"usb2_warning"`    // 是否低于 100MB/s（疑似 USB2.0 降速）
-	WarningMessage string  `json:"warning_message"` // 速率偏低时的排查建议
+	DiskUUID        string  `json:"disk_uuid"`               // 磁盘 UUID
+	Label           string  `json:"label,omitempty"`         // 磁盘备注名
+	MountPoint      string  `json:"mount_point,omitempty"`   // 挂载点
+	MediaType       string  `json:"media_type,omitempty"`    // 介质类型（HDD/SSD）
+	BytesWritten    int64   `json:"bytes_written"`           // 实际写入字节数
+	ElapsedMs       int64   `json:"elapsed_ms"`              // 耗时（毫秒）
+	SpeedMBps       float64 `json:"speed_mbps"`              // 整体顺序写落盘速率（MB/s）
+	SteadySpeedMBps float64 `json:"steady_speed_mbps"`       // 剔除前 20% 缓存预热后的稳态落盘速率（MB/s）
+	DirectIO        bool    `json:"direct_io"`               // 是否启用直写（Linux O_DIRECT / Windows NO_BUFFERING）绕过系统页缓存
+	USB2Warning     bool    `json:"usb2_warning"`            // 是否触发低速警告
+	WarningMessage  string  `json:"warning_message"`         // 速率偏低时的排查建议
+	Error           string  `json:"error,omitempty"`         // 单盘测速失败原因（批量测速时返回）
+}
+
+// DiskBatchBenchmarkRequest 多盘同步并发测速请求参数。
+type DiskBatchBenchmarkRequest struct {
+	DiskUUIDs []string `json:"disk_uuids"` // 待测磁盘 UUID 列表（为空时默认测全部在线已启用磁盘）
+	SizeMB    int      `json:"size_mb"`    // 单盘写入总大小（MB，默认 1024，范围 64~4096）
+}
+
+// DiskBatchBenchmarkResult 多盘同步并发测速汇总结果。
+type DiskBatchBenchmarkResult struct {
+	DiskCount          int                   `json:"disk_count"`           // 参与并发测速的磁盘总数
+	SuccessCount       int                   `json:"success_count"`        // 测速成功磁盘数
+	TotalBytes         int64                 `json:"total_bytes"`          // 全部成功盘累计写入字节
+	WallElapsedMs      int64                 `json:"wall_elapsed_ms"`      // 并发墙钟总耗时（毫秒）
+	AggregateSpeedMBps float64               `json:"aggregate_speed_mbps"` // 真实并发聚合总速率（总字节 / 墙钟耗时，MB/s）
+	SumSpeedMBps       float64               `json:"sum_speed_mbps"`       // 各盘速率算术之和（MB/s）
+	BottleneckWarning  bool                  `json:"bottleneck_warning"`   // 是否检测到疑似硬盘盒/单线共享带宽瓶颈
+	SummaryMessage     string                `json:"summary_message"`      // 中文瓶颈诊断结论
+	Results            []DiskBenchmarkResult `json:"results"`              // 每块盘的详细测速结果
 }
 
 // PlanDownloadRequest 分盘预演请求参数。

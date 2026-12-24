@@ -146,16 +146,58 @@ export interface DiskBenchmarkRequest {
 export interface DiskBenchmarkResult {
   /** 磁盘 UUID */
   disk_uuid: string;
+  /** 磁盘备注名 */
+  label?: string;
+  /** 挂载点 */
+  mount_point?: string;
+  /** 介质类型（HDD/SSD） */
+  media_type?: string;
   /** 写入字节数 */
   bytes_written: number;
   /** 耗时毫秒 */
   elapsed_ms: number;
-  /** 顺序写速率（MB/s） */
+  /** 整体顺序写落盘速率（MB/s） */
   speed_mbps: number;
-  /** 是否触发 USB2.0 降速警告 */
+  /** 剔除前 20% 缓存预热后的稳态落盘速率（MB/s） */
+  steady_speed_mbps?: number;
+  /** 是否启用直写（Linux O_DIRECT / Windows NO_BUFFERING）绕过系统页缓存 */
+  direct_io?: boolean;
+  /** 是否触发低速降级警告 */
   usb2_warning: boolean;
   /** 警告提示 */
   warning_message: string;
+  /** 单盘失败错误（批量测速时返回） */
+  error?: string;
+}
+
+/** 多盘同步并发测速请求 */
+export interface DiskBatchBenchmarkRequest {
+  /** 待测磁盘 UUID 列表（为空时默认测全部在线启用盘） */
+  disk_uuids: string[];
+  /** 单盘写入总大小（MB） */
+  size_mb: number;
+}
+
+/** 多盘同步并发测速汇总结果 */
+export interface DiskBatchBenchmarkResult {
+  /** 参与并发测速的磁盘总数 */
+  disk_count: number;
+  /** 测速成功磁盘数 */
+  success_count: number;
+  /** 全部成功盘累计写入字节 */
+  total_bytes: number;
+  /** 并发墙钟总耗时（毫秒） */
+  wall_elapsed_ms: number;
+  /** 真实并发聚合总速率（总字节 / 墙钟耗时，MB/s） */
+  aggregate_speed_mbps: number;
+  /** 各盘速率算术之和（MB/s） */
+  sum_speed_mbps: number;
+  /** 是否检测到疑似硬盘盒/单线共享带宽瓶颈 */
+  bottleneck_warning: boolean;
+  /** 中文瓶颈诊断结论 */
+  summary_message: string;
+  /** 每块盘的详细测速结果 */
+  results: DiskBenchmarkResult[];
 }
 
 /** 分盘预演请求 */

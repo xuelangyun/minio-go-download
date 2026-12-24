@@ -72,12 +72,24 @@ func (s *Server) handleDeleteDisk(c *gin.Context) {
 	writeOK(c, model.EmptyResult{})
 }
 
-// handleBenchmarkDisk 对指定 SSD 执行顺序写测速。
+// handleBenchmarkDisk 对指定磁盘执行高精度顺序写测速。
 func (s *Server) handleBenchmarkDisk(c *gin.Context) {
 	uuid := c.Param("uuid")
 	var req model.DiskBenchmarkRequest
 	_ = c.ShouldBindJSON(&req)
 	res, err := s.diskMgr.BenchmarkDisk(c.Request.Context(), uuid, req)
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, res)
+}
+
+// handleBenchmarkDisksBatch 对多块磁盘同步起跑并发测速，验证聚合写带宽与硬盘盒/总线共享瓶颈。
+func (s *Server) handleBenchmarkDisksBatch(c *gin.Context) {
+	var req model.DiskBatchBenchmarkRequest
+	_ = c.ShouldBindJSON(&req)
+	res, err := s.diskMgr.BenchmarkDisksConcurrent(c.Request.Context(), req)
 	if err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return

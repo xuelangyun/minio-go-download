@@ -3,7 +3,6 @@ package disk
 import (
 	"context"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -268,108 +267,6 @@ func (m *Manager) UpdateDisk(ctx context.Context, diskUUID string, req model.Upd
 // DeleteDisk 从 SQLite 台账中删除磁盘记录（不触碰盘内数据）。
 func (m *Manager) DeleteDisk(ctx context.Context, diskUUID string) error {
 	return m.store.DeleteRegisteredDisk(ctx, diskUUID)
-}
-
-// BenchmarkDisk 在目标盘 .staging/_bench.tmp 以 4MB 顺序块写入指定容量并 Sync 测出真实 MB/s，测完自动清理。
-func (m *Manager) BenchmarkDisk(ctx context.Context, diskUUID string, req model.DiskBenchmarkRequest) (model.DiskBenchmarkResult, error) {
-	view, ok, err := m.GetRegisteredDiskView(ctx, diskUUID)
-	if err != nil {
-		return model.DiskBenchmarkResult{}, err
-	}
-	if !ok {
-		return model.DiskBenchmarkResult{}, fmt.Errorf("磁盘不存在: %s", diskUUID)
-	}
-	if !view.Online {
-		return model.DiskBenchmarkResult{}, fmt.Errorf("磁盘离线或不可写: %s", view.OfflineReason)
-	}
-
-	sizeMB := req.SizeMB
-	if sizeMB <= 0 {
-		sizeMB = 1024
-	}
-	if sizeMB < 64 {
-		sizeMB = 64
-	} else if sizeMB > 2048 {
-		sizeMB = 2048
-	}
-	totalBytes := int64(sizeMB) * 1024 * 1024
-	if view.FreeBytes < totalBytes+128*1024*1024 {
-		return model.DiskBenchmarkResult{}, fmt.Errorf("磁盘剩余空间不足以执行 %dMB 测速", sizeMB)
-	}
-
-	stagingDir := filepath.Join(view.DataRoot, ".staging")
-	if err := os.MkdirAll(ToOSSafePath(stagingDir), 0o755); err != nil {
-		return model.DiskBenchmarkResult{}, err
-	}
-	benchPath := ToOSSafePath(filepath.Join(stagingDir, fmt.Sprintf("_bench_%d.tmp", time.Now().UnixNano())))
-	defer func() {
-		_ = os.Remove(benchPath)
-	}()
-
-	f, err := os.OpenFile(benchPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return model.DiskBenchmarkResult{}, fmt.Errorf("创建测速文件失败: %w", err)
-	}
-
-	const chunkSize = 4 * 1024 * 1024
-	chunk := make([]byte, chunkSize)
-	for i := range chunk {
-		chunk[i] = byte((i * 31) & 0xFF)
-	}
-
-	start := time.Now()
-	var written int64
-	for written < totalBytes {
-		if ctx.Err() != nil {
-			_ = f.Close()
-			return model.DiskBenchmarkResult{}, ctx.Err()
-		}
-		toWrite := int64(chunkSize)
-		if rem := totalBytes - written; rem < toWrite {
-			toWrite = rem
-		}
-		n, wErr := f.Write(chunk[:toWrite])
-		if wErr != nil {
-			_ = f.Close()
-			return model.DiskBenchmarkResult{}, fmt.Errorf("顺序写测速失败: %w", wErr)
-		}
-		written += int64(n)
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return model.DiskBenchmarkResult{}, fmt.Errorf("测速 Sync 落盘失败: %w", err)
-	}
-	_ = f.Close()
-
-	elapsed := time.Since(start)
-	if elapsed <= 0 {
-		elapsed = time.Millisecond
-	}
-	speedMBps := float64(written) / (1024.0 * 1024.0) / elapsed.Seconds()
-	speedMBps = math.Round(speedMBps*100) / 100
-	_ = m.store.UpdateDiskSpeed(ctx, diskUUID, speedMBps)
-
-	lowSpeedThreshold := 100.0
-	warnMsg := ""
-	if view.MediaType == MediaTypeHDD {
-		lowSpeedThreshold = 50.0
-	}
-	usb2Warn := speedMBps < lowSpeedThreshold
-	if usb2Warn {
-		if view.MediaType == MediaTypeHDD {
-			warnMsg = "实测机械盘顺序写低于 50 MB/s，疑似接口降速、SMR 缓外或存在后台 I/O 干扰（如 ext4lazyinit）"
-		} else {
-			warnMsg = "实测顺序写低于 100 MB/s，疑似误插 USB 2.0 接口或线缆协商降速，建议更换 USB3/Type-C 数据线"
-		}
-	}
-	return model.DiskBenchmarkResult{
-		DiskUUID:       diskUUID,
-		BytesWritten:   written,
-		ElapsedMs:      elapsed.Milliseconds(),
-		SpeedMBps:      speedMBps,
-		USB2Warning:    usb2Warn,
-		WarningMessage: warnMsg,
-	}, nil
 }
 
 // BuildDataRoot 组装盘内数据根目录 <mount_point>/<data_subdir>。
