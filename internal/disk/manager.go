@@ -228,6 +228,9 @@ func (m *Manager) UpdateDisk(ctx context.Context, diskUUID string, req model.Upd
 		return model.RegisteredDiskView{}, fmt.Errorf("磁盘不存在: %s", diskUUID)
 	}
 
+	origLabel := cur.Label
+	origSubdir := cur.DataSubdir
+
 	if lbl := strings.TrimSpace(req.Label); lbl != "" {
 		cur.Label = lbl
 	}
@@ -246,15 +249,18 @@ func (m *Manager) UpdateDisk(ctx context.Context, diskUUID string, req model.Upd
 		return model.RegisteredDiskView{}, err
 	}
 
-	// 若磁盘当前在线，同步更新根目录身份文件的 label/data_subdir
-	if _, sErr := GetDiskSpace(cur.MountPoint); sErr == nil {
-		_ = WriteIdentityFile(cur.MountPoint, model.DiskIdentityFile{
-			DiskUUID:     cur.DiskUUID,
-			Label:        cur.Label,
-			DataSubdir:   cur.DataSubdir,
-			CreatedAt:    cur.CreatedAt,
-			AppSignature: AppSignature,
-		})
+	// 仅在磁盘备注名或数据子目录变更时才重写根目录身份文件，
+	// 避免运行中热调并发流数/预留空间时对高负载写盘触发 f.Sync() 阻塞。
+	if cur.Label != origLabel || cur.DataSubdir != origSubdir {
+		if _, sErr := GetDiskSpace(cur.MountPoint); sErr == nil {
+			_ = WriteIdentityFile(cur.MountPoint, model.DiskIdentityFile{
+				DiskUUID:     cur.DiskUUID,
+				Label:        cur.Label,
+				DataSubdir:   cur.DataSubdir,
+				CreatedAt:    cur.CreatedAt,
+				AppSignature: AppSignature,
+			})
+		}
 	}
 	return m.inspectRegisteredDisk(cur), nil
 }

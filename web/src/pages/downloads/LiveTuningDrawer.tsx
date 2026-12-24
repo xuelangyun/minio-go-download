@@ -251,29 +251,42 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
     }
   };
 
+  const mergeUpdatedDisks = React.useCallback((updatedList: RegisteredDiskView[]) => {
+    if (updatedList.length === 0) return;
+    const byUuid = new Map(updatedList.map((d) => [d.disk_uuid, d]));
+    setRegDisks((prev) => prev.map((d) => byUuid.get(d.disk_uuid) ?? d));
+    setDiskConcDraft((prev) => {
+      const next = { ...prev };
+      for (const d of updatedList) {
+        next[d.disk_uuid] = d.max_concurrency;
+      }
+      return next;
+    });
+  }, []);
+
   const handleApplyPreset = async (preset: PresetProfile) => {
     form.setFieldsValue(preset.values);
     const v = form.getFieldsValue(true) as TuningFormValues;
     setSavingGlobal(true);
     try {
       await updateDownloadTuning(buildPayloadFromValues(v));
-      // 同步将当前批次已注册目标盘的大文件并发流数热更新为预设值
+      // 同步将当前批次已注册目标盘的大文件并发流数热更新为预设值（顺序提交避免 SQLite 写锁争抢，跳过已一致项）
       const targets = runDisks
         .map((rd) => regByUuid[rd.disk_uuid])
-        .filter((d): d is RegisteredDiskView => Boolean(d));
-      await Promise.all(
-        targets.map((d) =>
-          updateDisk(d.disk_uuid, {
-            label: d.label,
-            data_subdir: d.data_subdir,
-            reserve_bytes: d.reserve_bytes,
-            max_concurrency: preset.diskConc,
-            enabled: d.enabled,
-          }),
-        ),
-      );
+        .filter((d): d is RegisteredDiskView => Boolean(d) && d.max_concurrency !== preset.diskConc);
+      const updatedDisks: RegisteredDiskView[] = [];
+      for (const d of targets) {
+        const updated = await updateDisk(d.disk_uuid, {
+          label: d.label,
+          data_subdir: d.data_subdir,
+          reserve_bytes: d.reserve_bytes,
+          max_concurrency: preset.diskConc,
+          enabled: d.enabled,
+        });
+        updatedDisks.push(updated);
+      }
+      mergeUpdatedDisks(updatedDisks);
       message.success(`已一键应用「${preset.name}」并实时生效`);
-      await loadAll();
       onChanged?.();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '应用预设失败');
@@ -291,15 +304,15 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
     const nextConc = diskConcDraft[diskUuid] ?? reg.max_concurrency;
     setSavingDiskUuid(diskUuid);
     try {
-      await updateDisk(diskUuid, {
+      const updated = await updateDisk(diskUuid, {
         label: reg.label,
         data_subdir: reg.data_subdir,
         reserve_bytes: reg.reserve_bytes,
         max_concurrency: nextConc,
         enabled: reg.enabled,
       });
+      mergeUpdatedDisks([updated]);
       message.success(`${reg.label} 大文件并发流已热更新为 ${nextConc} 路`);
-      await loadAll();
       onChanged?.();
     } catch (err) {
       message.error(err instanceof Error ? err.message : '热更新单盘并发失败');
