@@ -417,12 +417,13 @@ func downloadStreamSequential(
 		return 0, fmt.Errorf("创建本地文件失败(%s): %w", dstFile, err)
 	}
 
-	// 大中型文件预分配连续空间，降低 XFS/ext4/NTFS extent 碎片与机械盘寻道
+	// 大中型文件预分配连续空间（Linux 顺序流自动跳过 fallocate 以避免 XFS unwritten extent 转换开销）
 	if expectedSize >= preallocateThresholdBytes {
-		_ = disk.PreallocateFile(f, expectedSize)
+		_ = disk.PreallocateSequentialFile(f, expectedSize)
 	}
 
 	wb := disk.NewFileWriteback(f, disk.DefaultWritebackWindowBytes)
+	defer wb.Close()
 	bw, wbIdx := acquireBufWriter(wb, opts.Tuning.WriteBufferBytes, expectedSize)
 	defer releaseBufWriter(bw, wbIdx)
 

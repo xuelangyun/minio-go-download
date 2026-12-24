@@ -29,5 +29,8 @@ func (w *FileWriteback) Write(p []byte) (int, error) {
 // Finish Windows 下为空操作。
 func (w *FileWriteback) Finish(_ bool) {}
 
+// Close Windows 下为空操作，保持跨平台接口一致。
+func (w *FileWriteback) Close() {}
+
 // FinishFileWriteback Windows 下为空操作。
 func FinishFileWriteback(_ *os.File, _ int64, _ bool) {}

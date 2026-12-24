@@ -21,3 +21,8 @@ func PreallocateFile(f *os.File, size int64) error {
 	_, _ = f.Seek(0, io.SeekStart)
 	return nil
 }
+
+// PreallocateSequentialFile Windows 顺序流式写复用 SetEndOfFile 预扩展文件大小以减少 NTFS 碎片。
+func PreallocateSequentialFile(f *os.File, size int64) error {
+	return PreallocateFile(f, size)
+}

@@ -138,6 +138,7 @@ func runPreparedBenchmark(ctx context.Context, p *preparedBenchDisk, chunk []byt
 	var wb *FileWriteback
 	if !p.directIO {
 		wb = NewFileWriteback(p.file, DefaultWritebackWindowBytes)
+		defer wb.Close()
 	}
 
 	// 前 20% 作为盘内 DRAM/SLC 缓存预热期，后 80% 计入稳态持续落盘速率

@@ -23,3 +23,8 @@ func PreallocateFile(f *os.File, size int64) error {
 	}
 	return nil
 }
+
+// PreallocateSequentialFile Linux 顺序流式写跳过 fallocate，依赖内核原生延迟分配连续落盘，避免 XFS unwritten extent 转换寻道与 FUSE/exFAT 写零放大。
+func PreallocateSequentialFile(_ *os.File, _ int64) error {
+	return nil
+}

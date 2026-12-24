@@ -437,6 +437,28 @@ func (sw *SerialDiskWriter) effectiveFlushSlabs(configuredFlushMB int, activeLar
 	return wantK
 }
 
+// effectiveMaxInFlightChunks 按缓冲池容量与并发流数动态计算单文件最大预读块数，兼顾单流深缓冲与多流公平性。
+func (sw *SerialDiskWriter) effectiveMaxInFlightChunks(flushSlabs int, activeLargeConc int) int {
+	base := sw.maxInFlightBlk
+	if base < 1 {
+		base = defaultSerialMaxInFlightChunks
+	}
+	if flushSlabs < 1 {
+		flushSlabs = 1
+	}
+	if activeLargeConc < 1 {
+		activeLargeConc = 1
+	}
+	dyn := (sw.pool.TotalSlabs() / activeLargeConc) / flushSlabs
+	if dyn > 16 {
+		dyn = 16
+	}
+	if dyn < base {
+		return base
+	}
+	return dyn
+}
+
 func (sw *SerialDiskWriter) enqueueJob(ctx context.Context, ch chan serialWriteJob, job serialWriteJob) error {
 	sw.pendingJobs.Add(1)
 	select {
@@ -513,8 +535,13 @@ func (sw *SerialDiskWriter) drainAndCloseOnStop() {
 
 closeHandles:
 	for id, h := range sw.openFiles {
-		if h != nil && h.f != nil {
-			_ = h.f.Close()
+		if h != nil {
+			if h.wb != nil {
+				h.wb.Close()
+			}
+			if h.f != nil {
+				_ = h.f.Close()
+			}
 		}
 		delete(sw.openFiles, id)
 	}
@@ -572,10 +599,11 @@ func (sw *SerialDiskWriter) execWholeFile(job *serialWriteJob) error {
 		return fmt.Errorf("创建本地文件失败(%s): %w", job.dstFile, err)
 	}
 	if job.expectedSize >= preallocateThresholdBytes {
-		_ = disk.PreallocateFile(f, job.expectedSize)
+		_ = disk.PreallocateSequentialFile(f, job.expectedSize)
 	}
 
 	wb := disk.NewFileWriteback(f, disk.DefaultWritebackWindowBytes)
+	defer wb.Close()
 
 	writeSlice := func(data []byte) error {
 		if len(data) == 0 {
@@ -662,7 +690,7 @@ func (sw *SerialDiskWriter) execWriteChunk(job *serialWriteJob) {
 			return
 		}
 		if job.expectedSize >= preallocateThresholdBytes {
-			_ = disk.PreallocateFile(f, job.expectedSize)
+			_ = disk.PreallocateSequentialFile(f, job.expectedSize)
 		}
 		h = &serialOpenHandle{
 			f:           f,
@@ -713,9 +741,14 @@ func (sw *SerialDiskWriter) execCommitFile(job *serialWriteJob) error {
 
 	if job.stream != nil {
 		if prevErr := job.stream.Err(); prevErr != nil {
-			if ok && h != nil && h.f != nil {
-				_ = h.f.Close()
-				_ = os.Remove(disk.ToOSSafePath(h.dstFile))
+			if ok && h != nil {
+				if h.wb != nil {
+					h.wb.Close()
+				}
+				if h.f != nil {
+					_ = h.f.Close()
+					_ = os.Remove(disk.ToOSSafePath(h.dstFile))
+				}
 			}
 			return prevErr
 		}
@@ -738,12 +771,16 @@ func (sw *SerialDiskWriter) execCommitFile(job *serialWriteJob) error {
 	didFsync := false
 	if job.enableFsync {
 		if err := h.f.Sync(); err != nil {
+			if h.wb != nil {
+				h.wb.Close()
+			}
 			_ = h.f.Close()
 			return fmt.Errorf("Sync 落盘失败(%s): %w", h.dstFile, err)
 		}
 		didFsync = true
 	}
 	h.wb.Finish(didFsync)
+	h.wb.Close()
 	if err := h.f.Close(); err != nil {
 		return fmt.Errorf("关闭文件失败(%s): %w", h.dstFile, err)
 	}
@@ -760,10 +797,15 @@ func (sw *SerialDiskWriter) closeAndRemoveHandle(fileID uint64) {
 		return
 	}
 	delete(sw.openFiles, fileID)
-	if h != nil && h.f != nil {
-		_ = h.f.Close()
-		if h.dstFile != "" {
-			_ = os.Remove(disk.ToOSSafePath(h.dstFile))
+	if h != nil {
+		if h.wb != nil {
+			h.wb.Close()
+		}
+		if h.f != nil {
+			_ = h.f.Close()
+			if h.dstFile != "" {
+				_ = os.Remove(disk.ToOSSafePath(h.dstFile))
+			}
 		}
 	}
 }
@@ -836,12 +878,13 @@ func (sw *SerialDiskWriter) WriteFromReader(
 
 	// 3. 中等文件（1 Slab ~ flushBytes，如 4~32/64 MiB）：优先内存完整收齐并提前校验后一次性顺写；
 	// 若遇极端紧内存且写盘协程空闲，则自动早刷降级为流式写，彻底杜绝多流互等死锁。
+	maxInFlightChunks := sw.effectiveMaxInFlightChunks(flushSlabs, activeLargeConc)
 	if expectedSize > 0 && expectedSize <= flushBytes {
-		return sw.writeMediumWholeFile(ctx, srcReader, hasher, checkMD5, key, expectedSize, etag, dstFile, dirCache, onBytes, tuning.EnableFileFsync, flushSlabs)
+		return sw.writeMediumWholeFile(ctx, srcReader, hasher, checkMD5, key, expectedSize, etag, dstFile, dirCache, onBytes, tuning.EnableFileFsync, flushSlabs, maxInFlightChunks)
 	}
 
 	// 4. 超大文件（> flushBytes）：按 flushSlabs 突发块流水线提交给串行写协程
-	return sw.writeStreamingLargeFile(ctx, srcReader, hasher, checkMD5, key, expectedSize, etag, dstFile, dirCache, onBytes, tuning.EnableFileFsync, flushSlabs, nil, 0, 0)
+	return sw.writeStreamingLargeFile(ctx, srcReader, hasher, checkMD5, key, expectedSize, etag, dstFile, dirCache, onBytes, tuning.EnableFileFsync, flushSlabs, maxInFlightChunks, nil, 0, 0)
 }
 
 func (sw *SerialDiskWriter) waitDone(doneCh <-chan error) error {
@@ -943,6 +986,7 @@ func (sw *SerialDiskWriter) writeMediumWholeFile(
 	onBytes func(delta int64),
 	enableFsync bool,
 	flushSlabs int,
+	maxInFlightChunks int,
 ) (int64, error) {
 	slabSize := sw.pool.SlabSize()
 	slabs := make([][]byte, 0, int((expectedSize+int64(slabSize)-1)/int64(slabSize)))
@@ -967,7 +1011,7 @@ func (sw *SerialDiskWriter) writeMediumWholeFile(
 					slabs = nil
 					return sw.writeStreamingLargeFile(
 						ctx, srcReader, hasher, checkMD5, key, expectedSize, etag, dstFile,
-						dirCache, onBytes, enableFsync, flushSlabs, handover, lastLen, totalRead,
+						dirCache, onBytes, enableFsync, flushSlabs, maxInFlightChunks, handover, lastLen, totalRead,
 					)
 				}
 				var err error
@@ -1060,12 +1104,19 @@ func (sw *SerialDiskWriter) writeStreamingLargeFile(
 	onBytes func(delta int64),
 	enableFsync bool,
 	flushSlabs int,
+	maxInFlightChunks int,
 	initialSlabs [][]byte,
 	initialLastLen int,
 	initialRead int64,
 ) (int64, error) {
 	if flushSlabs < 1 {
 		flushSlabs = 1
+	}
+	if maxInFlightChunks < 1 {
+		maxInFlightChunks = sw.maxInFlightBlk
+	}
+	if maxInFlightChunks < 1 {
+		maxInFlightChunks = defaultSerialMaxInFlightChunks
 	}
 	stream := &serialFileStream{
 		writer:       sw,
@@ -1076,7 +1127,7 @@ func (sw *SerialDiskWriter) writeStreamingLargeFile(
 		dirCache:     dirCache,
 		enableFsync:  enableFsync,
 		onBytes:      onBytes,
-		inFlightSem:  make(chan struct{}, sw.maxInFlightBlk),
+		inFlightSem:  make(chan struct{}, maxInFlightChunks),
 	}
 
 	submittedAny := false
