@@ -66,7 +66,8 @@ export interface AppState {
 const initialPref = readStoredThemePreference();
 
 export const useAppStore = create<AppState>((set, get) => ({
-  activePage: 'query-workbench',
+  // 默认首屏进入轻量级的「多盘下载监控」（~30KB），避免首屏同步拉取 CodeMirror 6（~566KB）与 PG 表结构请求
+  activePage: 'downloads',
   selectedRunId: '',
   checkerSettingsTab: 'checker',
   themePreference: initialPref,

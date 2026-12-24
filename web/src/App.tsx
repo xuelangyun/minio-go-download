@@ -205,8 +205,6 @@ export const App: React.FC = () => {
   };
 
   const menuItems: MenuProps['items'] = [
-    { key: 'query-workbench', icon: <ConsoleSqlOutlined />, label: 'SQL 查询工作台' },
-    { key: 'manifests', icon: <DatabaseOutlined />, label: 'SQLite 数据集清单库' },
     {
       key: 'downloads',
       icon: <CloudDownloadOutlined />,
@@ -218,6 +216,8 @@ export const App: React.FC = () => {
       ),
     },
     { key: 'disks', icon: <HddOutlined />, label: '磁盘管理与测速' },
+    { key: 'manifests', icon: <DatabaseOutlined />, label: 'SQLite 数据集清单库' },
+    { key: 'query-workbench', icon: <ConsoleSqlOutlined />, label: 'SQL 查询工作台' },
     {
       key: 'checker-settings',
       icon: <SafetyCertificateOutlined />,

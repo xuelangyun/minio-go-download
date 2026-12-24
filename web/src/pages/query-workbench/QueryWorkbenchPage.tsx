@@ -8,6 +8,7 @@ import {
   Modal,
   Segmented,
   Select,
+  Skeleton,
   Space,
   message,
 } from 'antd';
@@ -27,10 +28,17 @@ import {
 import type { PgTableMeta, QuotaOptions, SqlPreviewResult, SqlTemplate } from '../../types/query';
 import { useAppStore } from '../../stores/appStore';
 import { TemplateSidebar } from './TemplateSidebar';
-import { SqlEditorPanel } from './SqlEditorPanel';
 import { QuotaFilterBar } from './QuotaFilterBar';
 import { PreviewResultGrid } from './PreviewResultGrid';
 import { SaveManifestModal } from './SaveManifestModal';
+
+// 独立懒加载 CodeMirror 6 编辑器，避免进入工作台时阻塞模板侧栏与操作栏首帧渲染
+const SqlEditorPanel = React.lazy(() =>
+  import('./SqlEditorPanel').then((m) => ({ default: m.SqlEditorPanel })),
+);
+
+// 会话级缓存 PG 表结构元数据，避免每次切回工作台重复查询 PostgreSQL
+let cachedPgTables: PgTableMeta[] | null = null;
 
 interface QuickFilterState {
   dataset: 'galbot_v22' | 'kupasi_v21' | 'scene_task' | 'xindongli';
@@ -206,12 +214,14 @@ export const QueryWorkbenchPage: React.FC = () => {
   const [saveTplOpen, setSaveTplOpen] = React.useState(false);
   const [savingTpl, setSavingTpl] = React.useState(false);
   const [tplForm] = Form.useForm<TemplateFormValues>();
+  const initializedSqlRef = React.useRef(false);
 
   const loadTemplates = React.useCallback(async () => {
     try {
       const list = await fetchSqlTemplates();
       setTemplates(list);
-      if (list.length > 0 && !sqlText) {
+      if (list.length > 0 && !initializedSqlRef.current) {
+        initializedSqlRef.current = true;
         setSelectedTplId(list[0].template_id);
         setSelectedDatasetType(list[0].dataset_type);
         setSqlText(list[0].sql_text);
@@ -219,12 +229,17 @@ export const QueryWorkbenchPage: React.FC = () => {
     } catch (err) {
       message.error(err instanceof Error ? err.message : '加载 SQL 模板失败');
     }
-  }, [sqlText]);
+  }, []);
 
-  const loadTables = React.useCallback(async () => {
+  const loadTables = React.useCallback(async (forceRefresh = false) => {
+    if (!forceRefresh && cachedPgTables !== null) {
+      setTables(cachedPgTables);
+      return;
+    }
     setLoadingTables(true);
     try {
       const list = await fetchPgTables();
+      cachedPgTables = list;
       setTables(list);
     } catch {
       // PG 未配置或暂时不可达时不阻断页面展示
@@ -235,7 +250,7 @@ export const QueryWorkbenchPage: React.FC = () => {
 
   React.useEffect(() => {
     void loadTemplates();
-    void loadTables();
+    void loadTables(false);
   }, [loadTemplates, loadTables]);
 
   const executePreview = React.useCallback(
@@ -343,7 +358,7 @@ export const QueryWorkbenchPage: React.FC = () => {
           }}
           onDeleteTemplate={(id) => void handleDeleteTemplate(id)}
           onInsertToken={(token) => setSqlText((prev) => `${prev}${prev.endsWith(' ') || prev === '' ? '' : ' '}${token}`)}
-          onRefreshTables={() => void loadTables()}
+          onRefreshTables={() => void loadTables(true)}
         />
       </div>
 
@@ -454,7 +469,22 @@ export const QueryWorkbenchPage: React.FC = () => {
               </Space>
             ) : null}
 
-            <SqlEditorPanel value={sqlText} tables={tables} onChange={setSqlText} />
+            <React.Suspense
+              fallback={
+                <div
+                  style={{
+                    height: 210,
+                    padding: 16,
+                    border: '1px solid var(--border-strong)',
+                    borderRadius: 6,
+                  }}
+                >
+                  <Skeleton active paragraph={{ rows: 5 }} title={false} />
+                </div>
+              }
+            >
+              <SqlEditorPanel value={sqlText} tables={tables} onChange={setSqlText} />
+            </React.Suspense>
             <QuotaFilterBar quota={quota} onChange={setQuota} />
           </div>
         </Card>
