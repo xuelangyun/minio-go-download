@@ -20,13 +20,15 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
-          if (id.includes('@uiw/react-codemirror') || id.includes('@codemirror/')) {
-            return 'vendor_editor';
-          }
-          if (id.includes('/antd/') || id.includes('\\antd\\') || id.includes('@ant-design/')) {
-            return 'vendor_antd';
-          }
-          if (id.includes('/react/') || id.includes('\\react\\') || id.includes('/react-dom/') || id.includes('\\react-dom\\') || id.includes('/zustand/') || id.includes('\\zustand\\')) {
+          const norm = id.replace(/\\/g, '/');
+          // 仅固定拆分极少变动的 React 核心依赖用于浏览器长效缓存；
+          // Antd 子组件与 CodeMirror 6 交由 Rollup 按 React.lazy 依赖图自动分包，
+          // 避免非首屏的 Form/Tabs/Drawer/Editor 被强行拉回首屏或引发循环依赖。
+          if (
+            norm.includes('/react/') ||
+            norm.includes('/react-dom/') ||
+            norm.includes('/zustand/')
+          ) {
             return 'vendor_react';
           }
           return undefined;

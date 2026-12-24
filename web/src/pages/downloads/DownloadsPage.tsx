@@ -41,8 +41,12 @@ import { DurationText } from '../../components/DurationText';
 import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
-import { LiveTuningDrawer } from './LiveTuningDrawer';
 import { RunItemsTable } from './RunItemsTable';
+
+// 按需懒加载「实时热调优」抽屉，避免首屏加载 Drawer/Form/InputNumber/Switch 等非首屏组件
+const LiveTuningDrawer = React.lazy(() =>
+  import('./LiveTuningDrawer').then((m) => ({ default: m.LiveTuningDrawer })),
+);
 
 const HIDE_CANCELLED_KEY = 'minio_dl_hide_cancelled_runs';
 
@@ -79,6 +83,7 @@ export const DownloadsPage: React.FC = () => {
   const [deletingRun, setDeletingRun] = React.useState(false);
   const [hideCancelled, setHideCancelled] = React.useState<boolean>(() => readHideCancelledPref());
   const [tuningOpen, setTuningOpen] = React.useState(false);
+  const [tuningMounted, setTuningMounted] = React.useState(false);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
@@ -337,7 +342,13 @@ export const DownloadsPage: React.FC = () => {
                 </Button>
               </Popconfirm>
             ) : null}
-            <Button icon={<ThunderboltOutlined />} onClick={() => setTuningOpen(true)}>
+            <Button
+              icon={<ThunderboltOutlined />}
+              onClick={() => {
+                setTuningMounted(true);
+                setTuningOpen(true);
+              }}
+            >
               实时热调优
             </Button>
             <Button
@@ -433,19 +444,23 @@ export const DownloadsPage: React.FC = () => {
         </>
       ) : null}
 
-      <LiveTuningDrawer
-        open={tuningOpen}
-        onClose={() => setTuningOpen(false)}
-        runId={activeRunId}
-        runStatus={curStatus}
-        runDisks={detail?.disks ?? []}
-        liveDisks={liveRun?.disks ?? []}
-        onPauseDisk={handlePauseDisk}
-        onResumeDisk={handleResumeDisk}
-        onChanged={() => {
-          void loadDetail();
-        }}
-      />
+      {tuningMounted ? (
+        <React.Suspense fallback={null}>
+          <LiveTuningDrawer
+            open={tuningOpen}
+            onClose={() => setTuningOpen(false)}
+            runId={activeRunId}
+            runStatus={curStatus}
+            runDisks={detail?.disks ?? []}
+            liveDisks={liveRun?.disks ?? []}
+            onPauseDisk={handlePauseDisk}
+            onResumeDisk={handleResumeDisk}
+            onChanged={() => {
+              void loadDetail();
+            }}
+          />
+        </React.Suspense>
+      ) : null}
     </Space>
   );
 };

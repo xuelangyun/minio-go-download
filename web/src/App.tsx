@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Badge, Button, Layout, Menu, Modal, Select, Space, Spin, Tabs, Tag, message } from 'antd';
+import { Alert, Badge, Button, Layout, Menu, Modal, Select, Space, Spin, Tag, message } from 'antd';
 import {
   CloudDownloadOutlined,
   ConsoleSqlOutlined,
@@ -8,7 +8,6 @@ import {
   PoweroffOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
-  SettingOutlined,
   WifiOutlined,
 } from '@ant-design/icons';
 import type { MenuProps } from 'antd';
@@ -38,14 +37,9 @@ const DisksPage = React.lazy(() =>
     default: m.DisksPage,
   })),
 );
-const CheckerCenterPage = React.lazy(() =>
-  import('./pages/checker-settings/CheckerCenterPage').then((m) => ({
-    default: m.CheckerCenterPage,
-  })),
-);
-const SettingsPage = React.lazy(() =>
-  import('./pages/checker-settings/SettingsPage').then((m) => ({
-    default: m.SettingsPage,
+const CheckerSettingsPage = React.lazy(() =>
+  import('./pages/checker-settings/CheckerSettingsPage').then((m) => ({
+    default: m.CheckerSettingsPage,
   })),
 );
 
@@ -61,8 +55,6 @@ const THEME_OPTIONS: { label: string; value: ThemePreference }[] = [
 export const App: React.FC = () => {
   const activePage = useAppStore((s) => s.activePage);
   const setActivePage = useAppStore((s) => s.setActivePage);
-  const checkerTab = useAppStore((s) => s.checkerSettingsTab);
-  const setCheckerTab = useAppStore((s) => s.setCheckerSettingsTab);
   const themePreference = useAppStore((s) => s.themePreference);
   const setThemePreference = useAppStore((s) => s.setThemePreference);
 
@@ -241,34 +233,7 @@ export const App: React.FC = () => {
       case 'disks':
         return <DisksPage />;
       case 'checker-settings':
-        return (
-          <Tabs
-            activeKey={checkerTab}
-            onChange={(k) => setCheckerTab(k as 'checker' | 'settings')}
-            items={[
-              {
-                key: 'checker',
-                label: (
-                  <Space size={6}>
-                    <SafetyCertificateOutlined />
-                    <span>PG 核查中心</span>
-                  </Space>
-                ),
-                children: <CheckerCenterPage />,
-              },
-              {
-                key: 'settings',
-                label: (
-                  <Space size={6}>
-                    <SettingOutlined />
-                    <span>系统设置与连通性</span>
-                  </Space>
-                ),
-                children: <SettingsPage />,
-              },
-            ]}
-          />
-        );
+        return <CheckerSettingsPage />;
     }
   };
 
