@@ -47,6 +47,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const label = live?.label ?? fallbackDisk.label;
   const mountPoint = live?.mount_point ?? fallbackDisk.mount_point;
   const mediaType = live?.media_type ?? '';
+  const benchmarkSpeed = live?.benchmark_speed_mbps ?? 0;
   const state = live?.runtime_state ?? fallbackDisk.runtime_state;
   const speed = live?.speed_mbps ?? 0;
   const assigned = live?.assigned_items ?? fallbackDisk.assigned_items;
@@ -74,8 +75,8 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const progressStatus =
     state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive ? 'active' : 'normal';
 
-  // 中文磁盘 IO 繁忙度判读（区分「排队/链路拥堵」与真实「磁头满载」）
-  const ioAnalysis = analyzeDiskIO(io, mediaType);
+  // 中文磁盘 IO 繁忙度判读（区分「排队/链路拥堵」、SSD「持续写入」与真实「满载」）
+  const ioAnalysis = analyzeDiskIO(io, mediaType, benchmarkSpeed);
   const ioStatusText = ioAnalysis.label;
   const ioUtilColor = ioAnalysis.color;
   const ioHighLatency = ioAnalysis.highLatency;
@@ -102,8 +103,10 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     if (io?.supported && ioAnalysis.congested) {
       return '疑似硬盘盒/单线排队拥堵（非单盘写满），建议减并发或分线';
     }
-    if (io?.supported && io.write_await_ms >= 100) {
-      return '写延迟偏高，可能存在磁头寻道竞争或叠瓦盘缓外降速';
+    if (io?.supported && io.write_await_ms >= (mediaType === 'SSD' ? 30 : 100)) {
+      return mediaType === 'SSD'
+        ? '写延迟偏高，可能已写穿 SLC 缓存进入缓外降速，或受 USB 链路限制'
+        : '写延迟偏高，可能存在磁头寻道竞争或叠瓦盘缓外降速';
     }
     if (serialWriteActive && bufferPct >= 85) {
       return '磁盘已达物理上限，缓冲高位反压上游，无需再加并发';
@@ -111,14 +114,17 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     if (serialWriteActive && bufferPct <= 20 && activeFiles > 0) {
       return '缓冲低位、瓶颈偏上游读端，可适当提高并发';
     }
-    if (io?.supported && io.util_pct >= 90) {
-      return '正在高吞吐满载顺序写入';
+    if (io?.supported && ioAnalysis.saturated) {
+      return mediaType === 'SSD' ? 'SSD 正在高吞吐满载写入' : '正在高吞吐满载顺序写入';
+    }
+    if (io?.supported && mediaType === 'SSD' && io.util_pct >= 90) {
+      return 'SSD 持续写入中（写延迟低，盘端仍有余量）';
     }
     if (activeFiles > 0 || speed > 0.1) {
       return mediaType === 'HDD' ? '机械盘稳定顺序落盘中' : '磁盘高速写入中';
     }
     return '在线待命';
-  }, [state, lastError, isRunActive, io, ioAnalysis.congested, serialWriteActive, bufferPct, activeFiles, speed, mediaType]);
+  }, [state, lastError, isRunActive, io, ioAnalysis.congested, ioAnalysis.saturated, serialWriteActive, bufferPct, activeFiles, speed, mediaType]);
 
   const handleTogglePause = async (pause: boolean) => {
     setToggling(true);

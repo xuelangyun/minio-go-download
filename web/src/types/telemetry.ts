@@ -11,6 +11,8 @@ export interface DiskTelemetry {
   mount_point: string;
   /** 磁盘介质类型（SSD/HDD） */
   media_type?: string;
+  /** 最近一次单盘顺序写基准测速值（MB/s，0 或未返回表示未测速） */
+  benchmark_speed_mbps?: number;
   /** 运行状态枚举 */
   runtime_state: string;
   /** 瞬时写入速率（MB/s） */

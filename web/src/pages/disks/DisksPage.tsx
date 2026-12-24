@@ -232,7 +232,7 @@ export const DisksPage: React.FC = () => {
         render: (_, d) => {
           if (!d.online) return <span style={{ color: '#8c8c8c', fontSize: 12 }}>离线</span>;
           const io = d.io;
-          const ioAnalysis = analyzeDiskIO(io, d.media_type);
+          const ioAnalysis = analyzeDiskIO(io, d.media_type, d.last_speed_mbps);
           if (!io || !ioAnalysis.supported) {
             return <span style={{ color: '#8c8c8c', fontSize: 12 }}>不支持块 IO 采样</span>;
           }

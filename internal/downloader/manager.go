@@ -544,10 +544,12 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		knownDisks[d.DiskUUID] = struct{}{}
 		reserve := tuning.DefaultReserveBytes
 		conc := tuning.DefaultDiskConcurrency
+		benchSpeed := 0.0
 		online := false
 		if rv, ok := regMap[d.DiskUUID]; ok {
 			reserve = rv.ReserveBytes
 			conc = rv.MaxConcurrency
+			benchSpeed = rv.LastSpeedMBps
 			if rv.Online && rv.Enabled {
 				prevMount, prevRoot, prevState := d.MountPoint, d.DataRoot, d.RuntimeState
 				d.MountPoint = rv.MountPoint
@@ -587,6 +589,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		}
 
 		w := NewDiskWorker(ar, d, reserve, conc, nil)
+		w.SetBenchmarkSpeed(benchSpeed)
 		w.SetInitialDBPending(diskPending)
 		if initialDiskGroups != nil {
 			w.AddTaskGroups(initialDiskGroups[d.DiskUUID]...)
@@ -745,6 +748,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string) e
 		}
 		_ = m.store.UpsertDownloadRunDisk(ctx, newDisk)
 		w := NewDiskWorker(ar, newDisk, rv.ReserveBytes, rv.MaxConcurrency, nil)
+		w.SetBenchmarkSpeed(rv.LastSpeedMBps)
 		ar.workers[rv.DiskUUID] = w
 		ar.workerOrder = append(ar.workerOrder, rv.DiskUUID)
 		ar.workerCount.Store(int32(len(ar.workerOrder)))

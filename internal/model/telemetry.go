@@ -6,6 +6,7 @@ type DiskTelemetry struct {
 	Label              string  `json:"label"`                // 磁盘备注名
 	MountPoint         string  `json:"mount_point"`          // 挂载点
 	MediaType          string  `json:"media_type"`           // 磁盘介质类型（SSD/HDD，未知为空）
+	BenchmarkSpeedMBps float64 `json:"benchmark_speed_mbps,omitempty"` // 最近一次顺序写基准测速值（MB/s，0 表示未测速）
 	RuntimeState       string  `json:"runtime_state"`        // ONLINE/WAITING_RECONNECT/OFFLINE/FULL
 	SpeedMBps          float64      `json:"speed_mbps"`           // 瞬时写入速率（MB/s）
 	TotalBytes         int64        `json:"total_bytes"`          // 磁盘总容量字节（用于计算空间水位百分比）

@@ -32,6 +32,7 @@ type DiskWorker struct {
 
 	mu                    sync.Mutex
 	mediaType             string // 磁盘介质类型（SSD/HDD，Linux 通过 sysfs rotational 自动识别）
+	benchmarkSpeedMBps    float64 // 最近一次单盘顺序写基准测速值（MB/s，供前端区分 SSD 持续写入与真正满载）
 	reserveBytes          int64
 	concurrency           int
 	mountPoint            string
@@ -277,6 +278,16 @@ func (w *DiskWorker) ApplyDiskConfig(maxConcurrency int, reserveBytes int64) {
 	w.mu.Unlock()
 	w.largeFileSem.SetLimit(maxConcurrency)
 	w.signalNotify()
+}
+
+// SetBenchmarkSpeed 记录最近一次单盘顺序写基准测速值（MB/s），供前端监控判读 SSD 负载参考。
+func (w *DiskWorker) SetBenchmarkSpeed(speedMBps float64) {
+	if speedMBps < 0 {
+		speedMBps = 0
+	}
+	w.mu.Lock()
+	w.benchmarkSpeedMBps = speedMBps
+	w.mu.Unlock()
 }
 
 // ReserveBytes 线程安全返回本盘当前安全预留空间字节数。
@@ -654,6 +665,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	state := w.state
 	mp := w.mountPoint
 	mt := w.mediaType
+	benchSpeed := w.benchmarkSpeedMBps
 	reserveBytes := w.reserveBytes
 	lastErr := w.lastError
 	sw := w.serialWriter
@@ -710,6 +722,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		Label:              w.label,
 		MountPoint:         mp,
 		MediaType:          mt,
+		BenchmarkSpeedMBps: benchSpeed,
 		RuntimeState:       state,
 		SpeedMBps:          speedMBps,
 		TotalBytes:         totalBytes,
