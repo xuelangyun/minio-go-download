@@ -635,8 +635,8 @@ func TestCreateAndStartRunDoesNotAttachUnselectedDisks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取磁盘剩余空间失败: %v", err)
 	}
-	// 让已选盘刚好仅容得下 item1 (1024B)，容不下 item2 (4096B)；未选盘有充足空间且处于 online+enabled
-	selReserve := sp.FreeBytes - 2048
+	// 让已选盘刚好仅容得下 item1 (16MiB)，容不下 item2 (512MiB)，留足裕量抵消 CI Runner 并发释放几 MB 临时文件的空间波动
+	selReserve := sp.FreeBytes - 64*1024*1024
 	if selReserve < 0 {
 		t.Fatalf("测试盘可用空间不足: %d", sp.FreeBytes)
 	}
@@ -672,8 +672,8 @@ func TestCreateAndStartRunDoesNotAttachUnselectedDisks(t *testing.T) {
 		CreatedAt:  now,
 		UpdatedAt:  now,
 	}, []model.ManifestItem{
-		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: 1024},
-		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g2", FolderName: "ep_2", LocalRelPath: "g2/ep_2", ExpectedSize: 4096},
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: 16 * 1024 * 1024},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g2", FolderName: "ep_2", LocalRelPath: "g2/ep_2", ExpectedSize: 512 * 1024 * 1024},
 	})
 	if err != nil {
 		t.Fatalf("创建测试清单失败: %v", err)
