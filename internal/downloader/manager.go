@@ -3,8 +3,6 @@ package downloader
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -242,9 +240,8 @@ func (m *Manager) CancelRun(ctx context.Context, runID string) error {
 
 	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
 	if err == nil {
-		safeRun := disk.SanitizePathSegment(runID, 64)
 		for _, d := range detail.Disks {
-			_ = os.RemoveAll(disk.ToOSSafePath(filepath.Join(d.DataRoot, ".staging", safeRun)))
+			cleanupRunStagingDir(d.DataRoot, runID)
 		}
 	}
 	return m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusCancelled, "用户手动取消批次", true)
@@ -856,6 +853,22 @@ func (ar *activeRun) exportAllDiskCSVs(ctx context.Context) {
 	}
 }
 
+// cleanupAllDiskStagingDirs 批次结束后清理各可访问绑定盘的 .staging/<run_id> 及空 .staging 根目录。
+func (ar *activeRun) cleanupAllDiskStagingDirs() {
+	ar.mu.Lock()
+	workers := make([]*DiskWorker, 0, len(ar.workerOrder))
+	for _, du := range ar.workerOrder {
+		if w, ok := ar.workers[du]; ok {
+			workers = append(workers, w)
+		}
+	}
+	ar.mu.Unlock()
+
+	for _, w := range workers {
+		w.CleanupRunStagingDir()
+	}
+}
+
 // reassignItemsFromDisk 将掉线盘或满盘的未完成项按亲和性与剩余空间改派到其他健康盘；无盘可用时挂起 PAUSED_WAIT_DISK。
 func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID string, items []model.DownloadRunItemView, reason string) {
 	if len(items) == 0 {
@@ -1010,13 +1023,18 @@ func (ar *activeRun) checkCompletion(ctx context.Context) {
 	cancel := ar.cancelFunc
 	ar.mu.Unlock()
 
-	// 批次结束收尾：确保所有含已完成条目的目标盘均已原子落盘最新随盘交付清单
+	// 批次结束收尾：确保所有含已完成条目的目标盘均已原子落盘最新随盘交付清单，并清理本批次 .staging 目录
 	ar.exportAllDiskCSVs(context.Background())
+	ar.cleanupAllDiskStagingDirs()
 
-	_ = ar.mgr.store.SyncDownloadRunStats(context.Background(), ar.runID, finalStatus, "", true)
-	ar.mgr.mu.Lock()
-	delete(ar.mgr.activeRuns, ar.runID)
-	ar.mgr.mu.Unlock()
+	if ar.mgr != nil && ar.mgr.store != nil {
+		_ = ar.mgr.store.SyncDownloadRunStats(context.Background(), ar.runID, finalStatus, "", true)
+	}
+	if ar.mgr != nil {
+		ar.mgr.mu.Lock()
+		delete(ar.mgr.activeRuns, ar.runID)
+		ar.mgr.mu.Unlock()
+	}
 	if cancel != nil {
 		cancel()
 	}

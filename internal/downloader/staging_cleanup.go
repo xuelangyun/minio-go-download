@@ -50,6 +50,19 @@ func cleanupOrphanStagingDirs(dataRoot string, activeRunIDs map[string]struct{})
 	return removedDirs, reclaimedBytes
 }
 
+// cleanupRunStagingDir 清理指定磁盘下当前批次的 .staging/<run_id> 目录；
+// 若清理后 .staging 根目录已为空，则顺手删除空 .staging（os.Remove 仅删除空目录，不影响其他并发活跃批次）。
+func cleanupRunStagingDir(dataRoot, runID string) {
+	if dataRoot == "" {
+		return
+	}
+	stagingRoot := filepath.Join(dataRoot, ".staging")
+	if safeRun := disk.SanitizePathSegment(runID, 64); safeRun != "" {
+		_ = os.RemoveAll(disk.ToOSSafePath(filepath.Join(stagingRoot, safeRun)))
+	}
+	_ = os.Remove(disk.ToOSSafePath(stagingRoot))
+}
+
 func dirTotalBytes(root string) int64 {
 	var total int64
 	_ = filepath.WalkDir(disk.ToOSSafePath(root), func(_ string, d fs.DirEntry, err error) error {

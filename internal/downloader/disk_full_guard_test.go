@@ -166,3 +166,143 @@ func TestCleanupOrphanStagingDirs(t *testing.T) {
 		t.Fatalf("过期旧批次 run_old_2 应已被清理")
 	}
 }
+
+func TestCleanupRunStagingDir(t *testing.T) {
+	t.Run("removes_run_dir_and_empty_staging_root", func(t *testing.T) {
+		dataRoot := t.TempDir()
+		formalFile := filepath.Join(dataRoot, "task_a", "ep1", "ok.bin")
+		runStaging := filepath.Join(dataRoot, ".staging", "run_done_1")
+		if err := os.MkdirAll(filepath.Dir(formalFile), 0o755); err != nil {
+			t.Fatalf("创建正式目录失败: %v", err)
+		}
+		if err := os.WriteFile(formalFile, []byte("ok"), 0o644); err != nil {
+			t.Fatalf("写入正式文件失败: %v", err)
+		}
+		if err := os.MkdirAll(runStaging, 0o755); err != nil {
+			t.Fatalf("创建 .staging 批次目录失败: %v", err)
+		}
+
+		cleanupRunStagingDir(dataRoot, "run_done_1")
+
+		if _, err := os.Stat(runStaging); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("当前批次 .staging/<run_id> 应被清理")
+		}
+		if _, err := os.Stat(filepath.Join(dataRoot, ".staging")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("空的 .staging 根目录应被一并删除")
+		}
+		if _, err := os.Stat(formalFile); err != nil {
+			t.Fatalf("正式数据文件不应受影响: %v", err)
+		}
+	})
+
+	t.Run("keeps_non_empty_staging_root_for_other_runs", func(t *testing.T) {
+		dataRoot := t.TempDir()
+		doneDir := filepath.Join(dataRoot, ".staging", "run_done_2")
+		otherFile := filepath.Join(dataRoot, ".staging", "run_other_active", "ep1", "part.bin")
+		if err := os.MkdirAll(doneDir, 0o755); err != nil {
+			t.Fatalf("创建已完成批次目录失败: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(otherFile), 0o755); err != nil {
+			t.Fatalf("创建其他批次目录失败: %v", err)
+		}
+		if err := os.WriteFile(otherFile, []byte("in-progress"), 0o644); err != nil {
+			t.Fatalf("写入其他批次文件失败: %v", err)
+		}
+
+		cleanupRunStagingDir(dataRoot, "run_done_2")
+
+		if _, err := os.Stat(doneDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("已完成批次目录应被清理")
+		}
+		if _, err := os.Stat(otherFile); err != nil {
+			t.Fatalf("其他活跃批次 .staging 内容不应受影响: %v", err)
+		}
+	})
+}
+
+func TestCheckCompletionCleansStagingDirs(t *testing.T) {
+	runID := "run_068a5692-c8d7-4c9b-b271-a3eba24ba303"
+	disk1Root := t.TempDir()
+	disk2Root := t.TempDir()
+	disk3Root := t.TempDir()
+
+	// disk1 (ONLINE): 仅剩当前批次空目录 -> .staging/<run_id> 和 .staging 均应清理
+	disk1RunDir := filepath.Join(disk1Root, ".staging", runID)
+	if err := os.MkdirAll(disk1RunDir, 0o755); err != nil {
+		t.Fatalf("准备 disk1 暂存目录失败: %v", err)
+	}
+
+	// disk2 (FULL): 存在当前批次空目录 + 其他活跃批次文件 -> 仅删当前批次目录，保留 .staging 与其他批次
+	disk2RunDir := filepath.Join(disk2Root, ".staging", runID)
+	disk2OtherFile := filepath.Join(disk2Root, ".staging", "run_another", "ep_1", "tmp.bin")
+	if err := os.MkdirAll(disk2RunDir, 0o755); err != nil {
+		t.Fatalf("准备 disk2 暂存目录失败: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(disk2OtherFile), 0o755); err != nil {
+		t.Fatalf("准备 disk2 其他批次目录失败: %v", err)
+	}
+	if err := os.WriteFile(disk2OtherFile, []byte("busy"), 0o644); err != nil {
+		t.Fatalf("写入 disk2 其他批次文件失败: %v", err)
+	}
+
+	// disk3 (OFFLINE): 离线盘跳过清理
+	disk3RunDir := filepath.Join(disk3Root, ".staging", runID)
+	if err := os.MkdirAll(disk3RunDir, 0o755); err != nil {
+		t.Fatalf("准备 disk3 暂存目录失败: %v", err)
+	}
+
+	mgr := &Manager{
+		activeRuns: make(map[string]*activeRun),
+	}
+	ar := &activeRun{
+		mgr:         mgr,
+		runID:       runID,
+		status:      model.RunStatusRunning,
+		workers:     make(map[string]*DiskWorker),
+		workerOrder: []string{"disk-1", "disk-2", "disk-3"},
+	}
+	mgr.activeRuns[runID] = ar
+
+	ar.workers["disk-1"] = &DiskWorker{
+		run:         ar,
+		diskUUID:    "disk-1",
+		dataRoot:    disk1Root,
+		state:       model.DiskStateOnline,
+		dbExhausted: true,
+	}
+	ar.workers["disk-2"] = &DiskWorker{
+		run:         ar,
+		diskUUID:    "disk-2",
+		dataRoot:    disk2Root,
+		state:       model.DiskStateFull,
+		dbExhausted: true,
+	}
+	ar.workers["disk-3"] = &DiskWorker{
+		run:         ar,
+		diskUUID:    "disk-3",
+		dataRoot:    disk3Root,
+		state:       model.DiskStateOffline,
+		dbExhausted: true,
+	}
+
+	ar.checkCompletion(context.Background())
+
+	if ar.status != model.RunStatusCompleted {
+		t.Fatalf("期望批次状态为 COMPLETED，实际=%s", ar.status)
+	}
+	if _, stillActive := mgr.activeRuns[runID]; stillActive {
+		t.Fatalf("批次完成后应从 activeRuns 移除")
+	}
+	if _, err := os.Stat(filepath.Join(disk1Root, ".staging")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ONLINE 盘空 .staging 应已被清理")
+	}
+	if _, err := os.Stat(disk2RunDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("FULL 盘当前批次 .staging/<run_id> 应已被清理")
+	}
+	if _, err := os.Stat(disk2OtherFile); err != nil {
+		t.Fatalf("FULL 盘其他批次 .staging 内容不应被删除: %v", err)
+	}
+	if _, err := os.Stat(disk3RunDir); err != nil {
+		t.Fatalf("OFFLINE 盘不应被触发清理: %v", err)
+	}
+}

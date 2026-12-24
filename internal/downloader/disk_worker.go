@@ -648,6 +648,29 @@ func (w *DiskWorker) ExportManifestCSV(ctx context.Context, force bool) error {
 	return nil
 }
 
+// CleanupRunStagingDir 在本盘仍处于可访问且挂载完整状态时，清理当前批次的 .staging/<run_id> 及空 .staging 目录。
+func (w *DiskWorker) CleanupRunStagingDir() {
+	if w.run == nil {
+		return
+	}
+	w.mu.Lock()
+	state := w.state
+	mp := w.mountPoint
+	dr := w.dataRoot
+	devID := w.expectedDevID
+	w.mu.Unlock()
+
+	if dr == "" || state == model.DiskStateOffline || state == model.DiskStateWaitingReconnect {
+		return
+	}
+	if mp != "" {
+		if err := disk.CheckMountIntegrity(mp, devID); err != nil {
+			return
+		}
+	}
+	cleanupRunStagingDir(dr, w.run.runID)
+}
+
 // StateSnapshot 返回当前单盘状态、挂载路径与错误。
 func (w *DiskWorker) StateSnapshot() (state, mountPoint, dataRoot, lastErr string) {
 	w.mu.Lock()
