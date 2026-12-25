@@ -135,4 +135,17 @@ func TestSQLiteSeedAndRuntimeUpdate(t *testing.T) {
 	if bigBuf.SerialWriteMode != model.SerialWriteModeAuto || bigBuf.DiskMemBufferMB != 128 || bigBuf.SerialFlushChunkMB != 16 {
 		t.Fatalf("串行写参数下限/非法值规范化异常: %+v", bigBuf)
 	}
+
+	// 验证单盘并发 Episode 上限已放宽至 16 且超限值钳制到 16
+	epTuning := DefaultConfig().DownloadTuning
+	epTuning.EpisodeConcurrencyPerDisk = 12
+	NormalizeTuningConfig(&epTuning)
+	if epTuning.EpisodeConcurrencyPerDisk != 12 {
+		t.Fatalf("EpisodeConcurrencyPerDisk=12 应被保留，实际=%d", epTuning.EpisodeConcurrencyPerDisk)
+	}
+	epTuning.EpisodeConcurrencyPerDisk = 32
+	NormalizeTuningConfig(&epTuning)
+	if epTuning.EpisodeConcurrencyPerDisk != 16 {
+		t.Fatalf("EpisodeConcurrencyPerDisk=32 应钳制到 16，实际=%d", epTuning.EpisodeConcurrencyPerDisk)
+	}
 }

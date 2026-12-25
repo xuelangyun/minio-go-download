@@ -40,7 +40,7 @@ const (
 type DownloadTuningConfig struct {
 	DefaultReserveBytes       int64  `json:"default_reserve_bytes"`        // 默认单盘安全预留空间（默认 5GB）
 	DefaultDiskConcurrency    int    `json:"default_disk_concurrency"`     // 默认单盘大文件并发写流数（1~16，默认 4）
-	EpisodeConcurrencyPerDisk int    `json:"episode_concurrency_per_disk"` // 单盘并发 Episode 流水线数（1~6，默认 2，支持运行中热更新）
+	EpisodeConcurrencyPerDisk int    `json:"episode_concurrency_per_disk"` // 单盘并发 Episode 流水线数（1~16，默认 2，支持运行中热更新）
 	SmallFileConcurrency      int    `json:"small_file_concurrency"`       // 单盘小文件独立并发流数（1~16，默认 6，不抢占大文件槽位）
 	SmallFileThresholdBytes   int64  `json:"small_file_threshold_bytes"`   // 大小文件分流阈值（默认 4MB，小于该值走小文件轻量槽）
 	EnableFileFsync           bool   `json:"enable_file_fsync"`            // 是否启用逐文件强制 f.Sync() 落盘（默认 false，依赖 .staging + 原子 Rename 保障完整性）

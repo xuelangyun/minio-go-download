@@ -114,8 +114,8 @@ func NormalizeTuningConfig(t *model.DownloadTuningConfig) {
 	}
 	if t.EpisodeConcurrencyPerDisk < 1 {
 		t.EpisodeConcurrencyPerDisk = def.EpisodeConcurrencyPerDisk
-	} else if t.EpisodeConcurrencyPerDisk > 6 {
-		t.EpisodeConcurrencyPerDisk = 6
+	} else if t.EpisodeConcurrencyPerDisk > 16 {
+		t.EpisodeConcurrencyPerDisk = 16
 	}
 	if t.SmallFileConcurrency < 1 {
 		t.SmallFileConcurrency = def.SmallFileConcurrency

@@ -384,14 +384,14 @@ export const SettingsPage: React.FC = () => {
               <Form.Item
                 label={
                   <Space size={4}>
-                    <span>单盘并发 Episode 数 (1~6)</span>
+                    <span>单盘并发 Episode 数 (1~16)</span>
                     <Tag color="green">即时热生效</Tag>
                   </Space>
                 }
                 name="episode_concurrency_per_disk"
-                extra="每块目标盘同时推进的 Episode 流水线数（推荐 2~3）。可消除尾部单文件拖尾与慢盘队头阻塞，让多组 Erasure Set 持续并行。"
+                extra="每块目标盘同时推进的 Episode 流水线数（机械盘建议 2~6，SSD 小目录批次可调高至 8~16）。"
               >
-                <InputNumber min={1} max={6} style={{ width: '100%' }} />
+                <InputNumber min={1} max={16} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col xs={24} md={6}>

@@ -44,9 +44,9 @@ func NewHighThroughputTransport() *http.Transport {
 		}).DialContext,
 		ForceAttemptHTTP2:     false,
 		DisableCompression:    true, // 视频与 mcap 为二进制/已压缩流，禁用 gzip 节省 CPU
-		MaxIdleConns:          256,
-		MaxIdleConnsPerHost:   128,
-		MaxConnsPerHost:       128,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   256,
+		MaxConnsPerHost:       256,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -78,6 +78,15 @@ func (c *Client) Raw() (*minio.Client, error) {
 	}
 	c.raw = cli
 	return cli, nil
+}
+
+// Core 获取底层 minio.Core 实例（直读原生响应流，绕过高级 Client.GetObject 中转协程与逐次 Read 加锁）。
+func (c *Client) Core() (*minio.Core, error) {
+	raw, err := c.Raw()
+	if err != nil {
+		return nil, err
+	}
+	return &minio.Core{Client: raw}, nil
 }
 
 // Reconfigure 替换 MinIO 配置并清空桶缓存与旧客户端。

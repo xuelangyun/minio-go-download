@@ -522,14 +522,14 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = React.memo(({
                 <Form.Item
                   label={
                     <Space size={4}>
-                      <span>单盘并发 Episode 数 (1~6)</span>
+                      <span>单盘并发 Episode 数 (1~16)</span>
                       <Tag color="green">即时热生效</Tag>
                     </Space>
                   }
                   name="episode_concurrency_per_disk"
-                  extra="每块目标盘同时推进的 Episode 条数。设为 2~3 可消除尾部拖尾与慢盘队头阻塞，让多组 Erasure Set 持续并行读取。"
+                  extra="每块目标盘同时推进的 Episode 条数。机械盘建议 2~6，SSD 小目录批次可调高至 8~16 配合预列举流水线消除空等。"
                 >
-                  <InputNumber min={1} max={6} style={{ width: '100%' }} />
+                  <InputNumber min={1} max={16} style={{ width: '100%' }} />
                 </Form.Item>
               </Col>
               <Col xs={24} sm={12}>

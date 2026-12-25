@@ -34,22 +34,68 @@ type EpisodeTransferResult struct {
 	ActualBytes  int64 // 实际落盘总字节
 }
 
+// RemoteObjectInfo 描述从 MinIO 前缀列举得到的单个远端对象元数据。
+type RemoteObjectInfo struct {
+	Key  string // 对象完整键名
+	Size int64  // 对象字节大小
+	ETag string // 去除双引号后的对象 ETag
+}
+
+// ListEpisodeRemoteObjects 递归列举指定 bucket/prefix 下的全部真实文件（保留 45s 超时与 ctx 取消语义）。
+func ListEpisodeRemoteObjects(ctx context.Context, cli *minio.Client, bucket, prefix string) ([]RemoteObjectInfo, error) {
+	var objs []RemoteObjectInfo
+	listCtx, listCancel := context.WithTimeout(ctx, 45*time.Second)
+	defer listCancel()
+
+	// 继续使用带 ctx 的 ListObjects 而非 minio.Core.ListObjectsV2（v7.0.84 内部硬编码 context.Background()）
+	objCh := cli.ListObjects(listCtx, bucket, minio.ListObjectsOptions{
+		Prefix:    prefix,
+		Recursive: true,
+	})
+	for obj := range objCh {
+		if obj.Err != nil {
+			return nil, wrapRemoteReadError("列举 MinIO 前缀失败", bucket+"/"+prefix, obj.Err)
+		}
+		if strings.HasSuffix(obj.Key, "/") {
+			continue
+		}
+		objs = append(objs, RemoteObjectInfo{
+			Key:  obj.Key,
+			Size: obj.Size,
+			ETag: strings.Trim(obj.ETag, `"`),
+		})
+	}
+	return objs, nil
+}
+
+// openMinioObjectStream 使用 minio.Core.GetObject 直连读取原生 HTTP 响应体，避免 Client.GetObject 的中转协程与每次 Read 互斥锁。
+func openMinioObjectStream(ctx context.Context, cli *minio.Client, bucket, key string, getOpts minio.GetObjectOptions) (io.ReadCloser, error) {
+	core := minio.Core{Client: cli}
+	body, _, _, err := core.GetObject(ctx, bucket, key, getOpts)
+	if err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
 // EpisodeTransferOptions 单条 episode 传输上下文与调优参数。
 type EpisodeTransferOptions struct {
-	MinioClient  *minio.Client                     // 高吞吐 MinIO 客户端
-	RunID        string                            // 批次 ID
-	MountPoint   string                            // 磁盘挂载点
-	DataRoot     string                            // 盘数据根目录
-	ReserveBytes int64                             // 安全预留空间字节
-	ExpectedDev  uint64                            // 挂载设备号（Linux 防卸载写爆根分区）
-	Tuning       model.DownloadTuningConfig        // 初始调优参数快照
-	GetTuning    func() model.DownloadTuningConfig // 实时读取最新热更新调优参数（非空时优先）
-	LargeFileSem *dynamicSemaphore                 // 单盘大文件并发流信号量（动态可调）
-	SmallFileSem *dynamicSemaphore                 // 单盘小文件独立并发槽位（动态可调，不抢占大文件流）
-	SerialWriter *SerialDiskWriter                 // 可选单盘串行顺序写引擎（非空时走大内存有界缓冲 + 单协程顺写）
-	OnBytes      func(delta int64)                 // 热路径字节原子增量回调
-	OnFileActive func(delta int32)                 // 活跃并发写文件数原子回调
-	dirCache     *sync.Map                         // 单条 Episode 内已创建父目录缓存，减少小文件重复 MkdirAll
+	MinioClient       *minio.Client                     // 高吞吐 MinIO 客户端
+	RunID             string                            // 批次 ID
+	MountPoint        string                            // 磁盘挂载点
+	DataRoot          string                            // 盘数据根目录
+	ReserveBytes      int64                             // 安全预留空间字节
+	ExpectedDev       uint64                            // 挂载设备号（Linux 防卸载写爆根分区）
+	Tuning            model.DownloadTuningConfig        // 初始调优参数快照
+	GetTuning         func() model.DownloadTuningConfig // 实时读取最新热更新调优参数（非空时优先）
+	LargeFileSem      *dynamicSemaphore                 // 单盘大文件并发流信号量（动态可调）
+	SmallFileSem      *dynamicSemaphore                 // 单盘小文件独立并发槽位（动态可调，不抢占大文件流）
+	SerialWriter      *SerialDiskWriter                 // 可选单盘串行顺序写引擎（非空时走大内存有界缓冲 + 单协程顺写）
+	PrefetchedObjects []RemoteObjectInfo                // 异步预列举已就绪的对象清单（非空时配合 PrefetchedListed 跳过重复列举）
+	PrefetchedListed  bool                              // 是否已完成预列举（用于区分真实空目录与未预列举）
+	OnBytes           func(delta int64)                 // 热路径字节原子增量回调
+	OnFileActive      func(delta int32)                 // 活跃并发写文件数原子回调
+	dirCache          *sync.Map                         // 单条 Episode 内已创建父目录缓存，减少小文件重复 MkdirAll
 }
 
 func (o EpisodeTransferOptions) effectiveTuning() model.DownloadTuningConfig {
@@ -71,36 +117,23 @@ func TransferEpisodeAtomic(
 		return EpisodeTransferResult{}, fmt.Errorf("%w: %v", ErrDiskIntegrityFailed, err)
 	}
 
-	// 2. ListObjectsV2 获取前缀下全部真实文件（不拦截 mcap 或视频缺失，原样拉取）
-	type remoteObj struct {
-		Key  string
-		Size int64
-		ETag string
-	}
-	var objs []remoteObj
+	// 2. 获取前缀下全部真实文件（优先复用异步预列举结果，不拦截 mcap 或视频缺失，原样拉取）
+	var objs []RemoteObjectInfo
 	var totalBytes int64
-
-	listCtx, listCancel := context.WithTimeout(ctx, 45*time.Second)
-	objCh := opts.MinioClient.ListObjects(listCtx, item.Bucket, minio.ListObjectsOptions{
-		Prefix:    item.MinioPrefix,
-		Recursive: true,
-	})
-	for obj := range objCh {
-		if obj.Err != nil {
-			listCancel()
-			return EpisodeTransferResult{}, wrapRemoteReadError("列举 MinIO 前缀失败", item.Bucket+"/"+item.MinioPrefix, obj.Err)
+	if opts.PrefetchedListed {
+		// 拷贝本地切片，避免后续降序排序修改外部预取切片
+		objs = make([]RemoteObjectInfo, len(opts.PrefetchedObjects))
+		copy(objs, opts.PrefetchedObjects)
+	} else {
+		var listErr error
+		objs, listErr = ListEpisodeRemoteObjects(ctx, opts.MinioClient, item.Bucket, item.MinioPrefix)
+		if listErr != nil {
+			return EpisodeTransferResult{}, listErr
 		}
-		if strings.HasSuffix(obj.Key, "/") {
-			continue
-		}
-		objs = append(objs, remoteObj{
-			Key:  obj.Key,
-			Size: obj.Size,
-			ETag: strings.Trim(obj.ETag, `"`),
-		})
-		totalBytes += obj.Size
 	}
-	listCancel()
+	for _, o := range objs {
+		totalBytes += o.Size
+	}
 
 	if len(objs) == 0 {
 		return EpisodeTransferResult{SkippedEmpty: true}, nil
@@ -198,49 +231,77 @@ func TransferEpisodeAtomic(
 		smallSem = largeSem
 	}
 
-	for _, o := range objs {
-		if fileCtx.Err() != nil {
-			break
-		}
-		rel := strings.TrimPrefix(o.Key, item.MinioPrefix)
-		rel = disk.SanitizeObjectRelPath(rel)
-		if rel == "" {
-			rel = disk.SanitizePathSegment(filepath.Base(o.Key), 120)
-		}
-		dstFile := filepath.Join(stagingDir, rel)
+	dispatchList := func(list []RemoteObjectInfo, sem *dynamicSemaphore) {
+		for _, o := range list {
+			if fileCtx.Err() != nil {
+				break
+			}
+			rel := strings.TrimPrefix(o.Key, item.MinioPrefix)
+			rel = disk.SanitizeObjectRelPath(rel)
+			if rel == "" {
+				rel = disk.SanitizePathSegment(filepath.Base(o.Key), 120)
+			}
+			dstFile := filepath.Join(stagingDir, rel)
 
-		// 实时读取大小文件分流阈值，分别申请对应动态信号量槽位
-		curTuning := opts.effectiveTuning()
-		threshold := curTuning.SmallFileThresholdBytes
+			if err := sem.Acquire(fileCtx); err != nil {
+				break
+			}
+
+			wg.Add(1)
+			objCopy := o
+			activeSem := sem
+			go func() {
+				defer wg.Done()
+				defer activeSem.Release()
+				if opts.OnFileActive != nil {
+					opts.OnFileActive(1)
+					defer opts.OnFileActive(-1)
+				}
+				written, dlErr := downloadSingleFileWithRetry(fileCtx, opts, item.Bucket, objCopy.Key, objCopy.Size, objCopy.ETag, dstFile)
+				if dlErr != nil {
+					recordErr(dlErr)
+					return
+				}
+				actualTotal.Add(written)
+			}()
+		}
+	}
+
+	if smallSem == largeSem {
+		dispatchList(objs, largeSem)
+	} else {
+		// 拆分大小文件切片并双协程并行派发，防止末尾小文件被 largeSem 阻塞形成队头等待
+		threshold := opts.effectiveTuning().SmallFileThresholdBytes
 		if threshold <= 0 {
 			threshold = 4 * 1024 * 1024
 		}
-		sem := largeSem
-		if o.Size < threshold {
-			sem = smallSem
+		var largeObjs []RemoteObjectInfo
+		var smallObjs []RemoteObjectInfo
+		for _, o := range objs {
+			if o.Size < threshold {
+				smallObjs = append(smallObjs, o)
+			} else {
+				largeObjs = append(largeObjs, o)
+			}
 		}
 
-		if err := sem.Acquire(fileCtx); err != nil {
-			break
+		var dispatchWG sync.WaitGroup
+		if len(largeObjs) > 0 {
+			dispatchWG.Add(1)
+			go func() {
+				defer dispatchWG.Done()
+				dispatchList(largeObjs, largeSem)
+			}()
 		}
-
-		wg.Add(1)
-		objCopy := o
-		activeSem := sem
-		go func() {
-			defer wg.Done()
-			defer activeSem.Release()
-			if opts.OnFileActive != nil {
-				opts.OnFileActive(1)
-				defer opts.OnFileActive(-1)
-			}
-			written, dlErr := downloadSingleFileWithRetry(fileCtx, opts, item.Bucket, objCopy.Key, objCopy.Size, objCopy.ETag, dstFile)
-			if dlErr != nil {
-				recordErr(dlErr)
-				return
-			}
-			actualTotal.Add(written)
-		}()
+		if len(smallObjs) > 0 {
+			dispatchWG.Add(1)
+			go func() {
+				defer dispatchWG.Done()
+				dispatchList(smallObjs, smallSem)
+			}()
+		}
+		// 必须先等派发协程全部完成 wg.Add，再调用 wg.Wait 避免竞态
+		dispatchWG.Wait()
 	}
 
 	wg.Wait()
@@ -377,7 +438,7 @@ func downloadStreamSerialBuffered(
 	etag string,
 	dstFile string,
 ) (int64, error) {
-	obj, err := opts.MinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	obj, err := openMinioObjectStream(ctx, opts.MinioClient, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return 0, wrapRemoteReadError("请求 MinIO 对象失败", key, err)
 	}
@@ -406,7 +467,7 @@ func downloadStreamSequential(
 		return 0, err
 	}
 
-	obj, err := opts.MinioClient.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
+	obj, err := openMinioObjectStream(ctx, opts.MinioClient, bucket, key, minio.GetObjectOptions{})
 	if err != nil {
 		return 0, wrapRemoteReadError("请求 MinIO 对象失败", key, err)
 	}
@@ -547,7 +608,7 @@ func downloadMultiRangeFile(
 				errMu.Unlock()
 				return
 			}
-			obj, err := opts.MinioClient.GetObject(partCtx, bucket, key, getOpts)
+			obj, err := openMinioObjectStream(partCtx, opts.MinioClient, bucket, key, getOpts)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {

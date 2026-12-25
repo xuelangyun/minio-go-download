@@ -1019,6 +1019,7 @@ func (w *DiskWorker) Run(ctx context.Context) {
 	var itemWG sync.WaitGroup
 	var onlineCtx context.Context
 	var onlineCancel context.CancelFunc
+	var prefetcher *episodePrefetcher
 
 	cancelOnlineAndWait := func() {
 		w.mu.Lock()
@@ -1033,6 +1034,10 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			onlineCancel = nil
 		}
 		onlineCtx = nil
+		if prefetcher != nil {
+			prefetcher.Close()
+			prefetcher = nil
+		}
 		itemWG.Wait()
 		w.stopSerialWriter()
 	}
@@ -1127,6 +1132,16 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			w.mu.Lock()
 			w.onlineCancel = onlineCancel
 			w.mu.Unlock()
+			if w.run != nil && w.run.mgr != nil && w.run.mgr.minioClient != nil {
+				mc := w.run.mgr.minioClient
+				prefetcher = newEpisodePrefetcher(onlineCtx, w.prefetchWorkerCount(), 32, func(pctx context.Context, bucket, prefix string) ([]RemoteObjectInfo, error) {
+					rawMinio, err := mc.Raw()
+					if err != nil {
+						return nil, err
+					}
+					return ListEpisodeRemoteObjects(pctx, rawMinio, bucket, prefix)
+				})
+			}
 		}
 
 		// 内存队列低水位时从 SQLite 游标分页续拉下一页（每页 2000 条）
@@ -1149,6 +1164,9 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			continue
 		}
 
+		// 等待并发槽位前提前投递队头前瞻目标，使 ListObjectsV2 与当前文件传输完全重叠
+		w.feedPrefetcher(prefetcher)
+
 		// 申请 1 个单盘 Episode 并发槽（支持运行时热调大立即唤醒、掉盘/满盘取消 onlineCtx 立即退出等待）
 		if err := w.episodeSem.Acquire(onlineCtx); err != nil {
 			continue
@@ -1159,8 +1177,10 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			w.episodeSem.Release()
 			continue
 		}
+		w.feedPrefetcher(prefetcher)
 
 		epCtx := onlineCtx
+		curPrefetcher := prefetcher
 		itemWG.Add(1)
 		go func(it model.DownloadRunItemView) {
 			defer itemWG.Done()
@@ -1168,9 +1188,63 @@ func (w *DiskWorker) Run(ctx context.Context) {
 				w.episodeSem.Release()
 				w.signalNotify()
 			}()
-			w.executeItem(ctx, epCtx, it)
+			w.executeItem(ctx, epCtx, it, curPrefetcher)
 		}(item)
 	}
+}
+
+// peekPrefetchTargets 只读查看队头前 limit 条待下条目并构造预列举目标（跳过空桶名，不修改队列状态）。
+func (w *DiskWorker) peekPrefetchTargets(limit int) []episodePrefetchTarget {
+	if limit <= 0 {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != model.DiskStateOnline || len(w.queue) == 0 {
+		return nil
+	}
+	n := len(w.queue)
+	if limit < n {
+		n = limit
+	}
+	targets := make([]episodePrefetchTarget, 0, n)
+	for i := 0; i < n; i++ {
+		it := w.queue[i]
+		if it.ID <= 0 || strings.TrimSpace(it.Bucket) == "" {
+			continue
+		}
+		targets = append(targets, episodePrefetchTarget{
+			ItemID:      it.ID,
+			Bucket:      it.Bucket,
+			MinioPrefix: it.MinioPrefix,
+		})
+	}
+	return targets
+}
+
+// prefetchWorkerCount 按磁盘介质返回后台异步预列举并发数（SSD 4 路，其余 2 路）。
+func (w *DiskWorker) prefetchWorkerCount() int {
+	w.mu.Lock()
+	mt := w.mediaType
+	w.mu.Unlock()
+	if mt == disk.MediaTypeSSD {
+		return 4
+	}
+	return 2
+}
+
+// feedPrefetcher 按当前 Episode 并发度的 2 倍（范围 8~24）补充预列举前瞻窗口。
+func (w *DiskWorker) feedPrefetcher(p *episodePrefetcher) {
+	if p == nil {
+		return
+	}
+	lookahead := w.episodeSem.Limit() * 2
+	if lookahead < 8 {
+		lookahead = 8
+	} else if lookahead > 24 {
+		lookahead = 24
+	}
+	p.Submit(w.peekPrefetchTargets(lookahead))
 }
 
 func (w *DiskWorker) controlSnapshot() (state string, needFailover bool, reason string) {
@@ -1256,7 +1330,7 @@ func (w *DiskWorker) waitForOtherInFlightForSpaceRecheck(ctx context.Context, se
 	}
 }
 
-func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.DownloadRunItemView) {
+func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.DownloadRunItemView, prefetcher *episodePrefetcher) {
 	if runCtx.Err() != nil || epCtx.Err() != nil {
 		return
 	}
@@ -1279,6 +1353,13 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	reserveBytes := w.reserveBytes
 	w.mu.Unlock()
 
+	var prefetchedObjs []RemoteObjectInfo
+	var prefetchedOK bool
+	if prefetcher != nil {
+		// 仅消费一次并在空间复检重试间复用，避免重复发起 ListObjectsV2
+		prefetchedObjs, prefetchedOK = prefetcher.Take(epCtx, item.ID)
+	}
+
 	getTuning := func() model.DownloadTuningConfig {
 		return w.run.mgr.runtimeCfg.Get().DownloadTuning
 	}
@@ -1288,17 +1369,19 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 		curTuning := getTuning()
 		serialWriter := w.acquireSerialWriter(curTuning)
 		res, txErr = TransferEpisodeAtomic(epCtx, item, EpisodeTransferOptions{
-			MinioClient:  rawMinio,
-			RunID:        w.run.runID,
-			MountPoint:   mp,
-			DataRoot:     dr,
-			ReserveBytes: reserveBytes,
-			ExpectedDev:  devID,
-			Tuning:       curTuning,
-			GetTuning:    getTuning,
-			LargeFileSem: w.largeFileSem,
-			SmallFileSem: w.smallFileSem,
-			SerialWriter: serialWriter,
+			MinioClient:       rawMinio,
+			RunID:             w.run.runID,
+			MountPoint:        mp,
+			DataRoot:          dr,
+			ReserveBytes:      reserveBytes,
+			ExpectedDev:       devID,
+			Tuning:            curTuning,
+			GetTuning:         getTuning,
+			LargeFileSem:      w.largeFileSem,
+			SmallFileSem:      w.smallFileSem,
+			SerialWriter:      serialWriter,
+			PrefetchedObjects: prefetchedObjs,
+			PrefetchedListed:  prefetchedOK,
 			OnBytes: func(delta int64) {
 				if delta > 0 {
 					w.transferBytes.Add(delta)
