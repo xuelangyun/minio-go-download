@@ -36,7 +36,7 @@ import {
   resumeRunDisk,
   retryOnlineDisk,
 } from '../../api/downloadApi';
-import type { DownloadRunDetail, DownloadRunSummary } from '../../types/download';
+import type { DownloadRunDetail, DownloadRunDisk, DownloadRunSummary } from '../../types/download';
 import { useAppStore } from '../../stores/appStore';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import { BytesText } from '../../components/BytesText';
@@ -89,6 +89,95 @@ const SseRefreshBadge: React.FC = React.memo(() => {
   );
 });
 
+/** 独立的顶部 4 项实时总览指标组件：隔离 500ms SSE 刷新，避免引发 DownloadsPage 整页重渲染 */
+const RunOverviewStats: React.FC<{ detail: DownloadRunDetail }> = React.memo(({ detail }) => {
+  const liveRun = useTelemetryStore((s) => s.runById[detail.run.run_id] ?? null);
+  const totalSpeed = liveRun?.total_speed_mbps ?? 0;
+  const avgSpeed = liveRun?.avg_speed_mbps ?? 0;
+  const completedItems = liveRun?.completed_items ?? detail.run.completed_items ?? 0;
+  const skippedEmpty = liveRun?.skipped_empty_items ?? detail.run.skipped_empty_items ?? 0;
+  const failedItems = liveRun?.failed_items ?? detail.run.failed_items ?? 0;
+  const totalItems = liveRun?.total_items ?? detail.run.total_items ?? 0;
+  const downloadedBytes = liveRun?.downloaded_bytes ?? detail.run.downloaded_bytes ?? 0;
+  const expectedBytes = liveRun?.expected_bytes ?? detail.run.expected_bytes ?? 0;
+  const etaSec = liveRun?.eta_seconds ?? -1;
+
+  return (
+    <Row gutter={[16, 12]}>
+      <Col xs={12} md={6}>
+        <Statistic
+          title="当前总速率 (4s 平滑 / 目标 400 MB/s)"
+          value={totalSpeed.toFixed(1)}
+          suffix="MB/s"
+          valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
+        />
+        {avgSpeed > 0 ? (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }} className="tabular-nums">
+            本次会话均速：{avgSpeed.toFixed(1)} MB/s
+          </div>
+        ) : null}
+      </Col>
+      <Col xs={12} md={6}>
+        <Statistic
+          title="完成 / 总条数"
+          value={`${completedItems} / ${totalItems}`}
+          suffix={
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              (空跳过 {skippedEmpty} / 失败 {failedItems})
+            </span>
+          }
+          valueStyle={{ fontVariantNumeric: 'tabular-nums' }}
+        />
+      </Col>
+      <Col xs={12} md={6}>
+        <Statistic
+          title="已写 / 预估字节"
+          formatter={() => (
+            <span>
+              <BytesText bytes={downloadedBytes} /> / <BytesText bytes={expectedBytes} />
+            </span>
+          )}
+        />
+      </Col>
+      <Col xs={12} md={6}>
+        <Statistic
+          title="预计剩余时间 (ETA)"
+          formatter={() => <DurationText seconds={etaSec} />}
+        />
+      </Col>
+    </Row>
+  );
+});
+
+/** 独立的待分配条数徽章：仅订阅标量数值，数值不变时 0 重渲染 */
+const UnassignedItemsBadge: React.FC<{
+  runId: string;
+  fallbackTotalItems: number;
+  fallbackDisks: DownloadRunDisk[];
+}> = React.memo(({ runId, fallbackTotalItems, fallbackDisks }) => {
+  const unassignedItems = useTelemetryStore((s) => {
+    const r = runId ? s.runById[runId] : undefined;
+    if (r) {
+      if (typeof r.unassigned_items === 'number') {
+        return Math.max(0, r.unassigned_items);
+      }
+      const assignedSum = (r.disks ?? []).reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
+      return Math.max(0, r.total_items - assignedSum);
+    }
+    const assignedSum = fallbackDisks.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
+    return Math.max(0, fallbackTotalItems - assignedSum);
+  });
+
+  if (unassignedItems <= 0) {
+    return null;
+  }
+  return (
+    <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+      待分配 {unassignedItems} 条
+    </Tag>
+  );
+});
+
 /** 页面 3：多盘下载实时监控大屏 */
 export const DownloadsPage: React.FC = () => {
   const selectedRunId = useAppStore((s) => s.selectedRunId);
@@ -107,7 +196,9 @@ export const DownloadsPage: React.FC = () => {
   const [itemsRefreshKey, setItemsRefreshKey] = React.useState(0);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
-  const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
+  // 顶层仅订阅离散标量（活跃与否、状态字符串），正常下载期间值不变，彻底消除每秒 2 次整页重渲染
+  const isRunLive = useTelemetryStore((s) => Boolean(activeRunId && s.runById[activeRunId]));
+  const liveStatus = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId]?.status ?? '' : ''));
 
   const loadRuns = React.useCallback(async (silent = false) => {
     if (!silent) setLoadingRuns(true);
@@ -179,8 +270,8 @@ export const DownloadsPage: React.FC = () => {
   const prevLiveRunIdRef = React.useRef<string>('');
   React.useEffect(() => {
     const wasActiveSameRun = prevLiveRunIdRef.current !== '' && prevLiveRunIdRef.current === activeRunId;
-    if (liveRun) {
-      prevLiveRunIdRef.current = liveRun.run_id;
+    if (isRunLive && activeRunId) {
+      prevLiveRunIdRef.current = activeRunId;
     } else if (wasActiveSameRun) {
       prevLiveRunIdRef.current = '';
       void loadDetail();
@@ -188,32 +279,18 @@ export const DownloadsPage: React.FC = () => {
     } else {
       prevLiveRunIdRef.current = '';
     }
-  }, [activeRunId, liveRun, loadDetail, loadRuns]);
+  }, [activeRunId, isRunLive, loadDetail, loadRuns]);
 
-  const curStatus = liveRun?.status ?? detail?.run.status ?? '';
-  const totalSpeed = liveRun?.total_speed_mbps ?? 0;
-  const avgSpeed = liveRun?.avg_speed_mbps ?? 0;
-  const completedItems = liveRun?.completed_items ?? detail?.run.completed_items ?? 0;
-  const skippedEmpty = liveRun?.skipped_empty_items ?? detail?.run.skipped_empty_items ?? 0;
-  const failedItems = liveRun?.failed_items ?? detail?.run.failed_items ?? 0;
-  const totalItems = liveRun?.total_items ?? detail?.run.total_items ?? 0;
-  const downloadedBytes = liveRun?.downloaded_bytes ?? detail?.run.downloaded_bytes ?? 0;
-  const expectedBytes = liveRun?.expected_bytes ?? detail?.run.expected_bytes ?? 0;
-  const etaSec = liveRun?.eta_seconds ?? -1;
-  const isRunLive = Boolean(liveRun);
+  const curStatus = liveStatus || detail?.run.status || '';
 
-  // 优先使用后端活跃遥测精确透出的 unassigned_items，非活跃态回退按持久化快照差值估算
-  const { unassignedItems, unassignedBytes } = React.useMemo(() => {
-    const diskList = liveRun?.disks ?? detail?.disks ?? [];
-    const assignedItemsSum = diskList.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
-    const assignedBytesSum = diskList.reduce((acc, d) => acc + (d.assigned_bytes ?? 0), 0);
-    const liveUnassigned =
-      liveRun && typeof liveRun.unassigned_items === 'number' ? liveRun.unassigned_items : null;
-    return {
-      unassignedItems: liveUnassigned !== null ? Math.max(0, liveUnassigned) : Math.max(0, totalItems - assignedItemsSum),
-      unassignedBytes: Math.max(0, expectedBytes - assignedBytesSum),
-    };
-  }, [liveRun, detail?.disks, totalItems, expectedBytes]);
+  const runSelectOptions = React.useMemo(
+    () =>
+      runs.map((r) => ({
+        label: `${r.run_name}（${getStatusLabel(r.status)}）`,
+        value: r.run_id,
+      })),
+    [runs],
+  );
 
   const handlePause = async () => {
     if (!activeRunId) return;
@@ -227,7 +304,7 @@ export const DownloadsPage: React.FC = () => {
     }
   };
 
-  const handleResume = async () => {
+  const handleResume = React.useCallback(async () => {
     if (!activeRunId) return;
     if (curStatus === 'PAUSED_WAIT_DISK') {
       setReassignOpen(true);
@@ -241,7 +318,7 @@ export const DownloadsPage: React.FC = () => {
     } catch (err) {
       message.error(err instanceof Error ? err.message : '恢复失败');
     }
-  };
+  }, [activeRunId, curStatus, loadDetail, loadRuns]);
 
   const handleCancel = async () => {
     if (!activeRunId) return;
@@ -354,16 +431,34 @@ export const DownloadsPage: React.FC = () => {
     setRemoveTarget({ uuid: diskUuid, label: diskLabel });
   }, []);
 
+  const handleCloseTuning = React.useCallback(() => setTuningOpen(false), []);
+  const handleTuningChanged = React.useCallback(() => {
+    void loadDetail();
+  }, [loadDetail]);
+  const handleCloseReassign = React.useCallback(() => setReassignOpen(false), []);
+  const handleCloseRemove = React.useCallback(() => setRemoveTarget(null), []);
+  const handleDiskTopologyChanged = React.useCallback(() => {
+    void loadDetail();
+    void loadRuns(true);
+    setItemsRefreshKey((k) => k + 1);
+  }, [loadDetail, loadRuns]);
+  const handleBannerForceFailover = React.useCallback(
+    (du: string) => {
+      void handleForceFailover(du);
+    },
+    [handleForceFailover],
+  );
+  const handleBannerResume = React.useCallback(() => {
+    void handleResume();
+  }, [handleResume]);
+
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <DisconnectAlertBanner
-        run={liveRun}
-        fallbackStatus={detail?.run.status}
-        fallbackLastError={detail?.run.last_error}
-        unassignedItems={unassignedItems}
-        unassignedBytes={unassignedBytes}
-        onForceFailover={(du) => void handleForceFailover(du)}
-        onResumeRun={() => void handleResume()}
+        runId={activeRunId}
+        fallbackDetail={detail}
+        onForceFailover={handleBannerForceFailover}
+        onResumeRun={handleBannerResume}
       />
 
       <Card
@@ -374,10 +469,7 @@ export const DownloadsPage: React.FC = () => {
               style={{ width: 320 }}
               placeholder="暂无下载批次"
               value={activeRunId || undefined}
-              options={runs.map((r) => ({
-                label: `${r.run_name}（${getStatusLabel(r.status)}）`,
-                value: r.run_id,
-              }))}
+              options={runSelectOptions}
               onChange={(id) => openDownloadRun(id)}
             />
             {curStatus ? <StatusTag status={curStatus} /> : null}
@@ -452,49 +544,7 @@ export const DownloadsPage: React.FC = () => {
         {!detail ? (
           <Empty description="暂无下载批次，请先在「数据集清单库」选择一个清单发起下载批次" />
         ) : (
-          <Row gutter={[16, 12]}>
-            <Col xs={12} md={6}>
-              <Statistic
-                title="当前总速率 (4s 平滑 / 目标 400 MB/s)"
-                value={totalSpeed.toFixed(1)}
-                suffix="MB/s"
-                valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
-              />
-              {avgSpeed > 0 ? (
-                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }} className="tabular-nums">
-                  本次会话均速：{avgSpeed.toFixed(1)} MB/s
-                </div>
-              ) : null}
-            </Col>
-            <Col xs={12} md={6}>
-              <Statistic
-                title="完成 / 总条数"
-                value={`${completedItems} / ${totalItems}`}
-                suffix={
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    (空跳过 {skippedEmpty} / 失败 {failedItems})
-                  </span>
-                }
-                valueStyle={{ fontVariantNumeric: 'tabular-nums' }}
-              />
-            </Col>
-            <Col xs={12} md={6}>
-              <Statistic
-                title="已写 / 预估字节"
-                formatter={() => (
-                  <span>
-                    <BytesText bytes={downloadedBytes} /> / <BytesText bytes={expectedBytes} />
-                  </span>
-                )}
-              />
-            </Col>
-            <Col xs={12} md={6}>
-              <Statistic
-                title="预计剩余时间 (ETA)"
-                formatter={() => <DurationText seconds={etaSec} />}
-              />
-            </Col>
-          </Row>
+          <RunOverviewStats detail={detail} />
         )}
       </Card>
 
@@ -513,11 +563,11 @@ export const DownloadsPage: React.FC = () => {
               <span style={{ fontWeight: 600, fontSize: 13 }}>
                 目标磁盘监控（{detail.disks.length} 块）
               </span>
-              {unassignedItems > 0 ? (
-                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
-                  待分配 {unassignedItems} 条
-                </Tag>
-              ) : null}
+              <UnassignedItemsBadge
+                runId={detail.run.run_id}
+                fallbackTotalItems={detail.run.total_items}
+                fallbackDisks={detail.disks}
+              />
             </Space>
             <Segmented
               size="small"
@@ -577,16 +627,13 @@ export const DownloadsPage: React.FC = () => {
         <React.Suspense fallback={null}>
           <LiveTuningDrawer
             open={tuningOpen}
-            onClose={() => setTuningOpen(false)}
+            onClose={handleCloseTuning}
             runId={activeRunId}
             runStatus={curStatus}
             runDisks={detail?.disks ?? []}
-            liveDisks={liveRun?.disks ?? []}
             onPauseDisk={handlePauseDisk}
             onResumeDisk={handleResumeDisk}
-            onChanged={() => {
-              void loadDetail();
-            }}
+            onChanged={handleTuningChanged}
           />
         </React.Suspense>
       ) : null}
@@ -597,14 +644,10 @@ export const DownloadsPage: React.FC = () => {
         runName={detail?.run.run_name || activeRunId}
         boundDisks={detail?.disks ?? []}
         isRunLive={isRunLive}
-        unassignedItems={unassignedItems}
-        unassignedBytes={unassignedBytes}
-        onClose={() => setReassignOpen(false)}
-        onReassigned={() => {
-          void loadDetail();
-          void loadRuns(true);
-          setItemsRefreshKey((k) => k + 1);
-        }}
+        fallbackTotalItems={detail?.run.total_items ?? 0}
+        fallbackExpectedBytes={detail?.run.expected_bytes ?? 0}
+        onClose={handleCloseReassign}
+        onReassigned={handleDiskTopologyChanged}
       />
 
       <RemoveDiskModal
@@ -612,12 +655,8 @@ export const DownloadsPage: React.FC = () => {
         runId={activeRunId}
         diskUuid={removeTarget?.uuid ?? ''}
         diskLabel={removeTarget?.label ?? ''}
-        onClose={() => setRemoveTarget(null)}
-        onRemoved={() => {
-          void loadDetail();
-          void loadRuns(true);
-          setItemsRefreshKey((k) => k + 1);
-        }}
+        onClose={handleCloseRemove}
+        onRemoved={handleDiskTopologyChanged}
       />
     </Space>
   );

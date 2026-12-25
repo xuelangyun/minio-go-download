@@ -33,10 +33,10 @@ export interface ReassignDisksModalProps {
   boundDisks: DownloadRunDisk[];
   /** 当前批次是否已在后端运行中（用于区分文案） */
   isRunLive: boolean;
-  /** 待分配条目数 */
-  unassignedItems: number;
-  /** 待分配预估字节数 */
-  unassignedBytes: number;
+  /** 批次总条数兜底（非活跃态估算待分配数） */
+  fallbackTotalItems: number;
+  /** 批次预估总字节兜底（非活跃态估算待分配体积） */
+  fallbackExpectedBytes: number;
   /** 关闭回调 */
   onClose: () => void;
   /** 重分配成功回调 */
@@ -44,14 +44,14 @@ export interface ReassignDisksModalProps {
 }
 
 /** 恢复并重分配选盘弹窗：支持显式勾选要追加或重新激活的目标盘，多批次并行时绝不误拉其他批次的在线盘 */
-export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
+export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = React.memo(({
   open,
   runId,
   runName,
   boundDisks,
   isRunLive,
-  unassignedItems,
-  unassignedBytes,
+  fallbackTotalItems,
+  fallbackExpectedBytes,
   onClose,
   onReassigned,
 }) => {
@@ -63,12 +63,14 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
   // 仅弹窗打开时订阅活跃批次遥测，避免关闭状态下随 500ms SSE 产生多余重渲染
   const activeRuns = useTelemetryStore((s) => (open ? s.activeRuns : EMPTY_ACTIVE_RUNS));
 
-  // 统计哪些磁盘正被其他运行中的批次使用（用于标黄防误选），以及当前批次的实时单盘状态
-  const { busyByOtherRuns, liveBoundStateMap } = React.useMemo(() => {
+  // 统计哪些磁盘正被其他运行中的批次使用（用于标黄防误选），以及当前批次的实时单盘状态与待分配统计
+  const { busyByOtherRuns, liveBoundStateMap, unassignedItems, unassignedBytes } = React.useMemo(() => {
     const busy: Record<string, string[]> = {};
     const liveBound: Record<string, string> = {};
+    let curLiveRun: ActiveRunTelemetry | null = null;
     for (const r of activeRuns) {
       if (r.run_id === runId) {
+        curLiveRun = r;
         for (const d of r.disks ?? []) {
           liveBound[d.disk_uuid] = d.runtime_state;
         }
@@ -83,8 +85,21 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
         }
       }
     }
-    return { busyByOtherRuns: busy, liveBoundStateMap: liveBound };
-  }, [activeRuns, runId]);
+    const diskList = curLiveRun?.disks ?? boundDisks;
+    const totalItems = curLiveRun?.total_items ?? fallbackTotalItems;
+    const expectedBytes = curLiveRun?.expected_bytes ?? fallbackExpectedBytes;
+    const assignedItemsSum = diskList.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
+    const assignedBytesSum = diskList.reduce((acc, d) => acc + (d.assigned_bytes ?? 0), 0);
+    const liveUnassigned =
+      curLiveRun && typeof curLiveRun.unassigned_items === 'number' ? curLiveRun.unassigned_items : null;
+    return {
+      busyByOtherRuns: busy,
+      liveBoundStateMap: liveBound,
+      unassignedItems:
+        liveUnassigned !== null ? Math.max(0, liveUnassigned) : Math.max(0, totalItems - assignedItemsSum),
+      unassignedBytes: Math.max(0, expectedBytes - assignedBytesSum),
+    };
+  }, [activeRuns, runId, boundDisks, fallbackTotalItems, fallbackExpectedBytes]);
 
   const boundMap = React.useMemo(() => {
     const m: Record<string, DownloadRunDisk> = {};
@@ -364,4 +379,4 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
       </Space>
     </Modal>
   );
-};
+});

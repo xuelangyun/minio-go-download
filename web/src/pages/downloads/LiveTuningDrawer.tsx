@@ -24,11 +24,14 @@ import {
 } from '@ant-design/icons';
 import { fetchSettings, updateDownloadTuning } from '../../api/settingsApi';
 import { fetchDisks, updateDisk } from '../../api/diskApi';
+import { useTelemetryStore } from '../../stores/telemetryStore';
 import type { DownloadTuningConfig, SerialWriteMode } from '../../types/settings';
 import type { RegisteredDiskView } from '../../types/disk';
 import type { DownloadRunDisk } from '../../types/download';
 import type { DiskTelemetry } from '../../types/telemetry';
 import { StatusTag } from '../../components/StatusTag';
+
+const EMPTY_LIVE_DISKS: DiskTelemetry[] = [];
 
 export interface LiveTuningDrawerProps {
   /** 是否打开实时热调优抽屉 */
@@ -41,8 +44,6 @@ export interface LiveTuningDrawerProps {
   runStatus: string;
   /** 当前批次绑定的磁盘快照 */
   runDisks: DownloadRunDisk[];
-  /** 当前批次实时遥测单盘列表 */
-  liveDisks: DiskTelemetry[];
   /** 暂停指定盘下载 */
   onPauseDisk: (diskUuid: string) => Promise<void>;
   /** 恢复指定盘下载 */
@@ -147,17 +148,20 @@ const PRESETS: PresetProfile[] = [
 ];
 
 /** 下载监控页实时热调优抽屉：支持零中断热更新并发调度参数、逐盘并发流数与单盘启停 */
-export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
+export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = React.memo(({
   open,
   onClose,
   runId,
   runStatus,
   runDisks,
-  liveDisks,
   onPauseDisk,
   onResumeDisk,
   onChanged,
 }) => {
+  // 仅在抽屉打开时订阅当前批次单盘实时遥测，关闭态彻底 0 重渲染
+  const liveDisks = useTelemetryStore((s) =>
+    open && runId ? s.runById[runId]?.disks ?? EMPTY_LIVE_DISKS : EMPTY_LIVE_DISKS,
+  );
   const [form] = Form.useForm<TuningFormValues>();
   const [loading, setLoading] = React.useState(false);
   const [savingGlobal, setSavingGlobal] = React.useState(false);
@@ -697,4 +701,4 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
       </Space>
     </Drawer>
   );
-};
+});
