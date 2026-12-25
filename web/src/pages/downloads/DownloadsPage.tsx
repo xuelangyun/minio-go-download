@@ -88,6 +88,7 @@ export const DownloadsPage: React.FC = () => {
   const [tuningMounted, setTuningMounted] = React.useState(false);
   const [reassignOpen, setReassignOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<{ uuid: string; label: string } | null>(null);
+  const [itemsRefreshKey, setItemsRefreshKey] = React.useState(0);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
@@ -473,6 +474,7 @@ export const DownloadsPage: React.FC = () => {
             <RunItemsTable
               runId={detail.run.run_id}
               disks={detail.disks}
+              refreshKey={itemsRefreshKey}
               onRetried={handleItemsRetried}
             />
           </Card>
@@ -506,6 +508,7 @@ export const DownloadsPage: React.FC = () => {
         onReassigned={() => {
           void loadDetail();
           void loadRuns(true);
+          setItemsRefreshKey((k) => k + 1);
         }}
       />
 
@@ -518,6 +521,7 @@ export const DownloadsPage: React.FC = () => {
         onRemoved={() => {
           void loadDetail();
           void loadRuns(true);
+          setItemsRefreshKey((k) => k + 1);
         }}
       />
     </Space>

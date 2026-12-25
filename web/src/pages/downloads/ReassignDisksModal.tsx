@@ -16,7 +16,10 @@ import { resumeDownloadRun } from '../../api/downloadApi';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import type { RegisteredDiskView } from '../../types/disk';
 import type { DownloadRunDisk } from '../../types/download';
+import type { ActiveRunTelemetry } from '../../types/telemetry';
 import { BytesText } from '../../components/BytesText';
+
+const EMPTY_ACTIVE_RUNS: ActiveRunTelemetry[] = [];
 
 /** 恢复并重分配选盘弹窗属性 */
 export interface ReassignDisksModalProps {
@@ -48,23 +51,30 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
   const [loading, setLoading] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
 
-  const activeRuns = useTelemetryStore((s) => s.activeRuns);
+  // 仅弹窗打开时订阅活跃批次遥测，避免关闭状态下随 500ms SSE 产生多余重渲染
+  const activeRuns = useTelemetryStore((s) => (open ? s.activeRuns : EMPTY_ACTIVE_RUNS));
 
-  // 统计哪些磁盘正被其他运行中的批次使用（用于标黄防误选）
-  const busyByOtherRuns = React.useMemo(() => {
-    const map: Record<string, string[]> = {};
+  // 统计哪些磁盘正被其他运行中的批次使用（用于标黄防误选），以及当前批次的实时单盘状态
+  const { busyByOtherRuns, liveBoundStateMap } = React.useMemo(() => {
+    const busy: Record<string, string[]> = {};
+    const liveBound: Record<string, string> = {};
     for (const r of activeRuns) {
-      if (r.run_id === runId) continue;
+      if (r.run_id === runId) {
+        for (const d of r.disks ?? []) {
+          liveBound[d.disk_uuid] = d.runtime_state;
+        }
+        continue;
+      }
       for (const d of r.disks ?? []) {
         if (d.runtime_state === 'ONLINE' || d.runtime_state === 'WAITING_RECONNECT') {
-          if (!map[d.disk_uuid]) {
-            map[d.disk_uuid] = [];
+          if (!busy[d.disk_uuid]) {
+            busy[d.disk_uuid] = [];
           }
-          map[d.disk_uuid].push(r.run_name);
+          busy[d.disk_uuid].push(r.run_name);
         }
       }
     }
-    return map;
+    return { busyByOtherRuns: busy, liveBoundStateMap: liveBound };
   }, [activeRuns, runId]);
 
   const boundMap = React.useMemo(() => {
@@ -186,8 +196,10 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
             {disks.map((d) => {
               const idx = selectedUuids.indexOf(d.disk_uuid);
               const checked = idx >= 0;
-              const disabled = !d.online || !d.enabled;
               const bound = boundMap[d.disk_uuid];
+              const boundState = liveBoundStateMap[d.disk_uuid] ?? bound?.runtime_state ?? '';
+              const alreadyOnlineInRun = Boolean(bound && boundState === 'ONLINE');
+              const disabled = !d.online || !d.enabled || alreadyOnlineInRun;
               const otherRuns = busyByOtherRuns[d.disk_uuid] ?? [];
               return (
                 <div
@@ -210,7 +222,7 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                   <Space wrap size={6}>
                     <Checkbox
                       disabled={disabled}
-                      checked={checked}
+                      checked={alreadyOnlineInRun || checked}
                       onChange={(e) => toggleDisk(d.disk_uuid, e.target.checked)}
                     />
                     <strong>{d.label}</strong>
@@ -237,9 +249,13 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                         离线
                       </Tag>
                     )}
-                    {bound ? (
+                    {alreadyOnlineInRun ? (
+                      <Tag color="green" style={{ marginInlineEnd: 0 }}>
+                        已在线运行中（自动参与）
+                      </Tag>
+                    ) : bound ? (
                       <Tag color="blue" style={{ marginInlineEnd: 0 }}>
-                        已在本批次 ({bound.runtime_state})
+                        已在本批次 ({boundState}) · 勾选可重新激活
                       </Tag>
                     ) : null}
                     {otherRuns.length > 0 ? (

@@ -13,12 +13,14 @@ export interface RunItemsTableProps {
   runId: string;
   /** 绑定磁盘列表（用于下拉筛选） */
   disks: DownloadRunDisk[];
+  /** 外部递增触发明细表刷新（如移出盘或重分配后） */
+  refreshKey?: number;
   /** 重试失败触发后的刷新回调 */
   onRetried: () => void;
 }
 
 /** 支持按状态/所属 SSD/关键字筛选与一键重试失败项的下载明细表（React.memo 隔离 500ms 遥测重渲染） */
-export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, disks, onRetried }) => {
+export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, disks, refreshKey = 0, onRetried }) => {
   const [items, setItems] = React.useState<DownloadRunItemView[]>([]);
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);
@@ -54,8 +56,15 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, 
   }, [runId]);
 
   React.useEffect(() => {
+    if (diskUuid && !disks.some((d) => d.disk_uuid === diskUuid)) {
+      setDiskUuid('');
+      setPage(1);
+    }
+  }, [disks, diskUuid]);
+
+  React.useEffect(() => {
     void loadItems();
-  }, [loadItems]);
+  }, [loadItems, refreshKey]);
 
   const handleRetryFailed = async () => {
     setRetrying(true);

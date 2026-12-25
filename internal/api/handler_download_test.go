@@ -1,0 +1,182 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"minio-downloader/internal/checker"
+	"minio-downloader/internal/config"
+	"minio-downloader/internal/disk"
+	"minio-downloader/internal/downloader"
+	"minio-downloader/internal/manifest"
+	"minio-downloader/internal/minioext"
+	"minio-downloader/internal/model"
+	"minio-downloader/internal/pg"
+	"minio-downloader/internal/query"
+	"minio-downloader/internal/sqlite"
+	"minio-downloader/internal/telemetry"
+)
+
+func TestDownloadDiskRemovePreviewRemoveAndSelectiveResumeHTTP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "api_remove.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	baseCfg := config.DefaultConfig()
+	baseCfg.Server.DataDir = tmpDir
+	baseCfg.MinIO.Endpoint = "127.0.0.1:1"
+	rtCfg, err := config.NewRuntimeManager(ctx, baseCfg, store)
+	if err != nil {
+		t.Fatalf("初始化运行时配置失败: %v", err)
+	}
+	cur := rtCfg.Get()
+	pgCli := pg.NewClient(cur.PG)
+	defer pgCli.Close()
+	minioCli := minioext.NewClient(cur.MinIO)
+	querySvc := query.NewService(pgCli, minioCli, store)
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	dlMgr := downloader.NewManager(store, manifestSvc, diskMgr, minioCli, rtCfg)
+	checkerEng := checker.NewEngine(pgCli, minioCli, store)
+	hub := telemetry.NewHub(&testSampler{dlMgr: dlMgr, checkerEng: checkerEng})
+
+	srv := NewServer(rtCfg, store, pgCli, minioCli, querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub)
+	router, err := srv.NewRouter()
+	if err != nil {
+		t.Fatalf("构建路由失败: %v", err)
+	}
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	dirA := filepath.Join(tmpDir, "disk_a")
+	dirB := filepath.Join(tmpDir, "disk_b")
+	dirOther := filepath.Join(tmpDir, "disk_other")
+	for _, d := range []string{dirA, dirB, dirOther} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "盘A", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dB, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirB, Label: "盘B", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dOther, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirOther, Label: "无关盘C", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_api_ops", Name: "HTTP路由测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_api_ops_1"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "HTTP测试批次",
+		Status: model.RunStatusPaused, TotalItems: 1, CompletedItems: 1, ExpectedBytes: 1024, DownloadedBytes: 1024, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dA.MountPoint, DataRoot: dA.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: 1024, WrittenBytes: 1024},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/ep_1", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	epDir := filepath.Join(dA.DataRoot, "g1", "ep_1")
+	if err := os.MkdirAll(epDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(epDir, "a.bin"), make([]byte, 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. GET /remove-preview
+	respPrev, err := http.Get(ts.URL + "/api/v1/downloads/runs/" + runID + "/disks/" + dA.DiskUUID + "/remove-preview")
+	if err != nil {
+		t.Fatalf("调用 remove-preview 失败: %v", err)
+	}
+	var prevOut model.ApiResponse[model.RemoveDiskPreview]
+	if err := json.NewDecoder(respPrev.Body).Decode(&prevOut); err != nil {
+		t.Fatalf("解析 remove-preview 失败: %v", err)
+	}
+	_ = respPrev.Body.Close()
+	if respPrev.StatusCode != http.StatusOK || prevOut.Code != 0 || prevOut.Data.CompletedItems != 1 || !prevOut.Data.DiskOnline {
+		t.Fatalf("remove-preview 返回异常: status=%d body=%+v", respPrev.StatusCode, prevOut)
+	}
+
+	// 2. POST /remove (delete_completed_data: true)
+	rmBody, _ := json.Marshal(model.RemoveDiskRequest{DeleteCompletedData: true})
+	respRm, err := http.Post(ts.URL+"/api/v1/downloads/runs/"+runID+"/disks/"+dA.DiskUUID+"/remove", "application/json", bytes.NewReader(rmBody))
+	if err != nil {
+		t.Fatalf("调用 remove 失败: %v", err)
+	}
+	var rmOut model.ApiResponse[model.ReassignResult]
+	if err := json.NewDecoder(respRm.Body).Decode(&rmOut); err != nil {
+		t.Fatalf("解析 remove 失败: %v", err)
+	}
+	_ = respRm.Body.Close()
+	if respRm.StatusCode != http.StatusOK || rmOut.Code != 0 || !rmOut.Data.DiskRemoved || rmOut.Data.DeletedCompletedItems != 1 || rmOut.Data.UnassignedCount != 1 {
+		t.Fatalf("remove 返回异常: status=%d body=%+v", respRm.StatusCode, rmOut)
+	}
+	if _, err := os.Stat(epDir); !os.IsNotExist(err) {
+		t.Fatalf("期望已完成目录已物理删除: err=%v", err)
+	}
+
+	// 3. POST /resume 指定仅加入 dB，验证 dOther 不被误拉入
+	resumeBody, _ := json.Marshal(model.ResumeRunRequest{DiskUUIDs: []string{dB.DiskUUID}})
+	respRes, err := http.Post(ts.URL+"/api/v1/downloads/runs/"+runID+"/resume", "application/json", bytes.NewReader(resumeBody))
+	if err != nil {
+		t.Fatalf("调用 resume(disk_uuids) 失败: %v", err)
+	}
+	var resOut model.ApiResponse[model.EmptyResult]
+	if err := json.NewDecoder(respRes.Body).Decode(&resOut); err != nil {
+		t.Fatalf("解析 resume 失败: %v", err)
+	}
+	_ = respRes.Body.Close()
+	defer func() {
+		_ = dlMgr.PauseRun(context.Background(), runID)
+	}()
+	if respRes.StatusCode != http.StatusOK || resOut.Code != 0 {
+		t.Fatalf("resume 返回异常: status=%d body=%+v", respRes.StatusCode, resOut)
+	}
+
+	detail, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Disks) != 1 || detail.Disks[0].DiskUUID != dB.DiskUUID {
+		t.Fatalf("期望仅绑定目标盘B(%s)，不含无关盘C(%s)，实际=%+v", dB.DiskUUID, dOther.DiskUUID, detail.Disks)
+	}
+}

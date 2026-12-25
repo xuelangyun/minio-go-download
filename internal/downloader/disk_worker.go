@@ -510,7 +510,7 @@ func (w *DiskWorker) EvictPending(ctx context.Context, reason string, skipCSVExp
 		if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
 			_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
 		}
-		pending := w.DrainPendingItems()
+		pending := w.drainPendingItems(true)
 		w.exportAndCleanupOnEvict(mp, dr, devID, skipCSVExport)
 		return pending, nil
 	}
@@ -627,6 +627,10 @@ func addClampedAtomic(counter *atomic.Int64, delta int64) int64 {
 
 // DrainPendingItems 取出当前盘全部未完成条目（含内存队列、在途项及 SQLite 尚未分页拉取的剩余项，用于超时切盘或满盘改派）。
 func (w *DiskWorker) DrainPendingItems() []model.DownloadRunItemView {
+	return w.drainPendingItems(false)
+}
+
+func (w *DiskWorker) drainPendingItems(forceFullDBScan bool) []model.DownloadRunItemView {
 	w.mu.Lock()
 	out := make([]model.DownloadRunItemView, 0, len(w.queue)+len(w.inFlight))
 	seen := make(map[int64]struct{}, len(w.queue)+len(w.inFlight))
@@ -643,8 +647,11 @@ func (w *DiskWorker) DrainPendingItems() []model.DownloadRunItemView {
 		delete(w.inFlight, id)
 	}
 	clear(w.queuedIDs)
-	needDBDrain := !w.dbExhausted
+	needDBDrain := forceFullDBScan || !w.dbExhausted
 	cursorID := w.dbCursorID
+	if forceFullDBScan {
+		cursorID = 0
+	}
 	w.dbExhausted = true
 	w.dbRemainingCount = 0
 	w.mu.Unlock()
@@ -722,6 +729,9 @@ func (w *DiskWorker) refillQueueFromDB(ctx context.Context) {
 		return
 	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		w.mu.Lock()
 		if w.dbExhausted || len(w.queue) > diskQueueRefillLowWater {
 			w.mu.Unlock()
@@ -730,8 +740,10 @@ func (w *DiskWorker) refillQueueFromDB(ctx context.Context) {
 		cursorID := w.dbCursorID
 		w.mu.Unlock()
 
-		fetched, err := w.run.mgr.store.FetchDiskPendingItemsPage(ctx, w.run.runID, w.diskUUID, cursorID, diskQueuePageSize)
-		if err != nil {
+		// 使用不可取消上下文执行本地索引分页查询（<1ms），避免 PauseRun/CancelRun 瞬时取消 ctx
+		// 触发 modernc.org/sqlite 中断导致连接池残留未释放读快照、WAL checkpoint 阻塞 10s 与句柄泄露。
+		fetched, err := w.run.mgr.store.FetchDiskPendingItemsPage(context.Background(), w.run.runID, w.diskUUID, cursorID, diskQueuePageSize)
+		if err != nil || ctx.Err() != nil {
 			return
 		}
 
@@ -981,6 +993,9 @@ func (w *DiskWorker) Run(ctx context.Context) {
 		if evictReq := w.takeEvictRequest(); evictReq != nil {
 			cancelOnlineAndWait()
 			w.mu.Lock()
+			// 重新断言 OFFLINE 状态，防止并发重连恰好在收拢窗口将状态翻回 ONLINE
+			w.state = model.DiskStateOffline
+			w.lastError = evictReq.reason
 			mp := w.mountPoint
 			dr := w.dataRoot
 			devID := w.expectedDevID
@@ -988,7 +1003,7 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
 				_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
 			}
-			pending := w.DrainPendingItems()
+			pending := w.drainPendingItems(true)
 			w.exportAndCleanupOnEvict(mp, dr, devID, evictReq.skipCSVExport)
 			evictReq.doneCh <- pending
 			continue
@@ -1188,14 +1203,18 @@ func (w *DiskWorker) waitForOtherInFlightForSpaceRecheck(ctx context.Context, se
 }
 
 func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.DownloadRunItemView) {
+	if runCtx.Err() != nil || epCtx.Err() != nil {
+		return
+	}
 	rawMinio, err := w.run.mgr.minioClient.Raw()
 	if err != nil {
 		w.finishItemFailed(runCtx, item, fmt.Sprintf("MinIO 客户端未就绪: %v", err))
 		return
 	}
 
+	// 使用 context.Background() 写本地 SQLite 状态，避免 Pause/Cancel 中途打断 modernc.org/sqlite 写语句
 	_ = w.run.mgr.store.UpdateDownloadRunItemStatus(
-		runCtx, item.ID, model.ItemStatusDownloading, w.diskUUID, item.LocalRelPath,
+		context.Background(), item.ID, model.ItemStatusDownloading, w.diskUUID, item.LocalRelPath,
 		0, 0, item.RetryCount, item.ReassignCount, "",
 	)
 
@@ -1433,6 +1452,10 @@ func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	_ = os.RemoveAll(disk.ToOSSafePath(filepath.Join(newDataRoot, ".staging", safeRun)))
 
 	w.mu.Lock()
+	if w.evictReq != nil {
+		w.mu.Unlock()
+		return false
+	}
 	w.mountPoint = newMount
 	w.dataRoot = newDataRoot
 	w.expectedDevID = newDevID

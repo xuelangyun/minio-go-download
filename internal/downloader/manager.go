@@ -413,6 +413,11 @@ func (m *Manager) RemoveDiskFromRun(ctx context.Context, runID, diskUUID string,
 	if _, err := m.store.UnassignDiskPendingItems(ctx, runID, diskUUID); err != nil {
 		return model.ReassignResult{}, err
 	}
+	if !opts.DeleteCompletedData {
+		if _, resolvedDR, vErr := m.verifyDiskAccessibleForDeletion(ctx, diskUUID, targetDisk.MountPoint, targetDisk.DataRoot, 0, false); vErr == nil && resolvedDR != "" {
+			cleanupRunStagingDir(resolvedDR, runID)
+		}
+	}
 	_ = m.store.UpdateDownloadRunDiskState(ctx, runID, diskUUID, targetDisk.MountPoint, targetDisk.DataRoot, model.DiskStateOffline)
 	removed, _ := m.store.DeleteDownloadRunDiskIfEmpty(ctx, runID, diskUUID)
 

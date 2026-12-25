@@ -303,7 +303,8 @@ func isTerminalRunStatus(status string) bool {
 // DeleteDownloadRun 分批删除已终结的下载批次（CANCELLED/COMPLETED/PARTIAL_FAILED）及其明细记录（不触碰盘上文件）。
 func (s *Store) DeleteDownloadRun(ctx context.Context, runID string) error {
 	var status string
-	err := s.readDB.QueryRowContext(ctx, `SELECT status FROM download_runs WHERE run_id = ?`, runID).Scan(&status)
+	// 从单连接写池校验最新状态，确保刚 CancelRun/收尾提交后立即可见
+	err := s.writeDB.QueryRowContext(ctx, `SELECT status FROM download_runs WHERE run_id = ?`, runID).Scan(&status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("下载批次不存在: %s", runID)
 	}
