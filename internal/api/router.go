@@ -130,6 +130,8 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/retry-online", s.handleRetryOnline)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/pause", s.handlePauseDisk)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/resume", s.handleResumeDisk)
+		v1.GET("/downloads/runs/:runId/disks/:diskUuid/remove-preview", s.handlePreviewRemoveDisk)
+		v1.POST("/downloads/runs/:runId/disks/:diskUuid/remove", s.handleRemoveDisk)
 		v1.POST("/downloads/runs/:runId/retry-failed", s.handleRetryFailed)
 
 		// 6. PG 数据核查中心

@@ -7,6 +7,9 @@ import type {
   DownloadRunItemView,
   DownloadRunSummary,
   ReassignResult,
+  RemoveDiskPreview,
+  RemoveDiskRequest,
+  ResumeRunRequest,
   RetryFailedResult,
 } from '../types/download';
 
@@ -69,9 +72,13 @@ export function pauseDownloadRun(runId: string): Promise<EmptyResult> {
   return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/pause`, 'POST');
 }
 
-/** 恢复下载批次（含 PAUSED_WAIT_DISK 换盘后重分配） */
-export function resumeDownloadRun(runId: string): Promise<EmptyResult> {
-  return requestJson<EmptyResult>(`/downloads/runs/${encodeURIComponent(runId)}/resume`, 'POST');
+/** 恢复下载批次（支持可选指定 disk_uuids 精准追加目标盘并重分配） */
+export function resumeDownloadRun(runId: string, req?: ResumeRunRequest): Promise<EmptyResult> {
+  return requestJson<EmptyResult, ResumeRunRequest>(
+    `/downloads/runs/${encodeURIComponent(runId)}/resume`,
+    'POST',
+    req,
+  );
 }
 
 /** 取消下载批次 */
@@ -113,6 +120,27 @@ export function resumeRunDisk(runId: string, diskUuid: string): Promise<EmptyRes
   return requestJson<EmptyResult>(
     `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/resume`,
     'POST',
+  );
+}
+
+/** 预检移出指定磁盘时将影响的未完成项与已完成目录核对清单 */
+export function previewRemoveRunDisk(runId: string, diskUuid: string): Promise<RemoveDiskPreview> {
+  return requestJson<RemoveDiskPreview>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/remove-preview`,
+    'GET',
+  );
+}
+
+/** 无需整批暂停，将指定磁盘移出当前批次并改派其未完成项（可选物理删除本批次已完成数据并重新改派） */
+export function removeRunDisk(
+  runId: string,
+  diskUuid: string,
+  req?: RemoveDiskRequest,
+): Promise<ReassignResult> {
+  return requestJson<ReassignResult, RemoveDiskRequest>(
+    `/downloads/runs/${encodeURIComponent(runId)}/disks/${encodeURIComponent(diskUuid)}/remove`,
+    'POST',
+    req,
   );
 }
 

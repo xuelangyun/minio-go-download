@@ -21,6 +21,13 @@ const (
 	diskQueueRefillLowWater = 200
 )
 
+// diskEvictRequest 人工热移出单盘并改派其未完成项的同步请求。
+type diskEvictRequest struct {
+	reason        string
+	skipCSVExport bool
+	doneCh        chan []model.DownloadRunItemView
+}
+
 // DiskWorker 负责单块 SSD 的独立下载队列、多 Episode 并发流水线与掉盘限时等待状态机（单盘故障绝不阻塞其他健康盘）。
 type DiskWorker struct {
 	run       *activeRun
@@ -42,7 +49,11 @@ type DiskWorker struct {
 	lastError             string
 	pendingFailover       bool
 	pendingFailoverReason string
+	evictReq              *diskEvictRequest
 	onlineCancel          context.CancelFunc
+	workerCancel          context.CancelFunc
+	runDone               chan struct{}
+	runDoneClosed         bool
 	serialWriter          *SerialDiskWriter
 	reconnectDeadline     time.Time
 	reconnectUnlimited    bool
@@ -124,6 +135,7 @@ func NewDiskWorker(
 		state:            diskRec.RuntimeState,
 		activeStartedAt:  now,
 		activeStartBytes: diskRec.WrittenBytes,
+		runDone:          make(chan struct{}),
 		queue:            make([]model.DownloadRunItemView, 0, len(initialItems)),
 		inFlight:      make(map[int64]model.DownloadRunItemView),
 		queuedIDs:     make(map[int64]struct{}, len(initialItems)),
@@ -424,6 +436,126 @@ func (w *DiskWorker) restoreInFlightToQueue() {
 // TryMarkStarted 幂等标记当前盘工作协程已启动，杜绝同一盘被重复启动双事件循环。
 func (w *DiskWorker) TryMarkStarted() bool {
 	return w.started.CompareAndSwap(false, true)
+}
+
+func (w *DiskWorker) initLifecycle(cancel context.CancelFunc) {
+	w.mu.Lock()
+	w.workerCancel = cancel
+	if w.runDone == nil {
+		w.runDone = make(chan struct{})
+		w.runDoneClosed = false
+	}
+	w.mu.Unlock()
+}
+
+func (w *DiskWorker) markStopped() {
+	w.mu.Lock()
+	if w.runDone != nil && !w.runDoneClosed {
+		close(w.runDone)
+		w.runDoneClosed = true
+	}
+	w.mu.Unlock()
+}
+
+// StopWorker 仅停止本盘工作协程（用于无历史记录的空盘被彻底移出批次时释放协程，不影响批次其他盘）。
+func (w *DiskWorker) StopWorker() {
+	w.mu.Lock()
+	cancel := w.workerCancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	w.signalNotify()
+}
+
+// EvictPending 同步中止本盘在途传输、清理本批次 .staging 残片并将本盘状态置为 OFFLINE，
+// 返回本盘全部未完成条目供上层改派到其他健康盘（不影响本批次其他盘及其他并发批次）。
+// skipCSVExport 为 true 时跳过随盘清单导出（用于紧接着删除已完成数据与清单的场景）。
+func (w *DiskWorker) EvictPending(ctx context.Context, reason string, skipCSVExport bool) ([]model.DownloadRunItemView, error) {
+	if reason == "" {
+		reason = "人工移出本批次并改派"
+	}
+	w.mu.Lock()
+	if w.evictReq != nil {
+		w.mu.Unlock()
+		return nil, fmt.Errorf("该磁盘正在执行移出改派，请稍候")
+	}
+	mp := w.mountPoint
+	dr := w.dataRoot
+	devID := w.expectedDevID
+	w.state = model.DiskStateOffline
+	w.lastError = reason
+	w.pendingFailover = false
+	w.pendingFailoverReason = ""
+	cancel := w.onlineCancel
+	doneCh := w.runDone
+	started := w.started.Load()
+	var req *diskEvictRequest
+	if started {
+		req = &diskEvictRequest{
+			reason:        reason,
+			skipCSVExport: skipCSVExport,
+			doneCh:        make(chan []model.DownloadRunItemView, 1),
+		}
+		w.evictReq = req
+	}
+	w.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	if !started {
+		// 尚未启动协程（如单测场景）直接同步清理与取出待处理队列
+		if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+			_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
+		}
+		pending := w.DrainPendingItems()
+		w.exportAndCleanupOnEvict(mp, dr, devID, skipCSVExport)
+		return pending, nil
+	}
+
+	w.signalNotify()
+	select {
+	case pending := <-req.doneCh:
+		return pending, nil
+	case <-doneCh:
+		return nil, fmt.Errorf("磁盘工作协程已停止")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (w *DiskWorker) takeEvictRequest() *diskEvictRequest {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	req := w.evictReq
+	w.evictReq = nil
+	return req
+}
+
+func (w *DiskWorker) hasEvictRequest() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.evictReq != nil
+}
+
+// exportAndCleanupOnEvict 在移出单盘且在途写入全部收拢后，若挂载仍健康则按需原子导出已完成清单并清理本批次 .staging。
+func (w *DiskWorker) exportAndCleanupOnEvict(mp, dr string, devID uint64, skipCSVExport bool) {
+	if dr == "" || w.run == nil {
+		return
+	}
+	if mp != "" {
+		if err := disk.CheckMountIntegrity(mp, devID); err != nil {
+			return
+		}
+	}
+	if !skipCSVExport && w.csvDirty.Load() && w.csvWriter != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+		if _, err := w.csvWriter.ExportAtomicFromStore(context.Background(), w.run.mgr.store, w.run.runID, w.diskUUID); err == nil {
+			w.csvDirty.Store(false)
+		}
+	}
+	cleanupRunStagingDir(dr, w.run.runID)
 }
 
 // Enqueue 追加改派或重试的 episode 到本盘队列并唤醒工作协程。
@@ -845,6 +977,23 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			return
 		}
 
+		// 优先响应人工热移出本盘请求：同步收拢在途写入、导出已完成清单、清理 .staging 并将全部未完成项交回上层改派
+		if evictReq := w.takeEvictRequest(); evictReq != nil {
+			cancelOnlineAndWait()
+			w.mu.Lock()
+			mp := w.mountPoint
+			dr := w.dataRoot
+			devID := w.expectedDevID
+			w.mu.Unlock()
+			if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+				_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
+			}
+			pending := w.DrainPendingItems()
+			w.exportAndCleanupOnEvict(mp, dr, devID, evictReq.skipCSVExport)
+			evictReq.doneCh <- pending
+			continue
+		}
+
 		// 检查人工强制重连上线信号
 		select {
 		case <-w.retryOnlineCh:
@@ -1238,6 +1387,10 @@ func (w *DiskWorker) handleReconnectWait(ctx context.Context) {
 		case <-w.forceFailCh:
 			w.transitionToOfflineAndFailover("人工触发立即切盘")
 			return
+		case <-w.notifyCh:
+			if w.hasEvictRequest() {
+				return
+			}
 		case <-w.retryOnlineCh:
 			if w.tryReconnectOnce(ctx) {
 				return

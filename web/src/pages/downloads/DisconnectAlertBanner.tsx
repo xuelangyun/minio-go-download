@@ -41,7 +41,7 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
               ? '部分条目待分配（PAUSED_WAIT_DISK）：当前已选盘正在正常下载'
               : '批次已挂起（PAUSED_WAIT_DISK）：当前无可用健康或足够容量的 SSD！'
           }
-          description="未分配条目暂存挂起，不会自动占用未选盘。需要接入下一批盘时，请先在「磁盘管理与测速」确认仅启用目标盘，再点击右侧按钮重分配并恢复。"
+          description="未分配条目暂存挂起，不会自动占用未选盘。点击右侧按钮可直接弹窗勾选要追加的新盘，多批次并行时不会误拉其他批次正在使用的磁盘。"
           action={
             <Button type="primary" danger={onlineDiskCount === 0} icon={<ReloadOutlined />} onClick={onResumeRun}>
               恢复并重分配

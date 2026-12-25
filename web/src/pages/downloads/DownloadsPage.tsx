@@ -41,6 +41,8 @@ import { DurationText } from '../../components/DurationText';
 import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
+import { ReassignDisksModal } from './ReassignDisksModal';
+import { RemoveDiskModal } from './RemoveDiskModal';
 import { RunItemsTable } from './RunItemsTable';
 
 // 按需懒加载「实时热调优」抽屉，避免首屏加载 Drawer/Form/InputNumber/Switch 等非首屏组件
@@ -84,6 +86,8 @@ export const DownloadsPage: React.FC = () => {
   const [hideCancelled, setHideCancelled] = React.useState<boolean>(() => readHideCancelledPref());
   const [tuningOpen, setTuningOpen] = React.useState(false);
   const [tuningMounted, setTuningMounted] = React.useState(false);
+  const [reassignOpen, setReassignOpen] = React.useState(false);
+  const [removeTarget, setRemoveTarget] = React.useState<{ uuid: string; label: string } | null>(null);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
@@ -194,9 +198,13 @@ export const DownloadsPage: React.FC = () => {
 
   const handleResume = async () => {
     if (!activeRunId) return;
+    if (curStatus === 'PAUSED_WAIT_DISK') {
+      setReassignOpen(true);
+      return;
+    }
     try {
       await resumeDownloadRun(activeRunId);
-      message.success('已触发恢复/重分配');
+      message.success('已恢复下载批次');
       await loadDetail();
       await loadRuns();
     } catch (err) {
@@ -301,6 +309,10 @@ export const DownloadsPage: React.FC = () => {
     },
     [activeRunId, loadDetail],
   );
+
+  const handleOpenRemoveDisk = React.useCallback((diskUuid: string, diskLabel: string) => {
+    setRemoveTarget({ uuid: diskUuid, label: diskLabel });
+  }, []);
 
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
@@ -451,6 +463,7 @@ export const DownloadsPage: React.FC = () => {
                   onRetryOnline={handleRetryOnline}
                   onPauseDisk={handlePauseDisk}
                   onResumeDisk={handleResumeDisk}
+                  onRemoveDisk={handleOpenRemoveDisk}
                 />
               </Col>
             ))}
@@ -483,6 +496,30 @@ export const DownloadsPage: React.FC = () => {
           />
         </React.Suspense>
       ) : null}
+
+      <ReassignDisksModal
+        open={reassignOpen}
+        runId={activeRunId}
+        runName={detail?.run.run_name || activeRunId}
+        boundDisks={detail?.disks ?? []}
+        onClose={() => setReassignOpen(false)}
+        onReassigned={() => {
+          void loadDetail();
+          void loadRuns(true);
+        }}
+      />
+
+      <RemoveDiskModal
+        open={Boolean(removeTarget)}
+        runId={activeRunId}
+        diskUuid={removeTarget?.uuid ?? ''}
+        diskLabel={removeTarget?.label ?? ''}
+        onClose={() => setRemoveTarget(null)}
+        onRemoved={() => {
+          void loadDetail();
+          void loadRuns(true);
+        }}
+      />
     </Space>
   );
 };

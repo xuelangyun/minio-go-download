@@ -29,6 +29,8 @@ export interface DiskStatusCardProps {
   onPauseDisk: (diskUuid: string) => Promise<void>;
   /** 恢复该盘继续下载 */
   onResumeDisk: (diskUuid: string) => Promise<void>;
+  /** 打开移出该盘并改派确认弹窗（支持可选删除本批次已完成数据） */
+  onRemoveDisk: (diskUuid: string, diskLabel: string) => void;
 }
 
 /** 细粒度订阅单盘 SSE 状态的独立监控卡片，React.memo 隔离无关重渲染 */
@@ -40,6 +42,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   onRetryOnline,
   onPauseDisk,
   onResumeDisk,
+  onRemoveDisk,
 }) => {
   const [toggling, setToggling] = React.useState(false);
   const key = `${runId}::${fallbackDisk.disk_uuid}`;
@@ -74,6 +77,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     totalBytes > 0 ? Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)) : 0;
   const lowFreeWarn = freeBytes > 0 && reserveBytes > 0 && freeBytes < reserveBytes * 2;
   const isRunActive = runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK';
+  const canRemoveFromRun = isRunActive || runStatus === 'PAUSED';
   const isDiskDone = assigned > 0 && completed >= assigned && (!isRunActive || etaSeconds === 0);
   const showETA = isRunActive && state === 'ONLINE' && etaSeconds > 0;
   const finishClock = showETA ? formatFinishClockTime(etaSeconds) : '';
@@ -192,6 +196,18 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
                 onClick={() => void handleTogglePause(false)}
               >
                 恢复工作
+              </Button>
+            </Tooltip>
+          ) : null}
+          {canRemoveFromRun ? (
+            <Tooltip title="无需暂停整批：将该盘移出当前批次并改派其未完成项（弹窗内可核对并选择是否同时删除本批次已完成数据）">
+              <Button
+                size="small"
+                danger
+                icon={<SwapOutlined />}
+                onClick={() => onRemoveDisk(fallbackDisk.disk_uuid, label)}
+              >
+                移出
               </Button>
             </Tooltip>
           ) : null}

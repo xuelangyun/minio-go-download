@@ -12,6 +12,74 @@ export interface CreateDownloadRunRequest {
   allow_partial_start: boolean;
 }
 
+/** 恢复下载批次或换盘重分配请求参数（可选） */
+export interface ResumeRunRequest {
+  /** 显式指定要追加或重新激活的目标盘 UUID 列表（有序，不会拉入未勾选的其他盘） */
+  disk_uuids?: string[];
+}
+
+/** 移出单盘并改派请求参数 */
+export interface RemoveDiskRequest {
+  /** 是否同时物理删除本批次该盘已完成目录与随盘 CSV 后全部重新改派 */
+  delete_completed_data?: boolean;
+}
+
+/** 移出磁盘前待核对的已完成目录预览条目 */
+export interface RemoveDiskItemPreview {
+  /** download_run_items 主键 ID */
+  item_id: number;
+  /** 业务 episode_id */
+  episode_id: string;
+  /** 相对数据根目录路径 */
+  local_rel_path: string;
+  /** 物理完整路径 */
+  full_path: string;
+  /** 文件数 */
+  file_count: number;
+  /** 已落盘字节 */
+  actual_bytes: number;
+  /** 物理目录当前是否存在 */
+  exists_on_disk: boolean;
+  /** 同盘其他未取消批次也引用该目录（删除时自动跳过物理删除防误删） */
+  shared_by_other_run?: boolean;
+}
+
+/** 移出磁盘前的待影响数据与待删目录核对预览 */
+export interface RemoveDiskPreview {
+  /** 批次 ID */
+  run_id: string;
+  /** 磁盘 UUID */
+  disk_uuid: string;
+  /** 磁盘备注名 */
+  label: string;
+  /** 挂载点 */
+  mount_point: string;
+  /** 数据根目录 */
+  data_root: string;
+  /** 当前磁盘是否在线可安全删除 */
+  disk_online: boolean;
+  /** 未完成条数 */
+  pending_items: number;
+  /** 已完成条数 */
+  completed_items: number;
+  /** 空目录跳过条数 */
+  skipped_empty_items: number;
+  /** 失败条数 */
+  failed_items: number;
+  /** 已完成总字节 */
+  completed_bytes: number;
+  /** 随盘清单路径 */
+  manifest_csv_path: string;
+  /** 随盘清单当前是否存在 */
+  manifest_csv_exists: boolean;
+  /** 同时正在使用该盘的其他活跃批次名称 */
+  other_active_run_names?: string[];
+  /** 待删除目录核对样本（最多前 100 条） */
+  completed_sample: RemoveDiskItemPreview[];
+  /** 是否还有更多已完成目录 */
+  has_more_completed: boolean;
+}
+
 /** 下载执行批次摘要 */
 export interface DownloadRunSummary {
   /** 批次 UUID */
@@ -134,7 +202,7 @@ export interface DownloadRunItemView {
   updated_at: string;
 }
 
-/** 强制切盘操作结果 */
+/** 强制切盘或单盘移出操作结果 */
 export interface ReassignResult {
   /** 成功改派条目数 */
   reassigned_count: number;
@@ -142,6 +210,12 @@ export interface ReassignResult {
   unassigned_count: number;
   /** 批次当前状态 */
   run_status: string;
+  /** 该盘是否已从本批次彻底移除 */
+  disk_removed?: boolean;
+  /** 本次物理删除并重新改派的已完成条目数 */
+  deleted_completed_items?: number;
+  /** 本次物理删除释放的已完成数据字节数 */
+  deleted_completed_bytes?: number;
 }
 
 /** 重试失败项操作结果 */

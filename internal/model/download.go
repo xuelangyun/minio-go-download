@@ -38,6 +38,52 @@ type CreateDownloadRunRequest struct {
 	AllowPartialStart bool     `json:"allow_partial_start"` // 空间不足时是否仍允许先启动已分配项
 }
 
+// ResumeRunRequest 恢复下载批次或换盘重分配请求参数（可选，空请求体向后兼容）。
+type ResumeRunRequest struct {
+	// DiskUUIDs 显式指定要追加或重新激活参与重分配的磁盘 UUID 列表（有序）。
+	// 为 nil 时沿用旧行为；显式传入时严格仅处理该列表中的盘，绝不自动拉入未勾选的其他在线盘。
+	DiskUUIDs []string `json:"disk_uuids"`
+}
+
+// RemoveDiskRequest 人工将指定磁盘移出当前批次并改派的请求参数（空请求体向后兼容，默认仅移出未完成项）。
+type RemoveDiskRequest struct {
+	// DeleteCompletedData 为 true 时，在物理删除本批次该盘上已完成的数据目录与随盘 CSV 后，
+	// 将已完成/空跳过/失败项一并重置为 PENDING 并改派到其他健康盘（或挂起等待加盘）。
+	DeleteCompletedData bool `json:"delete_completed_data"`
+}
+
+// RemoveDiskItemPreview 移出前待核对的已完成数据目录预览项。
+type RemoveDiskItemPreview struct {
+	ItemID           int64  `json:"item_id"`                       // download_run_items 主键 ID
+	EpisodeID        string `json:"episode_id"`                    // 业务 episode_id
+	LocalRelPath     string `json:"local_rel_path"`                // 相对盘数据目录的路径
+	FullPath         string `json:"full_path"`                     // 物理磁盘完整目录路径
+	FileCount        int    `json:"file_count"`                    // 文件数
+	ActualBytes      int64  `json:"actual_bytes"`                  // 已落盘字节
+	ExistsOnDisk     bool   `json:"exists_on_disk"`                // 物理目录当前是否存在
+	SharedByOtherRun bool   `json:"shared_by_other_run,omitempty"` // 同盘其他未取消批次也引用该目录（勾选删除时自动保留物理文件防误删）
+}
+
+// RemoveDiskPreview 移出磁盘前的待影响数据汇总与待删目录核对预览。
+type RemoveDiskPreview struct {
+	RunID               string                  `json:"run_id"`                 // 批次 ID
+	DiskUUID            string                  `json:"disk_uuid"`              // 磁盘 UUID
+	Label               string                  `json:"label"`                  // 磁盘备注名
+	MountPoint          string                  `json:"mount_point"`            // 挂载点
+	DataRoot            string                  `json:"data_root"`              // 数据根目录
+	DiskOnline          bool                    `json:"disk_online"`            // 当前盘是否在线可安全执行物理删除
+	PendingItems        int64                   `json:"pending_items"`          // 未完成（PENDING + DOWNLOADING）条数
+	CompletedItems      int64                   `json:"completed_items"`        // 已完成（COMPLETED）条数
+	SkippedEmptyItems   int64                   `json:"skipped_empty_items"`    // 空目录跳过（SKIPPED_EMPTY）条数
+	FailedItems         int64                   `json:"failed_items"`           // 失败（FAILED）条数
+	CompletedBytes      int64                   `json:"completed_bytes"`        // 已完成总字节
+	ManifestCSVPath     string                  `json:"manifest_csv_path"`      // 随盘清单路径
+	ManifestCSVExists   bool                    `json:"manifest_csv_exists"`    // 随盘清单当前是否存在
+	OtherActiveRunNames []string                `json:"other_active_run_names"` // 同时也在使用该盘的其他活跃批次名称
+	CompletedSample     []RemoveDiskItemPreview `json:"completed_sample"`       // 待删除已完成目录样本（最多前 100 条）
+	HasMoreCompleted    bool                    `json:"has_more_completed"`     // 是否还有更多已完成目录未在样本中展开
+}
+
 // DownloadRunSummary 下载执行批次摘要信息。
 type DownloadRunSummary struct {
 	RunID             string `json:"run_id"`              // 批次 UUID
@@ -118,11 +164,14 @@ type DownloadItemFilter struct {
 	PageSize  int    // 每页条数
 }
 
-// ReassignResult 强制切盘或改派操作结果。
+// ReassignResult 强制切盘、单盘移出或改派操作结果。
 type ReassignResult struct {
-	ReassignedCount int64  `json:"reassigned_count"` // 成功改派到其他健康盘的条目数
-	UnassignedCount int64  `json:"unassigned_count"` // 无可用盘挂起待分配条目数
-	RunStatus       string `json:"run_status"`       // 改派后的批次状态
+	ReassignedCount       int64  `json:"reassigned_count"`                  // 成功改派到其他健康盘的条目数
+	UnassignedCount       int64  `json:"unassigned_count"`                  // 无可用盘挂起待分配条目数
+	RunStatus             string `json:"run_status"`                        // 改派后的批次状态
+	DiskRemoved           bool   `json:"disk_removed,omitempty"`            // 该盘是否已从本批次彻底移除（无已完成/失败历史记录时为 true）
+	DeletedCompletedItems int64  `json:"deleted_completed_items,omitempty"` // 本次物理删除并重新改派的已完成条目数
+	DeletedCompletedBytes int64  `json:"deleted_completed_bytes,omitempty"` // 本次物理删除释放的已完成数据字节数
 }
 
 // RetryFailedResult 重试失败项操作结果。

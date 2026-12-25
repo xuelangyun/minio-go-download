@@ -635,6 +635,100 @@ func (s *Store) FetchDiskPendingItemsPage(
 	return items, rows.Err()
 }
 
+// DiskRunItemStatusSummary 单盘在指定批次内按状态分组的明细统计汇总。
+type DiskRunItemStatusSummary struct {
+	Pending        int64
+	Downloading    int64
+	Completed      int64
+	SkippedEmpty   int64
+	Failed         int64
+	CompletedBytes int64
+}
+
+// GetDiskRunItemStatusSummary 汇总指定批次中某块磁盘各状态的条目数与已完成字节数（用于移出前预览核对）。
+func (s *Store) GetDiskRunItemStatusSummary(ctx context.Context, runID, diskUUID string) (DiskRunItemStatusSummary, error) {
+	var sum DiskRunItemStatusSummary
+	err := s.readDB.QueryRowContext(ctx, `
+		SELECT
+			COALESCE(SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'DOWNLOADING' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN actual_bytes ELSE 0 END), 0)
+		FROM download_run_items
+		WHERE run_id = ? AND assigned_disk_uuid = ?
+	`, runID, diskUUID).Scan(
+		&sum.Pending, &sum.Downloading, &sum.Completed,
+		&sum.SkippedEmpty, &sum.Failed, &sum.CompletedBytes,
+	)
+	return sum, err
+}
+
+// ListOtherRunCompletedRelPaths 返回同一磁盘上其他未取消批次已落盘（COMPLETED）引用的相对目录集合，
+// 用于物理删除单盘本批次已完成数据时避免误删同盘其他批次共享的同名目录。
+func (s *Store) ListOtherRunCompletedRelPaths(ctx context.Context, excludeRunID, diskUUID string) (map[string]struct{}, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT DISTINCT mi.local_rel_path
+		FROM download_run_items i
+		JOIN download_runs r ON r.run_id = i.run_id
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.assigned_disk_uuid = ?
+			AND i.run_id <> ?
+			AND i.status = 'COMPLETED'
+			AND r.status <> 'CANCELLED'
+			AND mi.local_rel_path <> ''
+	`, diskUUID, excludeRunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string]struct{})
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return nil, err
+		}
+		if rel != "" {
+			res[rel] = struct{}{}
+		}
+	}
+	return res, rows.Err()
+}
+
+// FetchDiskNonPendingItemsPage 按主键游标分页读取指定磁盘上的非 PENDING 历史条目（COMPLETED / SKIPPED_EMPTY / FAILED），
+// 供移出磁盘并清除已完成数据时逐条物理删除并重置改派。
+func (s *Store) FetchDiskNonPendingItemsPage(
+	ctx context.Context,
+	runID, diskUUID string,
+	afterID int64,
+	limit int,
+) ([]model.DownloadRunItemView, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.readDB.QueryContext(ctx, selectRunItemViewColumns+`
+		WHERE i.run_id = ? AND i.assigned_disk_uuid = ? AND i.status IN ('COMPLETED', 'SKIPPED_EMPTY', 'FAILED') AND i.id > ?
+		ORDER BY i.id ASC
+		LIMIT ?
+	`, runID, diskUUID, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	items := make([]model.DownloadRunItemView, 0, minInt(limit, 256))
+	for rows.Next() {
+		it, err := scanRunItemView(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
 // FetchDiskCompletedItemsPage 按主键游标（id > afterID）分页拉取指定磁盘的 COMPLETED 明细（走 idx_run_items_dispatch 覆盖索引），
 // 供单盘完成、FULL 满盘或批次收尾时一次性原子导出随盘交付清单 manifest_<run_id>.csv。
 func (s *Store) FetchDiskCompletedItemsPage(
@@ -717,7 +811,7 @@ func (s *Store) BatchReassignRunItems(ctx context.Context, updates []RunItemReas
 	stmt, err := tx.PrepareContext(ctx, `
 		UPDATE download_run_items
 		SET status = 'PENDING', assigned_disk_uuid = ?, file_count = 0, actual_bytes = 0,
-			reassign_count = ?, error_msg = ?, updated_at = ?
+			retry_count = 0, reassign_count = ?, error_msg = ?, updated_at = ?
 		WHERE id = ?
 	`)
 	if err != nil {
@@ -780,6 +874,39 @@ func (s *Store) UpsertDownloadRunDisk(ctx context.Context, d model.DownloadRunDi
 	`, d.RunID, d.DiskUUID, d.MountPoint, d.DataRoot, d.PriorityOrder,
 		d.RuntimeState, d.AssignedItems, d.CompletedItems, d.AssignedBytes, d.WrittenBytes)
 	return err
+}
+
+// DeleteDownloadRunDiskIfEmpty 当指定磁盘在本批次明细表中无任何归属记录（已完成/空跳过/失败/排队均为 0）时，
+// 从 download_run_disks 移除该绑定记录并返回 true；存在历史记录时保留台账并返回 false。
+func (s *Store) DeleteDownloadRunDiskIfEmpty(ctx context.Context, runID, diskUUID string) (bool, error) {
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var cnt int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM download_run_items
+		WHERE run_id = ? AND assigned_disk_uuid = ?
+	`, runID, diskUUID).Scan(&cnt); err != nil {
+		return false, err
+	}
+	if cnt > 0 {
+		return false, nil
+	}
+	res, err := tx.ExecContext(ctx, `
+		DELETE FROM download_run_disks
+		WHERE run_id = ? AND disk_uuid = ?
+	`, runID, diskUUID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	aff, _ := res.RowsAffected()
+	return aff > 0, nil
 }
 
 type runAggregateStats struct {

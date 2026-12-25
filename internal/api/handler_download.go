@@ -1,6 +1,8 @@
 package api
 
 import (
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -91,9 +93,14 @@ func (s *Server) handlePauseRun(c *gin.Context) {
 	writeOK(c, model.EmptyResult{})
 }
 
-// handleResumeRun 恢复批次（含 PAUSED_WAIT_DISK 换盘后重分配恢复）。
+// handleResumeRun 恢复批次（支持可选 disk_uuids 指定要追加/重连到本批次的磁盘，避免误拉其他批次在线盘）。
 func (s *Server) handleResumeRun(c *gin.Context) {
-	if err := s.dlMgr.ResumeRun(c.Request.Context(), c.Param("runId")); err != nil {
+	var req model.ResumeRunRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, "恢复批次参数错误: "+err.Error())
+		return
+	}
+	if err := s.dlMgr.ResumeRunWithDisks(c.Request.Context(), c.Param("runId"), req.DiskUUIDs); err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -153,6 +160,31 @@ func (s *Server) handleResumeDisk(c *gin.Context) {
 		return
 	}
 	writeOK(c, model.EmptyResult{})
+}
+
+// handlePreviewRemoveDisk 移出磁盘前预检该盘在本批次的待改派数、已完成数据目录清单与随盘 CSV，供前端核对确认。
+func (s *Server) handlePreviewRemoveDisk(c *gin.Context) {
+	preview, err := s.dlMgr.PreviewRemoveDiskFromRun(c.Request.Context(), c.Param("runId"), c.Param("diskUuid"))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, preview)
+}
+
+// handleRemoveDisk 无需整批暂停，将指定磁盘移出当前批次并改派其未完成项（可选物理删除已完成数据并一并改派）。
+func (s *Server) handleRemoveDisk(c *gin.Context) {
+	var req model.RemoveDiskRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, "移出磁盘参数错误: "+err.Error())
+		return
+	}
+	res, err := s.dlMgr.RemoveDiskFromRun(c.Request.Context(), c.Param("runId"), c.Param("diskUuid"), req)
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, res)
 }
 
 // handleRetryFailed 重试本批次全部 FAILED 项。
