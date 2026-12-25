@@ -335,7 +335,9 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
     }
   };
 
-  const isRunActive = runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK';
+  // 仅当批次处于活跃状态且后端正在推送实时单盘遥测时，才允许触发单盘暂停/恢复接口
+  const isRunActive =
+    (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && liveDisks.length > 0;
 
   return (
     <Drawer
@@ -409,7 +411,15 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
         </Card>
 
         {runId && runDisks.length > 0 ? (
-          <Card size="small" title="当前批次目标盘实时控制（单盘启停 + 大文件并发热调）">
+          <Card
+            size="small"
+            title={
+              <Space size={6}>
+                <span>当前批次目标盘实时控制（单盘启停 + 大文件并发热调）</span>
+                {!isRunActive ? <Tag style={{ marginInlineEnd: 0 }}>批次未运行</Tag> : null}
+              </Space>
+            }
+          >
             <Space direction="vertical" size={8} style={{ width: '100%' }}>
               {runDisks.map((rd) => {
                 const live = liveByUuid[rd.disk_uuid];
@@ -417,8 +427,9 @@ export const LiveTuningDrawer: React.FC<LiveTuningDrawerProps> = ({
                 const state = live?.runtime_state ?? rd.runtime_state;
                 const speed = live?.speed_mbps ?? 0;
                 const activeFiles = live?.active_files ?? 0;
-                const canPause = isRunActive && state === 'ONLINE';
-                const canResume = isRunActive && state === 'PAUSED';
+                const isDiskLive = Boolean(live);
+                const canPause = isRunActive && isDiskLive && state === 'ONLINE';
+                const canResume = isRunActive && isDiskLive && state === 'PAUSED';
                 return (
                   <div
                     key={rd.disk_uuid}

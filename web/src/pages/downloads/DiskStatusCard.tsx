@@ -76,8 +76,10 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const spaceUsedPct =
     totalBytes > 0 ? Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)) : 0;
   const lowFreeWarn = freeBytes > 0 && reserveBytes > 0 && freeBytes < reserveBytes * 2;
-  const isRunActive = runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK';
-  const canRemoveFromRun = isRunActive || runStatus === 'PAUSED';
+  // 仅当批次状态为活跃且后端 SSE 已上报该盘实时遥测（确认在 activeRuns 运行中）时，才启用单盘运行态操作按钮
+  const isRunActive = (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(live);
+  const canRemoveFromRun =
+    runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK' || runStatus === 'PAUSED';
   const isDiskDone = assigned > 0 && completed >= assigned && (!isRunActive || etaSeconds === 0);
   const showETA = isRunActive && state === 'ONLINE' && etaSeconds > 0;
   const finishClock = showETA ? formatFinishClockTime(etaSeconds) : '';
@@ -386,7 +388,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
           </div>
         ) : null}
 
-        {state === 'WAITING_RECONNECT' ? (
+        {isRunActive && state === 'WAITING_RECONNECT' ? (
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
             <Typography.Text type="warning" style={{ fontSize: 12 }}>
               {remainSec < 0 ? '无限等待原盘重连' : `重连倒计时：${remainSec}s`}
@@ -407,13 +409,15 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
             <Typography.Text type="danger" ellipsis style={{ fontSize: 12, maxWidth: 160 }} title={lastError}>
               {lastError || '磁盘已离线'}
             </Typography.Text>
-            <Button
-              size="small"
-              icon={<ReloadOutlined />}
-              onClick={() => onRetryOnline(fallbackDisk.disk_uuid)}
-            >
-              探测恢复上线
-            </Button>
+            {isRunActive ? (
+              <Button
+                size="small"
+                icon={<ReloadOutlined />}
+                onClick={() => onRetryOnline(fallbackDisk.disk_uuid)}
+              >
+                探测恢复上线
+              </Button>
+            ) : null}
           </div>
         ) : null}
       </Space>

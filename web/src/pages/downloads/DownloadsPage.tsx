@@ -319,6 +319,8 @@ export const DownloadsPage: React.FC = () => {
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <DisconnectAlertBanner
         run={liveRun}
+        fallbackStatus={detail?.run.status}
+        fallbackLastError={detail?.run.last_error}
         onForceFailover={(du) => void handleForceFailover(du)}
         onResumeRun={() => void handleResume()}
       />
