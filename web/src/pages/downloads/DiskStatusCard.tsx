@@ -8,7 +8,7 @@ import {
 } from '@ant-design/icons';
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import type { DownloadRunDisk } from '../../types/download';
-import { BytesText } from '../../components/BytesText';
+import { BytesText, formatBytes } from '../../components/BytesText';
 import { DurationText, formatFinishClockTime } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
@@ -17,7 +17,7 @@ import { analyzeDiskIO } from '../../components/diskIOStatus';
 export interface DiskStatusCardProps {
   /** 批次 ID */
   runId: string;
-  /** 当前批次状态（仅 RUNNING / PAUSED_WAIT_DISK 时允许单盘暂停或恢复） */
+  /** 当前批次状态（仅 RUNNING / PAUSED_WAIT_DISK 且有实时遥测时允许单盘暂停或恢复） */
   runStatus: string;
   /** 静态持久化快照（实时遥测未到达时回退展示） */
   fallbackDisk: DownloadRunDisk;
@@ -33,7 +33,7 @@ export interface DiskStatusCardProps {
   onRemoveDisk: (diskUuid: string, diskLabel: string) => void;
 }
 
-/** 细粒度订阅单盘 SSE 状态的独立监控卡片，React.memo 隔离无关重渲染 */
+/** 细粒度订阅单盘 SSE 状态的紧凑监控卡片（React.memo 隔离无关重渲染，适配大屏 4 列单排展示） */
 export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   runId,
   runStatus,
@@ -76,66 +76,54 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const spaceUsedPct =
     totalBytes > 0 ? Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)) : 0;
   const lowFreeWarn = freeBytes > 0 && reserveBytes > 0 && freeBytes < reserveBytes * 2;
+
   // 仅当批次状态为活跃且后端 SSE 已上报该盘实时遥测（确认在 activeRuns 运行中）时，才启用单盘运行态操作按钮
   const isRunActive = (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(live);
   const canRemoveFromRun =
     runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK' || runStatus === 'PAUSED';
   const isDiskDone = assigned > 0 && completed >= assigned && (!isRunActive || etaSeconds === 0);
+  const isInactiveHistoryOnly =
+    state === 'OFFLINE' && assigned > 0 && completed >= assigned && activeFiles === 0;
+  const isCompactFinished = (isDiskDone || isInactiveHistoryOnly) && state !== 'WAITING_RECONNECT';
+
   const showETA = isRunActive && state === 'ONLINE' && etaSeconds > 0;
   const finishClock = showETA ? formatFinishClockTime(etaSeconds) : '';
   const progressStatus =
-    state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive ? 'active' : 'normal';
+    state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive && !isDiskDone ? 'active' : 'normal';
 
-  // 中文磁盘 IO 繁忙度判读（区分「排队/链路拥堵」、SSD「持续写入」与真实「满载」）
   const ioAnalysis = analyzeDiskIO(io, mediaType, benchmarkSpeed);
-  const ioStatusText = ioAnalysis.label;
-  const ioUtilColor = ioAnalysis.color;
   const ioHighLatency = ioAnalysis.highLatency;
 
-  // 中文内存缓冲水位判读（简短标签 + 悬停说明）
   const bufferStatus =
     bufferPct >= 85
       ? ioAnalysis.congested
-        ? { label: '链路反压', tip: '缓冲高位，受硬盘盒/总线排队限制导致反压' }
-        : { label: '盘写满载', tip: '缓冲高位，磁盘已达物理上限，无需再加并发' }
+        ? { label: '反压', tip: '缓冲高位，受硬盘盒/总线排队限制导致反压' }
+        : { label: '满载', tip: '缓冲高位，磁盘已达物理上限，无需再加并发' }
       : bufferPct <= 20 && activeFiles > 0
-        ? { label: '上游偏慢', tip: '缓冲低位，可适当提高并发拉取喂饱磁盘' }
-        : bufferUsedBytes === 0 && activeFiles === 0
-          ? { label: '空闲', tip: '当前无缓冲占用' }
-          : { label: '平衡', tip: '上游拉取与磁盘落盘匹配良好' };
+        ? { label: '偏低', tip: '缓冲低位，瓶颈偏上游读端，可适当提高并发' }
+        : { label: '平衡', tip: '上游拉取与磁盘落盘匹配良好' };
 
-  // 简短一行中文运行状态说明（不重复下方已展示的指标数字）
-  const statusExplain = React.useMemo(() => {
-    if (state === 'PAUSED') return '已手动暂停，待下队列保留（不影响其他盘）';
-    if (state === 'WAITING_RECONNECT') return '磁盘掉线，等待原盘重新接入';
-    if (state === 'OFFLINE') return lastError ? `已离线：${lastError}` : '磁盘已离线，可探测恢复或切盘';
-    if (state === 'FULL') return '触及安全预留水位，已停写保护';
-    if (!isRunActive) return '批次未运行，展示持久化快照';
+  // 仅在异常、暂停、掉盘、满盘、拥堵、高延迟、低空间或批次未运行时显示状态提示条，正常写入不占行
+  const abnormalAlert = React.useMemo((): { text: string; warn: boolean } | null => {
+    if (state === 'PAUSED') return { text: '已暂停此盘，待下队列保留', warn: false };
+    if (state === 'WAITING_RECONNECT') return { text: '磁盘掉线，等待原盘重连', warn: true };
+    if (state === 'OFFLINE') return { text: lastError || '磁盘已离线，可探测恢复或移出', warn: true };
+    if (state === 'FULL') return { text: '触及预留水位，已停写保护', warn: true };
+    if (!isRunActive && !isDiskDone) return { text: '批次未运行（持久化快照）', warn: false };
     if (io?.supported && ioAnalysis.congested) {
-      return '疑似硬盘盒/单线排队拥堵（非单盘写满），建议减并发或分线';
+      return { text: '硬盘盒/总线排队拥堵，建议减并发或分线', warn: true };
     }
     if (io?.supported && io.write_await_ms >= (mediaType === 'SSD' ? 30 : 100)) {
-      return mediaType === 'SSD'
-        ? '写延迟偏高，可能已写穿 SLC 缓存进入缓外降速，或受 USB 链路限制'
-        : '写延迟偏高，可能存在磁头寻道竞争或叠瓦盘缓外降速';
+      return {
+        text: mediaType === 'SSD' ? '写延迟偏高（可能进入缓外或受 USB 限速）' : '写延迟偏高（可能磁头竞争或缓外降速）',
+        warn: true,
+      };
     }
-    if (serialWriteActive && bufferPct >= 85) {
-      return '磁盘已达物理上限，缓冲高位反压上游，无需再加并发';
+    if (lowFreeWarn) {
+      return { text: `剩余空间接近预留水位（预留 ${formatBytes(reserveBytes)}）`, warn: true };
     }
-    if (serialWriteActive && bufferPct <= 20 && activeFiles > 0) {
-      return '缓冲低位、瓶颈偏上游读端，可适当提高并发';
-    }
-    if (io?.supported && ioAnalysis.saturated) {
-      return mediaType === 'SSD' ? 'SSD 正在高吞吐满载写入' : '正在高吞吐满载顺序写入';
-    }
-    if (io?.supported && mediaType === 'SSD' && io.util_pct >= 90) {
-      return 'SSD 持续写入中（写延迟低，盘端仍有余量）';
-    }
-    if (activeFiles > 0 || speed > 0.1) {
-      return mediaType === 'HDD' ? '机械盘稳定顺序落盘中' : '磁盘高速写入中';
-    }
-    return '在线待命';
-  }, [state, lastError, isRunActive, io, ioAnalysis.congested, ioAnalysis.saturated, serialWriteActive, bufferPct, activeFiles, speed, mediaType]);
+    return null;
+  }, [state, lastError, isRunActive, isDiskDone, io, ioAnalysis.congested, mediaType, lowFreeWarn, reserveBytes]);
 
   const handleTogglePause = async (pause: boolean) => {
     setToggling(true);
@@ -153,61 +141,98 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   return (
     <Card
       size="small"
+      styles={{
+        header: { padding: '6px 10px', minHeight: 36 },
+        body: { padding: '8px 10px' },
+      }}
       title={
-        <Space size={6} wrap>
-          <span>{label}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, overflow: 'hidden' }}>
+          <Tooltip title={`${label} (${mountPoint})`}>
+            <span
+              style={{
+                fontWeight: 600,
+                fontSize: 13,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {label}
+            </span>
+          </Tooltip>
           {mediaType === 'HDD' ? (
-            <Tooltip title="Linux 自动识别为机械硬盘 (HDD)，建议配合串行缓冲模式减少寻道">
-              <Tag color="gold" style={{ marginInlineEnd: 0 }}>机械盘</Tag>
+            <Tooltip title="机械硬盘 (HDD)">
+              <Tag color="gold" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
+                HDD
+              </Tag>
             </Tooltip>
           ) : mediaType === 'SSD' ? (
-            <Tooltip title="Linux 自动识别为固态硬盘 (SSD)">
-              <Tag color="cyan" style={{ marginInlineEnd: 0 }}>固态盘</Tag>
+            <Tooltip title="固态硬盘 (SSD)">
+              <Tag color="cyan" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
+                SSD
+              </Tag>
             </Tooltip>
           ) : null}
           {serialWriteActive ? (
-            <Tooltip title="已启用大内存有界缓冲 + 单盘单协程顺序写，消灭机械盘随机寻道">
-              <Tag color="purple" style={{ marginInlineEnd: 0 }}>串行写</Tag>
+            <Tooltip title="已启用单盘大内存缓冲串行顺序写">
+              <Tag color="purple" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
+                串行
+              </Tag>
             </Tooltip>
           ) : null}
-          <Tag style={{ marginInlineEnd: 0 }}>{mountPoint}</Tag>
-        </Space>
+          <Tooltip title={`挂载点：${mountPoint}`}>
+            <span
+              style={{
+                fontSize: 11,
+                color: 'var(--text-secondary)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {mountPoint}
+            </span>
+          </Tooltip>
+        </div>
       }
       extra={
-        <Space size={6}>
+        <Space size={4}>
           <StatusTag status={state} />
-          {isRunActive && state === 'ONLINE' ? (
-            <Tooltip title="仅暂停此盘下载（中止在途 .staging 并保留队列，不影响其他盘继续工作）">
+          {isRunActive && state === 'ONLINE' && !isDiskDone ? (
+            <Tooltip title="仅暂停此盘下载（保留队列，不影响其他盘）">
               <Button
                 size="small"
                 icon={<PauseCircleOutlined />}
                 loading={toggling}
                 onClick={() => void handleTogglePause(true)}
+                style={{ paddingInline: 6 }}
               >
                 暂停
               </Button>
             </Tooltip>
           ) : null}
           {isRunActive && state === 'PAUSED' ? (
-            <Tooltip title="立即恢复此盘继续下载队列">
+            <Tooltip title="恢复此盘继续下载">
               <Button
                 size="small"
                 type="primary"
                 icon={<PlayCircleOutlined />}
                 loading={toggling}
                 onClick={() => void handleTogglePause(false)}
+                style={{ paddingInline: 6 }}
               >
-                恢复工作
+                恢复
               </Button>
             </Tooltip>
           ) : null}
           {canRemoveFromRun ? (
-            <Tooltip title="无需暂停整批：将该盘移出当前批次并改派其未完成项（弹窗内可核对并选择是否同时删除本批次已完成数据）">
+            <Tooltip title="移出此盘并改派未完成项（弹窗内可选是否删除已完成数据）">
               <Button
                 size="small"
                 danger
                 icon={<SwapOutlined />}
                 onClick={() => onRemoveDisk(fallbackDisk.disk_uuid, label)}
+                style={{ paddingInline: 6 }}
               >
                 移出
               </Button>
@@ -223,193 +248,194 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
               ? '#ff4d4f'
               : state === 'PAUSED'
                 ? 'var(--border-strong)'
-                : undefined,
+                : isDiskDone
+                  ? '#b7eb8f'
+                  : undefined,
       }}
     >
-      <Space direction="vertical" size={6} style={{ width: '100%' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 8 }}>
-          <span
-            className="tabular-nums"
-            style={{
-              fontSize: 22,
-              fontWeight: 700,
-              color: state === 'PAUSED' ? 'var(--text-secondary)' : '#1677ff',
-            }}
-          >
-            {speed.toFixed(1)} <span style={{ fontSize: 12, fontWeight: 400 }}>MB/s</span>
-          </span>
-          <span className="tabular-nums" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            活跃拉取：{activeFiles} 路
-            {serialWriteActive ? ` · 待落盘 ${serialPendingJobs} 块` : ''}
-          </span>
-        </div>
-
-        <div
-          style={{
-            fontSize: 12,
-            padding: '3px 8px',
-            borderRadius: 4,
-            background: 'var(--surface-muted)',
-            color: ioHighLatency || lowFreeWarn ? '#d46b08' : 'var(--text-secondary)',
-          }}
-        >
-          {statusExplain}
-        </div>
-
-        <Progress percent={pct} size="small" status={progressStatus} />
-
-        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }} className="tabular-nums">
-          <span>
-            进度：{completed} / {assigned} 条
-          </span>
-          <span>
-            已写：<BytesText bytes={writtenBytes} />
-          </span>
-        </div>
-
-        <div
-          style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--text-secondary)' }}
-          className="tabular-nums"
-        >
-          {isDiskDone ? (
-            <span style={{ color: '#52c41a', fontWeight: 500 }}>本盘已完成</span>
-          ) : (
-            <>
-              <span>预计剩余：{showETA ? <DurationText seconds={etaSeconds} /> : '--'}</span>
-              <span>预计完成：{finishClock || '--'}</span>
-            </>
-          )}
-        </div>
-
-        {io?.supported ? (
+      {isCompactFinished ? (
+        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Progress percent={pct} size="small" status={progressStatus} style={{ marginBottom: 0 }} />
           <div
-            style={{
-              padding: '5px 8px',
-              borderRadius: 6,
-              border: '1px solid var(--border-subtle)',
-              background: 'var(--surface-muted)',
-            }}
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}
+            className="tabular-nums"
           >
-            <div
-              style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}
-              className="tabular-nums"
-            >
-              <span>
-                物理 IO（{io.device_name}）：<strong>{io.util_pct.toFixed(1)}%</strong>
-              </span>
-              <Tooltip title={ioAnalysis.tooltip}>
-                <span style={{ color: ioUtilColor, fontWeight: 600, cursor: 'help' }}>{ioStatusText}</span>
-              </Tooltip>
-            </div>
-            <Progress
-              percent={Math.round(io.util_pct)}
-              size="small"
-              showInfo={false}
-              strokeColor={ioUtilColor}
-            />
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
-                gap: 4,
-                fontSize: 11,
-                color: 'var(--text-secondary)',
-                marginTop: 2,
-              }}
-              className="tabular-nums"
-            >
-              <span>
-                写 {io.write_mbps.toFixed(1)} · 读 {io.read_mbps.toFixed(1)} MB/s
-              </span>
-              <span style={{ color: ioHighLatency ? '#fa541c' : undefined }}>
-                延迟 {io.write_await_ms.toFixed(1)} ms · 队列 {io.in_flight}
-              </span>
-            </div>
+            <span>
+              {completed} / {assigned} 条 · <BytesText bytes={writtenBytes} />
+            </span>
+            {state === 'OFFLINE' ? (
+              <Space size={6}>
+                <Typography.Text type="danger" style={{ fontSize: 11 }}>
+                  已离线保留历史
+                </Typography.Text>
+                {isRunActive ? (
+                  <Button
+                    size="small"
+                    type="link"
+                    style={{ padding: 0, height: 'auto', fontSize: 11 }}
+                    icon={<ReloadOutlined />}
+                    onClick={() => onRetryOnline(fallbackDisk.disk_uuid)}
+                  >
+                    探测
+                  </Button>
+                ) : null}
+              </Space>
+            ) : (
+              <span style={{ color: '#52c41a', fontWeight: 500 }}>本盘已完成</span>
+            )}
           </div>
-        ) : null}
-
-        {serialWriteActive && bufferCapBytes > 0 ? (
-          <div>
-            <div
-              style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)', gap: 6 }}
-              className="tabular-nums"
-            >
-              <span>
-                缓冲水位：<BytesText bytes={bufferUsedBytes} /> / <BytesText bytes={bufferCapBytes} /> ({bufferPct}%)
+        </Space>
+      ) : (
+        <Space direction="vertical" size={5} style={{ width: '100%' }}>
+          {/* 第 1 行：瞬时速率 + 活跃路数 | 预计剩余与完成时刻 */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'baseline', gap: 6 }} className="tabular-nums">
+              <span
+                style={{
+                  fontSize: 18,
+                  fontWeight: 700,
+                  lineHeight: 1.2,
+                  color: state === 'PAUSED' || !isRunActive ? 'var(--text-secondary)' : '#1677ff',
+                }}
+              >
+                {speed.toFixed(1)}
+                <span style={{ fontSize: 11, fontWeight: 400, marginLeft: 2 }}>MB/s</span>
               </span>
-              <Tooltip title={bufferStatus.tip}>
-                <span style={{ color: bufferPct >= 85 ? '#722ed1' : undefined, cursor: 'help' }}>
-                  {bufferStatus.label}
+              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {activeFiles}路
+                {serialWriteActive && serialPendingJobs > 0 ? ` · 队${serialPendingJobs}` : ''}
+              </span>
+            </div>
+            <span className="tabular-nums" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              {showETA ? (
+                <>
+                  剩 <DurationText seconds={etaSeconds} />
+                  {finishClock ? ` (${finishClock})` : ''}
+                </>
+              ) : (
+                'ETA --'
+              )}
+            </span>
+          </div>
+
+          {/* 第 2 行：唯一主进度条 */}
+          <Progress percent={pct} size="small" status={progressStatus} style={{ marginBottom: 0 }} />
+
+          {/* 第 3 行：条数 / 已写 | 剩余空间水位 */}
+          <div
+            style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 11 }}
+            className="tabular-nums"
+          >
+            <span>
+              {completed}/{assigned} 条 · <BytesText bytes={writtenBytes} />
+            </span>
+            {freeBytes > 0 ? (
+              <Tooltip
+                title={`剩余 ${formatBytes(freeBytes)}${totalBytes > 0 ? ` / 总计 ${formatBytes(totalBytes)} (已用 ${spaceUsedPct}%)` : ''} · 安全预留 ${formatBytes(reserveBytes)}`}
+              >
+                <span
+                  style={{
+                    color: lowFreeWarn || spaceUsedPct >= 92 ? '#d46b08' : 'var(--text-secondary)',
+                    cursor: 'help',
+                  }}
+                >
+                  剩 <BytesText bytes={freeBytes} />
+                  {totalBytes > 0 ? ` (${spaceUsedPct}%)` : ''}
                 </span>
               </Tooltip>
-            </div>
-            <Progress
-              percent={bufferPct}
-              size="small"
-              showInfo={false}
-              strokeColor={bufferPct >= 85 ? '#722ed1' : '#1677ff'}
-            />
+            ) : null}
           </div>
-        ) : null}
 
-        {freeBytes > 0 ? (
-          <div>
+          {/* 第 4 行：IO 与串行缓冲单行合并指标条（悬停看详细读写与延迟诊断） */}
+          {io?.supported || (serialWriteActive && bufferCapBytes > 0) ? (
             <div
               style={{
                 display: 'flex',
                 justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 6,
+                padding: '2px 6px',
+                borderRadius: 4,
+                background: 'var(--surface-muted)',
                 fontSize: 11,
-                color: lowFreeWarn ? '#fa8c16' : 'var(--text-secondary)',
+                color: 'var(--text-secondary)',
               }}
               className="tabular-nums"
             >
-              <span>
-                空间水位：剩 <BytesText bytes={freeBytes} />
-                {totalBytes > 0 ? (
-                  <>
-                    {' '}
-                    / <BytesText bytes={totalBytes} /> ({spaceUsedPct}%)
-                  </>
-                ) : null}
-              </span>
-              <span>
-                {lowFreeWarn ? '接近预留水位' : <>预留 <BytesText bytes={reserveBytes} /></>}
-              </span>
+              {io?.supported ? (
+                <Tooltip
+                  title={`设备 ${io.device_name} · 写 ${io.write_mbps.toFixed(1)} MB/s · 读 ${io.read_mbps.toFixed(1)} MB/s · 延迟 ${io.write_await_ms.toFixed(1)} ms · 队列 ${io.in_flight} · ${ioAnalysis.tooltip}`}
+                >
+                  <span style={{ cursor: 'help', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    IO{' '}
+                    <strong style={{ color: ioAnalysis.color }}>
+                      {io.util_pct.toFixed(0)}% {ioAnalysis.label}
+                    </strong>{' '}
+                    ·{' '}
+                    <span style={{ color: ioHighLatency ? '#fa541c' : undefined }}>
+                      {io.write_await_ms.toFixed(1)}ms
+                    </span>{' '}
+                    · Q{io.in_flight}
+                  </span>
+                </Tooltip>
+              ) : (
+                <span />
+              )}
+              {serialWriteActive && bufferCapBytes > 0 ? (
+                <Tooltip
+                  title={`串行写缓冲：${formatBytes(bufferUsedBytes)} / ${formatBytes(bufferCapBytes)} (${bufferPct}%) · ${bufferStatus.tip}`}
+                >
+                  <span
+                    style={{
+                      color: bufferPct >= 85 ? '#722ed1' : undefined,
+                      cursor: 'help',
+                      flexShrink: 0,
+                    }}
+                  >
+                    缓冲 {bufferPct}%{bufferPct >= 85 ? `(${bufferStatus.label})` : ''}
+                  </span>
+                </Tooltip>
+              ) : null}
             </div>
-            {totalBytes > 0 ? (
-              <Progress
-                percent={spaceUsedPct}
-                size="small"
-                showInfo={false}
-                strokeColor={lowFreeWarn || spaceUsedPct >= 92 ? '#fa8c16' : '#52c41a'}
-              />
-            ) : null}
-          </div>
-        ) : null}
+          ) : null}
 
-        {isRunActive && state === 'WAITING_RECONNECT' ? (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-            <Typography.Text type="warning" style={{ fontSize: 12 }}>
-              {remainSec < 0 ? '无限等待原盘重连' : `重连倒计时：${remainSec}s`}
-            </Typography.Text>
-            <Button
-              size="small"
-              danger
-              icon={<SwapOutlined />}
-              onClick={() => onForceFailover(fallbackDisk.disk_uuid)}
+          {/* 异常/非正常态提示条（正常健康写入时不渲染） */}
+          {abnormalAlert ? (
+            <div
+              style={{
+                fontSize: 11,
+                padding: '2px 6px',
+                borderRadius: 4,
+                background: abnormalAlert.warn ? 'rgba(250, 173, 20, 0.12)' : 'var(--surface-muted)',
+                color: abnormalAlert.warn ? '#d46b08' : 'var(--text-secondary)',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title={abnormalAlert.text}
             >
-              立即切盘
-            </Button>
-          </div>
-        ) : null}
+              {abnormalAlert.text}
+            </div>
+          ) : null}
 
-        {state === 'OFFLINE' ? (
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 4 }}>
-            <Typography.Text type="danger" ellipsis style={{ fontSize: 12, maxWidth: 160 }} title={lastError}>
-              {lastError || '磁盘已离线'}
-            </Typography.Text>
-            {isRunActive ? (
+          {isRunActive && state === 'WAITING_RECONNECT' ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <Typography.Text type="warning" style={{ fontSize: 11 }}>
+                {remainSec < 0 ? '无限等待重连' : `重连倒计时 ${remainSec}s`}
+              </Typography.Text>
+              <Button
+                size="small"
+                danger
+                icon={<SwapOutlined />}
+                onClick={() => onForceFailover(fallbackDisk.disk_uuid)}
+              >
+                立即切盘
+              </Button>
+            </div>
+          ) : null}
+
+          {isRunActive && state === 'OFFLINE' ? (
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <Button
                 size="small"
                 icon={<ReloadOutlined />}
@@ -417,10 +443,10 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
               >
                 探测恢复上线
               </Button>
-            ) : null}
-          </div>
-        ) : null}
-      </Space>
+            </div>
+          ) : null}
+        </Space>
+      )}
     </Card>
   );
 });

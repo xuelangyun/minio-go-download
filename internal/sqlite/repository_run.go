@@ -482,8 +482,12 @@ func (s *Store) ListDownloadRunItems(ctx context.Context, filter model.DownloadI
 		args = append(args, st)
 	}
 	if du := strings.TrimSpace(filter.DiskUUID); du != "" {
-		conds = append(conds, "i.assigned_disk_uuid = ?")
-		args = append(args, du)
+		if du == "__UNASSIGNED__" {
+			conds = append(conds, "i.assigned_disk_uuid = ''")
+		} else {
+			conds = append(conds, "i.assigned_disk_uuid = ?")
+			args = append(args, du)
+		}
 	}
 	if tg := strings.TrimSpace(filter.TaskGroup); tg != "" {
 		needManifestJoinInCount = true

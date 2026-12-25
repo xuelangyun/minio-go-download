@@ -2,6 +2,7 @@ import React from 'react';
 import { Alert, Button, Space } from 'antd';
 import { ReloadOutlined, SwapOutlined } from '@ant-design/icons';
 import type { ActiveRunTelemetry } from '../../types/telemetry';
+import { formatBytes } from '../../components/BytesText';
 
 /** 掉盘等待与无盘挂起全局告警条属性 */
 export interface DisconnectAlertBannerProps {
@@ -11,6 +12,10 @@ export interface DisconnectAlertBannerProps {
   fallbackStatus?: string;
   /** 批次未启动时的最近原因说明 */
   fallbackLastError?: string;
+  /** 待分配条目数（用于直观展示缺口） */
+  unassignedItems?: number;
+  /** 待分配预估字节数 */
+  unassignedBytes?: number;
   /** 立即切盘回调 */
   onForceFailover: (diskUuid: string) => void;
   /** 换盘后恢复重分配回调 */
@@ -22,6 +27,8 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
   run,
   fallbackStatus,
   fallbackLastError,
+  unassignedItems = 0,
+  unassignedBytes = 0,
   onForceFailover,
   onResumeRun,
 }) => {
@@ -35,6 +42,11 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
     return null;
   }
 
+  const unassignedHint =
+    unassignedItems > 0
+      ? `（待分配 ${unassignedItems} 条${unassignedBytes > 0 ? `，约 ${formatBytes(unassignedBytes)}` : ''}）`
+      : '';
+
   return (
     <Space direction="vertical" size={8} style={{ width: '100%' }}>
       {isPausedWaitDisk ? (
@@ -44,16 +56,16 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
           banner
           message={
             !isLive
-              ? '批次未运行且存在待分配条目（PAUSED_WAIT_DISK）'
+              ? `批次未运行且有待分配条目${unassignedHint}`
               : onlineDiskCount > 0
-                ? '部分条目待分配（PAUSED_WAIT_DISK）：当前已选盘正在正常下载'
-                : '批次已挂起（PAUSED_WAIT_DISK）：当前无可用健康或足够容量的 SSD！'
+                ? `部分条目待分配${unassignedHint}：当前已选盘正在正常下载`
+                : `批次已挂起${unassignedHint}：当前无可用健康或足够容量的磁盘`
           }
           description={
             !isLive
               ? fallbackLastError ||
-                '当前批次尚未启动，剩余未分配条目暂存挂起。点击右侧按钮可弹窗勾选目标盘并恢复重分配（多批次并行时不会误拉其他批次正在使用的磁盘）。'
-              : '未分配条目暂存挂起，不会自动占用未选盘。点击右侧按钮可直接弹窗勾选要追加的新盘，多批次并行时不会误拉其他批次正在使用的磁盘。'
+                '当前批次尚未启动。点击右侧按钮可弹窗勾选目标盘并恢复运行，仅分配待分配条目，不会打乱已有盘的下载进度。'
+              : '未分配条目暂存挂起，不会自动占用未选盘。点击右侧按钮可直接勾选新盘承接剩余条目，不会中断或打乱原盘正在下载的任务。'
           }
           action={
             <Button
@@ -62,7 +74,7 @@ export const DisconnectAlertBanner: React.FC<DisconnectAlertBannerProps> = ({
               icon={<ReloadOutlined />}
               onClick={onResumeRun}
             >
-              恢复并重分配
+              {isLive ? '选盘分配剩余' : '选盘并恢复运行'}
             </Button>
           }
         />

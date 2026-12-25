@@ -7,6 +7,7 @@ import {
   Empty,
   Popconfirm,
   Row,
+  Segmented,
   Select,
   Space,
   Statistic,
@@ -14,6 +15,8 @@ import {
   message,
 } from 'antd';
 import {
+  AppstoreOutlined,
+  BarsOutlined,
   DeleteOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
@@ -41,6 +44,7 @@ import { DurationText } from '../../components/DurationText';
 import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
+import { DiskStatusTable } from './DiskStatusTable';
 import { ReassignDisksModal } from './ReassignDisksModal';
 import { RemoveDiskModal } from './RemoveDiskModal';
 import { RunItemsTable } from './RunItemsTable';
@@ -51,12 +55,23 @@ const LiveTuningDrawer = React.lazy(() =>
 );
 
 const HIDE_CANCELLED_KEY = 'minio_dl_hide_cancelled_runs';
+const DISK_VIEW_MODE_KEY = 'minio_dl_disk_view_mode';
+
+type DiskViewMode = 'card' | 'table';
 
 function readHideCancelledPref(): boolean {
   try {
     return window.localStorage.getItem(HIDE_CANCELLED_KEY) === '1';
   } catch {
     return false;
+  }
+}
+
+function readDiskViewModePref(): DiskViewMode {
+  try {
+    return window.localStorage.getItem(DISK_VIEW_MODE_KEY) === 'table' ? 'table' : 'card';
+  } catch {
+    return 'card';
   }
 }
 
@@ -84,6 +99,7 @@ export const DownloadsPage: React.FC = () => {
   const [loadingRuns, setLoadingRuns] = React.useState(false);
   const [deletingRun, setDeletingRun] = React.useState(false);
   const [hideCancelled, setHideCancelled] = React.useState<boolean>(() => readHideCancelledPref());
+  const [diskViewMode, setDiskViewMode] = React.useState<DiskViewMode>(() => readDiskViewModePref());
   const [tuningOpen, setTuningOpen] = React.useState(false);
   const [tuningMounted, setTuningMounted] = React.useState(false);
   const [reassignOpen, setReassignOpen] = React.useState(false);
@@ -184,6 +200,20 @@ export const DownloadsPage: React.FC = () => {
   const downloadedBytes = liveRun?.downloaded_bytes ?? detail?.run.downloaded_bytes ?? 0;
   const expectedBytes = liveRun?.expected_bytes ?? detail?.run.expected_bytes ?? 0;
   const etaSec = liveRun?.eta_seconds ?? -1;
+  const isRunLive = Boolean(liveRun);
+
+  // 优先使用后端活跃遥测精确透出的 unassigned_items，非活跃态回退按持久化快照差值估算
+  const { unassignedItems, unassignedBytes } = React.useMemo(() => {
+    const diskList = liveRun?.disks ?? detail?.disks ?? [];
+    const assignedItemsSum = diskList.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
+    const assignedBytesSum = diskList.reduce((acc, d) => acc + (d.assigned_bytes ?? 0), 0);
+    const liveUnassigned =
+      liveRun && typeof liveRun.unassigned_items === 'number' ? liveRun.unassigned_items : null;
+    return {
+      unassignedItems: liveUnassigned !== null ? Math.max(0, liveUnassigned) : Math.max(0, totalItems - assignedItemsSum),
+      unassignedBytes: Math.max(0, expectedBytes - assignedBytesSum),
+    };
+  }, [liveRun, detail?.disks, totalItems, expectedBytes]);
 
   const handlePause = async () => {
     if (!activeRunId) return;
@@ -246,6 +276,15 @@ export const DownloadsPage: React.FC = () => {
     setHideCancelled(checked);
     try {
       window.localStorage.setItem(HIDE_CANCELLED_KEY, checked ? '1' : '0');
+    } catch {
+      // 忽略本地存储异常
+    }
+  };
+
+  const handleChangeDiskViewMode = (mode: DiskViewMode) => {
+    setDiskViewMode(mode);
+    try {
+      window.localStorage.setItem(DISK_VIEW_MODE_KEY, mode);
     } catch {
       // 忽略本地存储异常
     }
@@ -321,6 +360,8 @@ export const DownloadsPage: React.FC = () => {
         run={liveRun}
         fallbackStatus={detail?.run.status}
         fallbackLastError={detail?.run.last_error}
+        unassignedItems={unassignedItems}
+        unassignedBytes={unassignedBytes}
         onForceFailover={(du) => void handleForceFailover(du)}
         onResumeRun={() => void handleResume()}
       />
@@ -351,14 +392,18 @@ export const DownloadsPage: React.FC = () => {
         }
         extra={
           <Space wrap>
-            {curStatus === 'RUNNING' ? (
+            {isRunLive || curStatus === 'RUNNING' ? (
               <Button icon={<PauseCircleOutlined />} onClick={() => void handlePause()}>
-                暂停
+                暂停批次
               </Button>
             ) : null}
             {curStatus === 'PAUSED' || curStatus === 'PAUSED_WAIT_DISK' ? (
               <Button type="primary" icon={<PlayCircleOutlined />} onClick={() => void handleResume()}>
-                {curStatus === 'PAUSED_WAIT_DISK' ? '恢复并重分配' : '恢复运行'}
+                {curStatus === 'PAUSED_WAIT_DISK'
+                  ? isRunLive
+                    ? '选盘分配剩余'
+                    : '选盘并恢复运行'
+                  : '恢复运行'}
               </Button>
             ) : null}
             {curStatus === 'RUNNING' || curStatus === 'PAUSED' || curStatus === 'PAUSED_WAIT_DISK' ? (
@@ -455,22 +500,67 @@ export const DownloadsPage: React.FC = () => {
 
       {detail ? (
         <>
-          <Row gutter={[12, 12]}>
-            {detail.disks.map((d) => (
-              <Col key={d.disk_uuid} xs={24} md={12} lg={8}>
-                <DiskStatusCard
-                  runId={detail.run.run_id}
-                  runStatus={curStatus}
-                  fallbackDisk={d}
-                  onForceFailover={handleForceFailover}
-                  onRetryOnline={handleRetryOnline}
-                  onPauseDisk={handlePauseDisk}
-                  onResumeDisk={handleResumeDisk}
-                  onRemoveDisk={handleOpenRemoveDisk}
-                />
-              </Col>
-            ))}
-          </Row>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              paddingInline: 2,
+            }}
+          >
+            <Space size={8}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>
+                目标磁盘监控（{detail.disks.length} 块）
+              </span>
+              {unassignedItems > 0 ? (
+                <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                  待分配 {unassignedItems} 条
+                </Tag>
+              ) : null}
+            </Space>
+            <Segmented
+              size="small"
+              value={diskViewMode}
+              onChange={(val) => handleChangeDiskViewMode(val as DiskViewMode)}
+              options={[
+                { label: '紧凑卡片', value: 'card', icon: <AppstoreOutlined /> },
+                { label: '表格视图', value: 'table', icon: <BarsOutlined /> },
+              ]}
+            />
+          </div>
+
+          {diskViewMode === 'table' ? (
+            <Card size="small" styles={{ body: { padding: 0 } }}>
+              <DiskStatusTable
+                runId={detail.run.run_id}
+                runStatus={curStatus}
+                disks={detail.disks}
+                onForceFailover={handleForceFailover}
+                onRetryOnline={handleRetryOnline}
+                onPauseDisk={handlePauseDisk}
+                onResumeDisk={handleResumeDisk}
+                onRemoveDisk={handleOpenRemoveDisk}
+              />
+            </Card>
+          ) : (
+            <Row gutter={[10, 10]}>
+              {detail.disks.map((d) => (
+                <Col key={d.disk_uuid} xs={24} sm={12} lg={8} xl={6}>
+                  <DiskStatusCard
+                    runId={detail.run.run_id}
+                    runStatus={curStatus}
+                    fallbackDisk={d}
+                    onForceFailover={handleForceFailover}
+                    onRetryOnline={handleRetryOnline}
+                    onPauseDisk={handlePauseDisk}
+                    onResumeDisk={handleResumeDisk}
+                    onRemoveDisk={handleOpenRemoveDisk}
+                  />
+                </Col>
+              ))}
+            </Row>
+          )}
 
           <Card size="small" title="Episode 下载执行明细">
             <RunItemsTable
@@ -506,6 +596,9 @@ export const DownloadsPage: React.FC = () => {
         runId={activeRunId}
         runName={detail?.run.run_name || activeRunId}
         boundDisks={detail?.disks ?? []}
+        isRunLive={isRunLive}
+        unassignedItems={unassignedItems}
+        unassignedBytes={unassignedBytes}
         onClose={() => setReassignOpen(false)}
         onReassigned={() => {
           void loadDetail();

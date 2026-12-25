@@ -56,7 +56,7 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, 
   }, [runId]);
 
   React.useEffect(() => {
-    if (diskUuid && !disks.some((d) => d.disk_uuid === diskUuid)) {
+    if (diskUuid && diskUuid !== '__UNASSIGNED__' && !disks.some((d) => d.disk_uuid === diskUuid)) {
       setDiskUuid('');
       setPage(1);
     }
@@ -177,11 +177,14 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, 
           <Select
             size="small"
             allowClear
-            placeholder="全部 SSD"
+            placeholder="全部磁盘"
             style={{ width: 240 }}
             popupMatchSelectWidth={false}
             value={diskUuid || undefined}
-            options={disks.map((d) => ({ label: d.label, value: d.disk_uuid }))}
+            options={[
+              { label: '待分配（未归属磁盘）', value: '__UNASSIGNED__' },
+              ...disks.map((d) => ({ label: d.label, value: d.disk_uuid })),
+            ]}
             onChange={(v) => {
               setDiskUuid(v ?? '');
               setPage(1);

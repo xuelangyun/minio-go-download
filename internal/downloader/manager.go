@@ -1331,6 +1331,7 @@ func (ar *activeRun) checkCompletion(ctx context.Context) {
 func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
 	ar.mu.Lock()
 	status := ar.status
+	unassignedItems := ar.unassignedTotalLocked()
 	order := append([]string(nil), ar.workerOrder...)
 	workers := make([]*DiskWorker, 0, len(order))
 	for _, du := range order {
@@ -1378,6 +1379,7 @@ func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
 		CompletedItems:    ar.completedItems.Load(),
 		SkippedEmptyItems: ar.skippedEmptyItems.Load(),
 		FailedItems:       ar.failedItems.Load(),
+		UnassignedItems:   unassignedItems,
 		ExpectedBytes:     ar.expectedBytes,
 		DownloadedBytes:   dlBytes,
 		ETASeconds:        etaSec,

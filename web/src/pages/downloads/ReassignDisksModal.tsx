@@ -31,6 +31,12 @@ export interface ReassignDisksModalProps {
   runName: string;
   /** 当前批次已绑定的磁盘列表 */
   boundDisks: DownloadRunDisk[];
+  /** 当前批次是否已在后端运行中（用于区分文案） */
+  isRunLive: boolean;
+  /** 待分配条目数 */
+  unassignedItems: number;
+  /** 待分配预估字节数 */
+  unassignedBytes: number;
   /** 关闭回调 */
   onClose: () => void;
   /** 重分配成功回调 */
@@ -43,6 +49,9 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
   runId,
   runName,
   boundDisks,
+  isRunLive,
+  unassignedItems,
+  unassignedBytes,
   onClose,
   onReassigned,
 }) => {
@@ -131,6 +140,11 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
     return m;
   }, [disks]);
 
+  const selectedUsableBytes = React.useMemo(
+    () => selectedUuids.reduce((acc, id) => acc + (diskMap[id]?.usable_bytes ?? 0), 0),
+    [selectedUuids, diskMap],
+  );
+
   const handleSubmit = async () => {
     if (!runId) return;
     setSubmitting(true);
@@ -172,8 +186,12 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
           onClick={() => void handleSubmit()}
         >
           {selectedUuids.length > 0
-            ? `确认加入选中的 ${selectedUuids.length} 块盘并重分配`
-            : '不加新盘，仅按现有在线盘重分配'}
+            ? isRunLive
+              ? `确认加入选中的 ${selectedUuids.length} 块盘并分配剩余`
+              : `确认加入选中的 ${selectedUuids.length} 块盘并恢复运行`
+            : isRunLive
+              ? '不加新盘，仅按现有在线盘分配剩余'
+              : '不加新盘，直接按现有绑定盘恢复运行'}
         </Button>,
       ]}
     >
@@ -181,9 +199,52 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
         <Alert
           type="info"
           showIcon
-          message="精准选盘保护：系统严格只接入下方你勾选的磁盘，绝不会自动拉入其他并发批次正在使用的在线盘。"
-          description="如需加入新插硬盘，请先在「磁盘管理与测速」扫描注册，再点左下角「刷新磁盘列表」勾选即可。"
+          message="仅分配待分配条目，不会打乱或中断已有盘正在下载与已完成的数据"
+          description="系统严格只接入下方你勾选的磁盘，绝不会自动拉入其他并发批次正在使用的在线盘。如需加入新插硬盘，请先在「磁盘管理与测速」扫描注册，再点左下角「刷新磁盘列表」。"
         />
+
+        {unassignedItems > 0 ? (
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              padding: '8px 12px',
+              borderRadius: 6,
+              background: 'var(--surface-muted)',
+              border: '1px solid var(--border-subtle)',
+              fontSize: 13,
+            }}
+            className="tabular-nums"
+          >
+            <span>
+              待分配：<strong>{unassignedItems} 条</strong>
+              {unassignedBytes > 0 ? (
+                <>
+                  （预估需 <strong><BytesText bytes={unassignedBytes} /></strong>）
+                </>
+              ) : null}
+            </span>
+            <Space size={6}>
+              <span>
+                本次勾选盘合计可用：<strong><BytesText bytes={selectedUsableBytes} /></strong>
+              </span>
+              {unassignedBytes > 0 && selectedUuids.length > 0 ? (
+                selectedUsableBytes >= unassignedBytes ? (
+                  <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                    空间足够
+                  </Tag>
+                ) : (
+                  <Tag color="orange" style={{ marginInlineEnd: 0 }}>
+                    尚差 <BytesText bytes={unassignedBytes - selectedUsableBytes} />（其余继续挂起）
+                  </Tag>
+                )
+              ) : null}
+            </Space>
+          </div>
+        ) : null}
 
         {loading && disks.length === 0 ? (
           <div style={{ display: 'flex', justifyContent: 'center', padding: 32 }}>
@@ -204,6 +265,9 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
               return (
                 <div
                   key={d.disk_uuid}
+                  onClick={() => {
+                    if (!disabled) toggleDisk(d.disk_uuid, !checked);
+                  }}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
@@ -211,6 +275,7 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                     gap: 8,
                     padding: '7px 10px',
                     borderRadius: 6,
+                    cursor: disabled ? 'not-allowed' : 'pointer',
                     border: checked ? '1px solid var(--border-active)' : '1px solid var(--border-subtle)',
                     background: disabled
                       ? 'var(--surface-muted)'
@@ -223,6 +288,7 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                     <Checkbox
                       disabled={disabled}
                       checked={alreadyOnlineInRun || checked}
+                      onClick={(e) => e.stopPropagation()}
                       onChange={(e) => toggleDisk(d.disk_uuid, e.target.checked)}
                     />
                     <strong>{d.label}</strong>
@@ -251,7 +317,7 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                     )}
                     {alreadyOnlineInRun ? (
                       <Tag color="green" style={{ marginInlineEnd: 0 }}>
-                        已在线运行中（自动参与）
+                        {isRunLive ? '已在线运行中（自动参与）' : '已绑定本批次（恢复时自动参与）'}
                       </Tag>
                     ) : bound ? (
                       <Tag color="blue" style={{ marginInlineEnd: 0 }}>
@@ -266,7 +332,7 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = ({
                   </Space>
 
                   {checked ? (
-                    <Space size={4}>
+                    <Space size={4} onClick={(e) => e.stopPropagation()}>
                       <Tag color="blue" style={{ marginInlineEnd: 0 }}>
                         #{idx + 1}
                       </Tag>

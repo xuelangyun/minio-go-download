@@ -71,6 +71,8 @@ export interface ActiveRunTelemetry {
   skipped_empty_items: number;
   /** 失败条数 */
   failed_items: number;
+  /** 未分配挂起条数 */
+  unassigned_items?: number;
   /** 预估总字节 */
   expected_bytes: number;
   /** 已下载字节 */

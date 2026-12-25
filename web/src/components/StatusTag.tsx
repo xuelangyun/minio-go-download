@@ -17,7 +17,7 @@ const STATUS_MAP: Record<string, StatusStyle> = {
   PLANNING: { color: 'blue', label: '规划中' },
   RUNNING: { color: 'processing', label: '运行中' },
   PAUSED: { color: 'default', label: '已暂停' },
-  PAUSED_WAIT_DISK: { color: 'error', label: '无盘挂起' },
+  PAUSED_WAIT_DISK: { color: 'warning', label: '待分配/等盘' },
   COMPLETED: { color: 'success', label: '已完成' },
   PARTIAL_FAILED: { color: 'warning', label: '部分失败' },
   CANCELLED: { color: 'default', label: '已取消' },
