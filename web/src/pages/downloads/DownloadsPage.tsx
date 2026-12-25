@@ -18,9 +18,11 @@ import {
   AppstoreOutlined,
   BarsOutlined,
   DeleteOutlined,
+  DownOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
+  RightOutlined,
   StopOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
@@ -178,6 +180,21 @@ const UnassignedItemsBadge: React.FC<{
   );
 });
 
+/** 独立的失败条数徽章：仅订阅 failed_items 标量数值，无失败时 0 占位，折叠明细时仍可一眼感知异常 */
+const RunFailedCountBadge: React.FC<{ runId: string; fallbackFailed: number }> = React.memo(({ runId, fallbackFailed }) => {
+  const failedItems = useTelemetryStore((s) =>
+    runId && s.runById[runId] ? s.runById[runId].failed_items ?? 0 : fallbackFailed,
+  );
+  if (failedItems <= 0) {
+    return null;
+  }
+  return (
+    <Tag color="error" style={{ marginInlineEnd: 0 }}>
+      失败 {failedItems} 条
+    </Tag>
+  );
+});
+
 /** 页面 3：多盘下载实时监控大屏 */
 export const DownloadsPage: React.FC = () => {
   const selectedRunId = useAppStore((s) => s.selectedRunId);
@@ -193,6 +210,7 @@ export const DownloadsPage: React.FC = () => {
   const [tuningMounted, setTuningMounted] = React.useState(false);
   const [reassignOpen, setReassignOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<{ uuid: string; label: string } | null>(null);
+  const [itemsExpanded, setItemsExpanded] = React.useState(false);
   const [itemsRefreshKey, setItemsRefreshKey] = React.useState(0);
 
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
@@ -574,7 +592,7 @@ export const DownloadsPage: React.FC = () => {
               value={diskViewMode}
               onChange={(val) => handleChangeDiskViewMode(val as DiskViewMode)}
               options={[
-                { label: '紧凑卡片', value: 'card', icon: <AppstoreOutlined /> },
+                { label: '卡片视图', value: 'card', icon: <AppstoreOutlined /> },
                 { label: '表格视图', value: 'table', icon: <BarsOutlined /> },
               ]}
             />
@@ -594,31 +612,59 @@ export const DownloadsPage: React.FC = () => {
               />
             </Card>
           ) : (
-            <Row gutter={[10, 10]}>
+            <div className="disk-card-grid">
               {detail.disks.map((d) => (
-                <Col key={d.disk_uuid} xs={24} sm={12} lg={8} xl={6}>
-                  <DiskStatusCard
-                    runId={detail.run.run_id}
-                    runStatus={curStatus}
-                    fallbackDisk={d}
-                    onForceFailover={handleForceFailover}
-                    onRetryOnline={handleRetryOnline}
-                    onPauseDisk={handlePauseDisk}
-                    onResumeDisk={handleResumeDisk}
-                    onRemoveDisk={handleOpenRemoveDisk}
-                  />
-                </Col>
+                <DiskStatusCard
+                  key={d.disk_uuid}
+                  runId={detail.run.run_id}
+                  runStatus={curStatus}
+                  fallbackDisk={d}
+                  onForceFailover={handleForceFailover}
+                  onRetryOnline={handleRetryOnline}
+                  onPauseDisk={handlePauseDisk}
+                  onResumeDisk={handleResumeDisk}
+                  onRemoveDisk={handleOpenRemoveDisk}
+                />
               ))}
-            </Row>
+            </div>
           )}
 
-          <Card size="small" title="Episode 下载执行明细">
-            <RunItemsTable
-              runId={detail.run.run_id}
-              disks={detail.disks}
-              refreshKey={itemsRefreshKey}
-              onRetried={handleItemsRetried}
-            />
+          <Card
+            size="small"
+            styles={{
+              body: itemsExpanded ? undefined : { display: 'none', padding: 0 },
+            }}
+            title={
+              <Space size={8} wrap>
+                <span>Episode 下载执行明细</span>
+                <RunFailedCountBadge runId={detail.run.run_id} fallbackFailed={detail.run.failed_items} />
+                {!itemsExpanded ? (
+                  <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--text-secondary)' }}>
+                    已默认折叠以聚焦磁盘监控，需排查单条记录或重试失败项时展开
+                  </span>
+                ) : null}
+              </Space>
+            }
+            extra={
+              <Button
+                size="small"
+                type="text"
+                icon={itemsExpanded ? <DownOutlined /> : <RightOutlined />}
+                aria-expanded={itemsExpanded}
+                onClick={() => setItemsExpanded((prev) => !prev)}
+              >
+                {itemsExpanded ? '收起明细列表' : '展开明细列表'}
+              </Button>
+            }
+          >
+            {itemsExpanded ? (
+              <RunItemsTable
+                runId={detail.run.run_id}
+                disks={detail.disks}
+                refreshKey={itemsRefreshKey}
+                onRetried={handleItemsRetried}
+              />
+            ) : null}
           </Card>
         </>
       ) : null}

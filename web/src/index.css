@@ -210,6 +210,77 @@ body,
   box-sizing: border-box;
 }
 
+/* 磁盘状态卡片自适应等高网格（大屏 4 列、笔记本 3 列，确保单卡 >= 330px 不挤压标题） */
+.disk-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  gap: 12px;
+  align-items: stretch;
+}
+
+/* 磁盘卡片语义容器：保证不同状态卡片同行等高、底部操作栏对齐 */
+.disk-card-article {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.disk-card-article > .ant-card {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.disk-card-article > .ant-card > .ant-card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 磁盘卡片 2×2 结构化硬件与缓冲指标面板 */
+.disk-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.disk-metric-cell {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.disk-metric-label {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-secondary);
+}
+
+.disk-metric-value {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 磁盘卡片底部固定操作栏 */
+.disk-card-footer {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* 尊重操作系统减弱动效偏好（Modern Web Guidance Accessibility） */
 @media (prefers-reduced-motion: reduce) {
   *,
