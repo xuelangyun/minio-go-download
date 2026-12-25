@@ -4,7 +4,6 @@ package disk
 
 import (
 	"os"
-	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -14,51 +13,23 @@ const (
 	DefaultWritebackWindowBytes int64 = 32 * 1024 * 1024
 	// MinWritebackFileBytes 触发关闭前异步回写与页缓存回收的最小文件大小（4 MiB），避免小文件额外系统调用。
 	MinWritebackFileBytes int64 = 4 * 1024 * 1024
-	// evictWorkerCount 后台异步页缓存回收固定工作协程数（按文件描述符取模路由保证单文件严格保序）。
-	evictWorkerCount = 4
-	// evictQueueSize 单个回收协程有界任务队列容量。
-	evictQueueSize = 2048
 )
 
-// evictWindowTask 后台异步等待回写完成并释放页缓存的任务描述。
-type evictWindowTask struct {
-	fd      int   // 独立复制的文件描述符
-	offset  int64 // 待回收窗口起始字节偏移
-	length  int64 // 待回收窗口字节长度（0 表示仅执行收尾关闭）
-	closeFD bool  // 任务完成后是否关闭该复制描述符
-}
+var defaultEvictDispatcher = newEvictDispatcher(evictQueueSize, evictWorkerIdleTimeout, execLinuxEvictTask)
 
-var (
-	evictInitOnce sync.Once
-	evictQueues   [evictWorkerCount]chan evictWindowTask
-)
-
-// initEvictWorkers 惰性启动固定数量的后台页缓存异步回收协程。
-func initEvictWorkers() {
-	evictInitOnce.Do(func() {
-		for i := 0; i < evictWorkerCount; i++ {
-			ch := make(chan evictWindowTask, evictQueueSize)
-			evictQueues[i] = ch
-			go runEvictWorker(ch)
+// execLinuxEvictTask 在设备专属后台协程中等待先前 WB_SYNC_NONE 异步回写落盘并释放干净页缓存，不阻塞主写盘协程。
+func execLinuxEvictTask(task evictWindowTask) {
+	if task.fd < 0 {
+		return
+	}
+	if task.length > 0 {
+		if err := unix.SyncFileRange(task.fd, task.offset, task.length, unix.SYNC_FILE_RANGE_WAIT_BEFORE); err == nil {
+			_ = unix.Fadvise(task.fd, task.offset, task.length, unix.FADV_DONTNEED)
 		}
-	})
-}
-
-// runEvictWorker 后台消费异步回写窗口：仅等待先前 WB_SYNC_NONE 异步回写自然落盘后回收干净页，不阻塞主写盘协程。
-func runEvictWorker(ch <-chan evictWindowTask) {
-	for task := range ch {
-		if task.fd < 0 {
-			continue
-		}
-		if task.length > 0 {
-			if err := unix.SyncFileRange(task.fd, task.offset, task.length, unix.SYNC_FILE_RANGE_WAIT_BEFORE); err == nil {
-				_ = unix.Fadvise(task.fd, task.offset, task.length, unix.FADV_DONTNEED)
-			}
-		}
-		if task.closeFD {
-			_ = unix.Fadvise(task.fd, 0, 0, unix.FADV_DONTNEED)
-			_ = unix.Close(task.fd)
-		}
+	}
+	if task.closeFD {
+		_ = unix.Fadvise(task.fd, 0, 0, unix.FADV_DONTNEED)
+		_ = unix.Close(task.fd)
 	}
 }
 
@@ -74,42 +45,26 @@ func dupFDCloseOnExec(fd int) int {
 	return dupFD
 }
 
-// enqueueEvictWindow 非阻塞投递中间滑窗页缓存回收任务；队列满时直接跳过，待文件收尾统一回收。
-func enqueueEvictWindow(task evictWindowTask) {
-	if task.fd < 0 {
-		return
+// statFDDeviceID 通过 fstat 获取文件所属文件系统设备号（st_dev），用于按设备/挂载盘隔离后台回收队列。
+func statFDDeviceID(fd int) uint64 {
+	if fd < 0 {
+		return 0
 	}
-	initEvictWorkers()
-	idx := task.fd % evictWorkerCount
-	select {
-	case evictQueues[idx] <- task:
-	default:
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return 0
 	}
+	return uint64(st.Dev)
 }
 
-// enqueueEvictClose 保序投递文件收尾回收与描述符关闭任务，确保主写盘协程零阻塞且绝不泄漏 fd。
-func enqueueEvictClose(task evictWindowTask) {
-	if task.fd < 0 {
-		return
-	}
-	initEvictWorkers()
-	idx := task.fd % evictWorkerCount
-	select {
-	case evictQueues[idx] <- task:
-	default:
-		ch := evictQueues[idx]
-		go func() {
-			ch <- task
-		}()
-	}
-}
-
-// FileWriteback 封装 Linux 下的非阻塞异步滑窗回写（sync_file_range）与后台页缓存回收（posix_fadvise FADV_DONTNEED）。
-// 主写盘协程仅下发微秒级 WB_SYNC_NONE 异步刷盘指令，将等待落盘与页缓存释放完全卸载至后台协程，彻底消除单盘串行写停顿。
+// FileWriteback 封装 Linux 下的非阻塞异步滑窗回写（sync_file_range）与按设备隔离的后台页缓存回收（posix_fadvise FADV_DONTNEED）。
+// 主写盘协程仅下发微秒级 WB_SYNC_NONE 异步刷盘指令，将等待落盘与页缓存释放完全卸载至目标设备专属后台协程，
+// 既消除单盘串行写停顿，也避免多盘并发时某块慢盘/故障盘阻塞其他盘的页缓存回收。
 type FileWriteback struct {
 	f           *os.File // 目标写入文件句柄
 	fd          int      // 原始文件描述符
 	evictFD     int      // 供后台异步回收使用的独立复制描述符（未分配时为 -1）
+	evictDev    uint64   // 文件所属文件系统设备号（st_dev），用于按设备隔离回收协程
 	windowBytes int64    // 触发异步回写的滑窗字节阈值
 	osWritten   int64    // 已写入内核页缓存的累计字节数
 	asyncSynced int64    // 已异步下发回写指令的累计字节偏移
@@ -132,7 +87,7 @@ func NewFileWriteback(f *os.File, windowBytes int64) *FileWriteback {
 	}
 }
 
-// ensureEvictFD 按需为当前大文件复制一次独立描述符供后台回收协程顺序使用。
+// ensureEvictFD 按需为当前大文件复制一次独立描述符并解析所属设备号，供设备专属后台协程保序使用。
 func (w *FileWriteback) ensureEvictFD() bool {
 	if w.evictFD >= 0 {
 		return true
@@ -141,10 +96,14 @@ func (w *FileWriteback) ensureEvictFD() bool {
 		return false
 	}
 	w.evictFD = dupFDCloseOnExec(w.fd)
-	return w.evictFD >= 0
+	if w.evictFD < 0 {
+		return false
+	}
+	w.evictDev = statFDDeviceID(w.evictFD)
+	return true
 }
 
-// Write 将缓冲刷出的数据写入底层文件，每满一个窗口非阻塞发起异步回写并交由后台协程跟进释放页缓存。
+// Write 将缓冲刷出的数据写入底层文件，每满一个窗口非阻塞发起异步回写并交由设备专属后台协程跟进释放页缓存。
 func (w *FileWriteback) Write(p []byte) (int, error) {
 	n, err := w.f.Write(p)
 	if n > 0 {
@@ -158,7 +117,7 @@ func (w *FileWriteback) Write(p []byte) (int, error) {
 			w.asyncSynced = w.osWritten
 
 			if w.ensureEvictFD() {
-				enqueueEvictWindow(evictWindowTask{
+				defaultEvictDispatcher.EnqueueWindow(w.evictDev, evictWindowTask{
 					fd:      w.evictFD,
 					offset:  curStart,
 					length:  curLen,
@@ -171,7 +130,7 @@ func (w *FileWriteback) Write(p []byte) (int, error) {
 }
 
 // Finish 在 bufio.Writer.Flush()（以及可选 f.Sync()）之后、f.Close() 之前调用，
-// 异步触发尾部残余脏页回写并将页缓存等待释放与复制描述符关闭移交后台协程。
+// 异步触发尾部残余脏页回写并将页缓存等待释放与复制描述符关闭移交设备专属后台协程。
 func (w *FileWriteback) Finish(fsynced bool) {
 	if w == nil || w.fd < 0 {
 		return
@@ -193,8 +152,9 @@ func (w *FileWriteback) Finish(fsynced bool) {
 	}
 	if w.ensureEvictFD() {
 		efd := w.evictFD
+		dev := w.evictDev
 		w.evictFD = -1
-		enqueueEvictClose(evictWindowTask{
+		defaultEvictDispatcher.EnqueueClose(dev, evictWindowTask{
 			fd:      efd,
 			offset:  remStart,
 			length:  remLen,
@@ -211,8 +171,9 @@ func (w *FileWriteback) Close() {
 		return
 	}
 	efd := w.evictFD
+	dev := w.evictDev
 	w.evictFD = -1
-	enqueueEvictClose(evictWindowTask{
+	defaultEvictDispatcher.EnqueueClose(dev, evictWindowTask{
 		fd:      efd,
 		offset:  0,
 		length:  0,
@@ -220,7 +181,7 @@ func (w *FileWriteback) Close() {
 	})
 }
 
-// FinishFileWriteback 用于多 Range WriteAt 等非顺序流写完后的收尾异步回写与后台页缓存回收。
+// FinishFileWriteback 用于多 Range WriteAt 等非顺序流写完后的收尾异步回写与按设备隔离的后台页缓存回收。
 func FinishFileWriteback(f *os.File, totalWritten int64, fsynced bool) {
 	if f == nil || totalWritten < MinWritebackFileBytes {
 		return
@@ -232,7 +193,8 @@ func FinishFileWriteback(f *os.File, totalWritten int64, fsynced bool) {
 	}
 	_ = unix.SyncFileRange(fd, 0, totalWritten, unix.SYNC_FILE_RANGE_WRITE)
 	if efd := dupFDCloseOnExec(fd); efd >= 0 {
-		enqueueEvictClose(evictWindowTask{
+		dev := statFDDeviceID(efd)
+		defaultEvictDispatcher.EnqueueClose(dev, evictWindowTask{
 			fd:      efd,
 			offset:  0,
 			length:  totalWritten,
