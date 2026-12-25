@@ -382,3 +382,69 @@ func TestDiskWorkerSerialWriteAutoModeAndTelemetry(t *testing.T) {
 		t.Fatalf("off 模式应关闭串行写")
 	}
 }
+
+func TestSerialAffinityGroupAndStickyEpisodeScheduling(t *testing.T) {
+	// 验证 .staging/<run>/<episode>/ 多层级子目录统一收敛到同一 Episode 亲和组
+	g1 := serialAffinityGroup("/mnt/temdata5/银河2.2/.staging/run_1/ep_A_10/2026.SYNC.mcap")
+	g2 := serialAffinityGroup("/mnt/temdata5/银河2.2/.staging/run_1/ep_A_10/camera/depth/head.mkv")
+	g3 := serialAffinityGroup("/mnt/temdata5/银河2.2/.staging/run_1/ep_B_11/2026.SYNC.mcap")
+	if g1 == "" || g1 != g2 {
+		t.Fatalf("同一 Episode 多级文件路径应共享同一亲和组: g1=%q g2=%q", g1, g2)
+	}
+	if g1 == g3 {
+		t.Fatalf("不同 Episode 路径不应共享亲和组: g1=%q g3=%q", g1, g3)
+	}
+
+	// 验证交错入队下按“同文件连续块 -> 同 Episode 中小文件 -> 下一 Episode”粘性出队
+	sw := &SerialDiskWriter{
+		pool: newDiskMemPoolWithParams(64*1024, 32, 512*1024),
+	}
+	epAPath := "/data/.staging/run_1/ep_A/"
+	epBPath := "/data/.staging/run_1/ep_B/"
+
+	sw.readyJobs = []serialWriteJob{
+		{kind: serialJobWriteChunk, fileID: 1, dstFile: epAPath + "a.mcap"},
+		{kind: serialJobWriteChunk, fileID: 2, dstFile: epBPath + "b.mcap"},
+		{kind: serialJobWholeFile, dstFile: epBPath + "b_cam.mp4", slabs: make([][]byte, 1)},
+		{kind: serialJobWriteChunk, fileID: 1, dstFile: epAPath + "a.mcap"},
+		{kind: serialJobWholeFile, dstFile: epAPath + "a_cam.mp4", slabs: make([][]byte, 1)},
+		{kind: serialJobCommitFile, fileID: 1, dstFile: epAPath + "a.mcap"},
+		{kind: serialJobCommitFile, fileID: 2, dstFile: epBPath + "b.mcap"},
+	}
+	sw.readySmall = []serialWriteJob{
+		{kind: serialJobWholeFile, dstFile: epBPath + "b_meta.json"},
+		{kind: serialJobWholeFile, dstFile: epAPath + "a_meta.json"},
+	}
+
+	var pickedOrder []string
+	for len(sw.readyJobs) > 0 || len(sw.readySmall) > 0 {
+		job, ok := sw.popNextAffineJob()
+		if !ok {
+			t.Fatalf("popNextAffineJob 异常返回空")
+		}
+		sw.updateStickyStateBeforeExec(&job)
+		pickedOrder = append(pickedOrder, filepath.Base(job.dstFile))
+		if job.kind != serialJobWriteChunk && sw.stickyGroup != "" {
+			for {
+				idx := findFirstJobByGroup(sw.readySmall, sw.stickyGroup)
+				if idx < 0 {
+					break
+				}
+				var sj serialWriteJob
+				sj, sw.readySmall = popSerialJobAt(sw.readySmall, idx)
+				pickedOrder = append(pickedOrder, filepath.Base(sj.dstFile))
+			}
+		}
+	}
+
+	// ep_A 的所有块与中小文件必须在切换到 ep_B 之前全部连续消费完毕
+	want := []string{"a.mcap", "a.mcap", "a.mcap", "a_meta.json", "a_cam.mp4", "b.mcap", "b.mcap", "b_meta.json", "b_cam.mp4"}
+	if len(pickedOrder) != len(want) {
+		t.Fatalf("出队数量不符: got=%v want=%v", pickedOrder, want)
+	}
+	for i := range want {
+		if pickedOrder[i] != want[i] {
+			t.Fatalf("粘性调度顺序不符 idx=%d: got=%v want=%v", i, pickedOrder, want)
+		}
+	}
+}

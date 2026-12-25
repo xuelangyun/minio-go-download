@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,6 +22,12 @@ const (
 	serialSlabSize = 4 * 1024 * 1024
 	// defaultSerialMaxInFlightChunks 单个超大文件最多允许在写队列中预读的块数，防止单条快流吃光整盘 Slab。
 	defaultSerialMaxInFlightChunks = 4
+	// maxStickyFileChunks 单个超大流式文件单次连续粘性写块上限（32 块 × 64MiB ≈ 2GiB），兼顾常规大文件零切分与超大单文件防饥饿。
+	maxStickyFileChunks = 32
+	// maxSmallBurstPerSweep 单次同目录收尾或泄压连续刷写小文件上限，聚合同一 XFS AG 元数据写入。
+	maxSmallBurstPerSweep = 24
+	// maxLargeBeforeSmallSweep 连续执行多少个大中块写任务后主动穿插刷一次就绪小文件，避免小文件长期排队。
+	maxLargeBeforeSmallSweep = 16
 	// minSmallBudgetBytes 小文件独立字节配额下限（32 MiB）。
 	minSmallBudgetBytes int64 = 32 * 1024 * 1024
 	// maxSmallBudgetBytes 小文件独立字节配额上限（128 MiB）。
@@ -363,6 +371,14 @@ type SerialDiskWriter struct {
 	maxInFlightBlk int
 
 	openFiles map[uint64]*serialOpenHandle
+
+	// 以下调度缓冲与磁头亲和状态仅由 loop 单写盘协程独占访问，消除多并发 Episode 跨 XFS AG 往返寻道。
+	readyJobs         []serialWriteJob // 已就绪待亲和调度的中大文件任务缓冲
+	readySmall        []serialWriteJob // 已就绪待亲和调度的小文件任务缓冲
+	stickyFileID      uint64           // 当前粘性锁定的超大流式文件 ID（0 表示无锁定）
+	stickyGroup       string           // 当前磁头驻留的 Episode 暂存根目录亲和键
+	stickyChunkStreak int              // 当前超大流式文件已连续粘性落盘的分块数
+	largeSinceSmall   int              // 距上次刷写小文件以来连续执行的中大块任务数
 }
 
 // NewSerialDiskWriter 创建并启动单盘串行写引擎。
@@ -494,34 +510,279 @@ func (sw *SerialDiskWriter) loop() {
 	}()
 
 	for {
-		select {
-		case <-sw.stopCh:
+		if !sw.absorbReadyChannels() {
 			return
-		case job := <-sw.jobCh:
-			sw.handleJob(job)
-			// 每次大块/流任务完成后顺带连续刷掉最多 8 个就绪小文件，减少跨目录元数据寻道且不饿死大流
-			sw.drainSmallBurst(8)
-		case job := <-sw.smallCh:
-			sw.handleJob(job)
+		}
+		if len(sw.readyJobs) == 0 && len(sw.readySmall) == 0 {
+			select {
+			case <-sw.stopCh:
+				return
+			case job := <-sw.jobCh:
+				sw.readyJobs = append(sw.readyJobs, job)
+			case sjob := <-sw.smallCh:
+				sw.readySmall = append(sw.readySmall, sjob)
+			}
+			if !sw.absorbReadyChannels() {
+				return
+			}
+		}
+
+		job, ok := sw.popNextAffineJob()
+		if !ok {
+			continue
+		}
+		sw.updateStickyStateBeforeExec(&job)
+		sw.handleJob(job)
+
+		// 单个文件落盘完结后，趁磁头仍驻留在当前 Episode 所属 XFS AG，顺手连续刷掉同目录已就绪的小文件
+		if job.kind != serialJobWriteChunk && sw.stickyGroup != "" {
+			if !sw.flushSameGroupSmallBurst(sw.stickyGroup, maxSmallBurstPerSweep) {
+				return
+			}
 		}
 	}
 }
 
-func (sw *SerialDiskWriter) drainSmallBurst(maxCount int) {
-	for i := 0; i < maxCount; i++ {
+// absorbReadyChannels 非阻塞将 jobCh 与 smallCh 中当前已到达的全部就绪任务吸取至内部调度切片；收到停止信号时返回 false。
+func (sw *SerialDiskWriter) absorbReadyChannels() bool {
+	for {
 		select {
 		case <-sw.stopCh:
-			return
-		case job := <-sw.smallCh:
-			sw.handleJob(job)
+			return false
+		case job := <-sw.jobCh:
+			sw.readyJobs = append(sw.readyJobs, job)
 		default:
-			return
+			goto drainSmall
 		}
 	}
+drainSmall:
+	for {
+		select {
+		case <-sw.stopCh:
+			return false
+		case sjob := <-sw.smallCh:
+			sw.readySmall = append(sw.readySmall, sjob)
+		default:
+			return true
+		}
+	}
+}
+
+// popNextAffineJob 按“异常中止优先 -> 小文件池泄压 -> 同超大文件连续块 -> 同 Episode 目录文件 -> 队头公平切换”挑选下一任务。
+func (sw *SerialDiskWriter) popNextAffineJob() (serialWriteJob, bool) {
+	// 1. 若存在排在该文件队头的 AbortFile 任务，优先释放句柄与内存
+	if idx := sw.findFirstAbortHeadIndex(); idx >= 0 {
+		var job serialWriteJob
+		job, sw.readyJobs = popSerialJobAt(sw.readyJobs, idx)
+		return job, true
+	}
+
+	// 2. 小文件预算占用过半或连续多轮大块未刷小文件时，优先按目录亲和泄压小文件
+	if len(sw.readySmall) > 0 && (sw.shouldRelieveSmallBudget() || len(sw.readyJobs) == 0) {
+		if sw.stickyGroup != "" {
+			if idx := findFirstJobByGroup(sw.readySmall, sw.stickyGroup); idx >= 0 {
+				var sjob serialWriteJob
+				sjob, sw.readySmall = popSerialJobAt(sw.readySmall, idx)
+				return sjob, true
+			}
+		}
+		var sjob serialWriteJob
+		sjob, sw.readySmall = popSerialJobAt(sw.readySmall, 0)
+		return sjob, true
+	}
+
+	// 3. 同超大文件粘性连写：只要当前活跃流下一块或 Commit 已就绪且未超单次连写上限，绝不中途切磁头
+	if sw.stickyFileID != 0 && sw.stickyChunkStreak < maxStickyFileChunks {
+		if idx := findFirstJobByFileID(sw.readyJobs, sw.stickyFileID); idx >= 0 {
+			var job serialWriteJob
+			job, sw.readyJobs = popSerialJobAt(sw.readyJobs, idx)
+			return job, true
+		}
+	}
+
+	// 4. 同 Episode 暂存根目录亲和：同一 XFS AG 内的中大整文件或小文件优先一并写完
+	if sw.stickyGroup != "" && sw.stickyChunkStreak < maxStickyFileChunks {
+		if idx := findFirstJobByGroup(sw.readyJobs, sw.stickyGroup); idx >= 0 {
+			var job serialWriteJob
+			job, sw.readyJobs = popSerialJobAt(sw.readyJobs, idx)
+			return job, true
+		}
+		if sw.stickyFileID == 0 && len(sw.readySmall) > 0 {
+			if idx := findFirstJobByGroup(sw.readySmall, sw.stickyGroup); idx >= 0 {
+				var sjob serialWriteJob
+				sjob, sw.readySmall = popSerialJobAt(sw.readySmall, idx)
+				return sjob, true
+			}
+		}
+	}
+
+	// 5. 公平切换至最早入队的下一个任务，保证零空等（Work-Conserving）与零饥饿
+	if len(sw.readyJobs) > 0 {
+		var job serialWriteJob
+		job, sw.readyJobs = popSerialJobAt(sw.readyJobs, 0)
+		return job, true
+	}
+	if len(sw.readySmall) > 0 {
+		var sjob serialWriteJob
+		sjob, sw.readySmall = popSerialJobAt(sw.readySmall, 0)
+		return sjob, true
+	}
+	return serialWriteJob{}, false
+}
+
+func (sw *SerialDiskWriter) shouldRelieveSmallBudget() bool {
+	if sw.largeSinceSmall >= maxLargeBeforeSmallSweep {
+		return true
+	}
+	if sw.pool != nil && sw.pool.smallBudget != nil {
+		limit := sw.pool.smallBudget.Limit()
+		if limit > 0 && sw.pool.smallBudget.Used()*2 >= limit {
+			return true
+		}
+	}
+	return false
+}
+
+func (sw *SerialDiskWriter) findFirstAbortHeadIndex() int {
+	for i := range sw.readyJobs {
+		j := &sw.readyJobs[i]
+		if j.kind != serialJobAbortFile {
+			continue
+		}
+		// 确保前面没有同一 fileID 尚未消费的在途任务，维持单文件严格 FIFO
+		if j.fileID == 0 || findFirstJobByFileID(sw.readyJobs[:i], j.fileID) < 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+func (sw *SerialDiskWriter) updateStickyStateBeforeExec(job *serialWriteJob) {
+	if grp := serialAffinityGroup(job.dstFile); grp != "" {
+		sw.stickyGroup = grp
+	}
+	switch job.kind {
+	case serialJobWriteChunk:
+		if job.fileID == sw.stickyFileID {
+			sw.stickyChunkStreak++
+		} else {
+			sw.stickyFileID = job.fileID
+			sw.stickyChunkStreak = 1
+		}
+		sw.largeSinceSmall++
+	case serialJobCommitFile, serialJobAbortFile:
+		if job.fileID == sw.stickyFileID {
+			sw.stickyFileID = 0
+			sw.stickyChunkStreak = 0
+		}
+	case serialJobWholeFile:
+		if len(job.slabs) > 0 {
+			sw.largeSinceSmall++
+		} else {
+			sw.largeSinceSmall = 0
+		}
+	}
+}
+
+// flushSameGroupSmallBurst 连续刷写已就绪且归属指定 Episode 目录的小文件，收到停止信号时返回 false。
+func (sw *SerialDiskWriter) flushSameGroupSmallBurst(group string, maxCount int) bool {
+	if group == "" || maxCount <= 0 {
+		return true
+	}
+	for i := 0; i < maxCount; i++ {
+		if !sw.absorbReadyChannels() {
+			return false
+		}
+		idx := findFirstJobByGroup(sw.readySmall, group)
+		if idx < 0 {
+			return true
+		}
+		var sjob serialWriteJob
+		sjob, sw.readySmall = popSerialJobAt(sw.readySmall, idx)
+		sw.largeSinceSmall = 0
+		sw.handleJob(sjob)
+	}
+	return true
+}
+
+// popSerialJobAt 移除并返回切片指定位置元素，保持其余任务相对入队顺序并清空尾部引用便于 GC。
+func popSerialJobAt(slice []serialWriteJob, idx int) (serialWriteJob, []serialWriteJob) {
+	picked := slice[idx]
+	copy(slice[idx:], slice[idx+1:])
+	last := len(slice) - 1
+	slice[last] = serialWriteJob{}
+	return picked, slice[:last]
+}
+
+func findFirstJobByFileID(slice []serialWriteJob, fileID uint64) int {
+	for i := range slice {
+		if slice[i].fileID == fileID {
+			return i
+		}
+	}
+	return -1
+}
+
+func findFirstJobByGroup(slice []serialWriteJob, group string) int {
+	for i := range slice {
+		if serialAffinityGroup(slice[i].dstFile) == group {
+			return i
+		}
+	}
+	return -1
+}
+
+// serialAffinityGroup 提取目标文件路径所属的 Episode 根暂存目录（<DataRoot>/.staging/<run>/<episode>）作为磁头亲和分组键；
+// 非 .staging 路径回退至直接父目录，使同一 Episode 下所有层级文件共享同一亲和组。
+func serialAffinityGroup(dstFile string) string {
+	if dstFile == "" {
+		return ""
+	}
+	const marker = ".staging"
+	idx := strings.Index(dstFile, marker)
+	if idx >= 0 && (idx == 0 || isPathSep(dstFile[idx-1])) {
+		after := idx + len(marker)
+		if after < len(dstFile) && isPathSep(dstFile[after]) {
+			runStart := after + 1
+			runEnd := indexNextPathSep(dstFile, runStart)
+			if runEnd > runStart {
+				epStart := runEnd + 1
+				epEnd := indexNextPathSep(dstFile, epStart)
+				if epEnd > epStart {
+					return dstFile[:epEnd]
+				}
+			}
+		}
+	}
+	return filepath.Dir(dstFile)
+}
+
+func isPathSep(c byte) bool {
+	return c == '/' || c == '\\'
+}
+
+func indexNextPathSep(s string, from int) int {
+	for i := from; i < len(s); i++ {
+		if isPathSep(s[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (sw *SerialDiskWriter) drainAndCloseOnStop() {
-	// 排空队列中未执行的任务并归还全部内存、唤醒等待中的调用方
+	// 先排空内部亲和调度缓冲区，再排空通道中未执行的任务，归还全部内存并唤醒等待方
+	for i := range sw.readyJobs {
+		sw.cancelPendingJob(sw.readyJobs[i])
+		sw.readyJobs[i] = serialWriteJob{}
+	}
+	sw.readyJobs = sw.readyJobs[:0]
+	for i := range sw.readySmall {
+		sw.cancelPendingJob(sw.readySmall[i])
+		sw.readySmall[i] = serialWriteJob{}
+	}
+	sw.readySmall = sw.readySmall[:0]
+
 	for {
 		select {
 		case job := <-sw.jobCh:
@@ -602,7 +863,7 @@ func (sw *SerialDiskWriter) execWholeFile(job *serialWriteJob) error {
 		_ = disk.PreallocateSequentialFile(f, job.expectedSize)
 	}
 
-	wb := disk.NewFileWriteback(f, disk.DefaultWritebackWindowBytes)
+	wb := disk.NewFileWriteback(f, disk.SerialWritebackWindowBytes)
 	defer wb.Close()
 
 	writeSlice := func(data []byte) error {
@@ -694,7 +955,7 @@ func (sw *SerialDiskWriter) execWriteChunk(job *serialWriteJob) {
 		}
 		h = &serialOpenHandle{
 			f:           f,
-			wb:          disk.NewFileWriteback(f, disk.DefaultWritebackWindowBytes),
+			wb:          disk.NewFileWriteback(f, disk.SerialWritebackWindowBytes),
 			dstFile:     job.dstFile,
 			enableFsync: job.enableFsync,
 		}

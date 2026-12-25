@@ -11,6 +11,8 @@ import (
 const (
 	// DefaultWritebackWindowBytes Linux 异步滑窗回写默认窗口大小（32 MiB）。
 	DefaultWritebackWindowBytes int64 = 32 * 1024 * 1024
+	// SerialWritebackWindowBytes Linux 单盘串行顺序写大滑窗回写阈值（128 MiB），减少 XFS extent 切分与元数据日志刷盘。
+	SerialWritebackWindowBytes int64 = 128 * 1024 * 1024
 	// MinWritebackFileBytes 触发关闭前异步回写与页缓存回收的最小文件大小（4 MiB），避免小文件额外系统调用。
 	MinWritebackFileBytes int64 = 4 * 1024 * 1024
 )

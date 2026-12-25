@@ -7,6 +7,8 @@ import "os"
 const (
 	// DefaultWritebackWindowBytes 跨平台常量对齐（Windows 下 FileWriteback 为直通包装）。
 	DefaultWritebackWindowBytes int64 = 32 * 1024 * 1024
+	// SerialWritebackWindowBytes 串行顺序写模式下的大滑窗回写阈值跨平台常量对齐（128 MiB）。
+	SerialWritebackWindowBytes int64 = 128 * 1024 * 1024
 	// MinWritebackFileBytes 跨平台常量对齐。
 	MinWritebackFileBytes int64 = 4 * 1024 * 1024
 )
