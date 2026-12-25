@@ -379,7 +379,7 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 					requeuedOnline++
 					continue
 				}
-				w.DecrementAssigned(1)
+				w.DecrementAssigned(1, it.ExpectedBytes)
 			}
 		}
 		it.AssignedDiskUUID = ""
@@ -581,6 +581,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 				} else {
 					d.AssignedItems = 0
 				}
+				d.AssignedBytes = d.WrittenBytes
 				diskPending = 0
 			}
 		}
@@ -968,12 +969,16 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		}
 		if rest := list[room:]; len(rest) > 0 {
 			minID := rest[0].ID
-			for _, r := range rest[1:] {
+			var restBytes int64
+			for _, r := range rest {
 				if r.ID < minID {
 					minID = r.ID
 				}
+				if r.ExpectedBytes > 0 {
+					restBytes += r.ExpectedBytes
+				}
 			}
-			w.MarkDBHasMore(int64(len(rest)), minID)
+			w.MarkDBHasMore(int64(len(rest)), restBytes, minID)
 		}
 	}
 

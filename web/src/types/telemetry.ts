@@ -23,8 +23,12 @@ export interface DiskTelemetry {
   free_bytes: number;
   /** 安全预留空间字节 */
   reserve_bytes: number;
+  /** 本盘当前分配预估总字节 */
+  assigned_bytes?: number;
   /** 本批次累计已写字节 */
   written_bytes: number;
+  /** 本盘预计剩余秒数（0 表示本盘已完成，-1 表示未知或未在下载） */
+  eta_seconds?: number;
   /** 归属总条数 */
   assigned_items: number;
   /** 已完成条数 */

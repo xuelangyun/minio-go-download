@@ -9,6 +9,7 @@ import {
 import { useTelemetryStore } from '../../stores/telemetryStore';
 import type { DownloadRunDisk } from '../../types/download';
 import { BytesText } from '../../components/BytesText';
+import { DurationText, formatFinishClockTime } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
 
@@ -53,6 +54,7 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const assigned = live?.assigned_items ?? fallbackDisk.assigned_items;
   const completed = live?.completed_items ?? fallbackDisk.completed_items;
   const writtenBytes = live?.written_bytes ?? fallbackDisk.written_bytes;
+  const etaSeconds = live?.eta_seconds ?? -1;
   const totalBytes = live?.total_bytes ?? 0;
   const freeBytes = live?.free_bytes ?? 0;
   const reserveBytes = live?.reserve_bytes ?? 0;
@@ -72,6 +74,9 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     totalBytes > 0 ? Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)) : 0;
   const lowFreeWarn = freeBytes > 0 && reserveBytes > 0 && freeBytes < reserveBytes * 2;
   const isRunActive = runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK';
+  const isDiskDone = assigned > 0 && completed >= assigned && (!isRunActive || etaSeconds === 0);
+  const showETA = isRunActive && state === 'ONLINE' && etaSeconds > 0;
+  const finishClock = showETA ? formatFinishClockTime(etaSeconds) : '';
   const progressStatus =
     state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive ? 'active' : 'normal';
 
@@ -242,6 +247,20 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
           <span>
             已写：<BytesText bytes={writtenBytes} />
           </span>
+        </div>
+
+        <div
+          style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--text-secondary)' }}
+          className="tabular-nums"
+        >
+          {isDiskDone ? (
+            <span style={{ color: '#52c41a', fontWeight: 500 }}>本盘已完成</span>
+          ) : (
+            <>
+              <span>预计剩余：{showETA ? <DurationText seconds={etaSeconds} /> : '--'}</span>
+              <span>预计完成：{finishClock || '--'}</span>
+            </>
+          )}
         </div>
 
         {io?.supported ? (

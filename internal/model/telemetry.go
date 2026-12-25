@@ -12,7 +12,9 @@ type DiskTelemetry struct {
 	TotalBytes         int64        `json:"total_bytes"`          // 磁盘总容量字节（用于计算空间水位百分比）
 	FreeBytes          int64        `json:"free_bytes"`           // 实时剩余空间
 	ReserveBytes       int64        `json:"reserve_bytes"`        // 安全预留空间
+	AssignedBytes      int64        `json:"assigned_bytes"`       // 本盘当前分配预估总字节
 	WrittenBytes       int64        `json:"written_bytes"`        // 本批次累计已写字节
+	ETASeconds         int64        `json:"eta_seconds"`          // 本盘预计剩余秒数（0 表示本盘已完成，-1 表示未知或未在下载）
 	AssignedItems      int64        `json:"assigned_items"`       // 当前归属总条数
 	CompletedItems     int64        `json:"completed_items"`      // 已完成条数
 	ActiveFiles        int          `json:"active_files"`         // 当前并发写入文件数

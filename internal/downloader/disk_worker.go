@@ -46,6 +46,8 @@ type DiskWorker struct {
 	serialWriter          *SerialDiskWriter
 	reconnectDeadline     time.Time
 	reconnectUnlimited    bool
+	activeStartedAt       time.Time // 本盘最近一次进入 ONLINE 的起点时刻（用于单盘 ETA 均速兜底）
+	activeStartBytes      int64     // 本盘最近一次进入 ONLINE 时的累计已写字节基线
 	queue                 []model.DownloadRunItemView
 	inFlight              map[int64]model.DownloadRunItemView
 	queuedIDs             map[int64]struct{}
@@ -74,6 +76,7 @@ type DiskWorker struct {
 	speedMeter     *speedMeter
 	ioMon          *disk.IOMonitor
 	activeFiles    atomic.Int32
+	assignedBytes  atomic.Int64
 	assignedItems  atomic.Int64
 	completedItems atomic.Int64
 }
@@ -104,21 +107,24 @@ func NewDiskWorker(
 	}
 	devID, _ := disk.GetMountDeviceID(diskRec.MountPoint)
 	mediaType := disk.DetectMediaType(diskRec.MountPoint)
+	now := time.Now()
 
 	w := &DiskWorker{
-		run:           run,
-		diskUUID:      diskRec.DiskUUID,
-		label:         diskRec.Label,
-		priority:      diskRec.PriorityOrder,
-		mediaType:     mediaType,
-		reserveBytes:  reserveBytes,
-		concurrency:   concurrency,
-		csvWriter:     NewDiskCSVWriter(diskRec.DataRoot, run.runID),
-		mountPoint:    diskRec.MountPoint,
-		dataRoot:      diskRec.DataRoot,
-		expectedDevID: devID,
-		state:         diskRec.RuntimeState,
-		queue:         make([]model.DownloadRunItemView, 0, len(initialItems)),
+		run:              run,
+		diskUUID:         diskRec.DiskUUID,
+		label:            diskRec.Label,
+		priority:         diskRec.PriorityOrder,
+		mediaType:        mediaType,
+		reserveBytes:     reserveBytes,
+		concurrency:      concurrency,
+		csvWriter:        NewDiskCSVWriter(diskRec.DataRoot, run.runID),
+		mountPoint:       diskRec.MountPoint,
+		dataRoot:         diskRec.DataRoot,
+		expectedDevID:    devID,
+		state:            diskRec.RuntimeState,
+		activeStartedAt:  now,
+		activeStartBytes: diskRec.WrittenBytes,
+		queue:            make([]model.DownloadRunItemView, 0, len(initialItems)),
 		inFlight:      make(map[int64]model.DownloadRunItemView),
 		queuedIDs:     make(map[int64]struct{}, len(initialItems)),
 		taskGroupSet:  make(map[string]struct{}),
@@ -133,8 +139,9 @@ func NewDiskWorker(
 	}
 	w.writtenBytes.Store(diskRec.WrittenBytes)
 	w.transferBytes.Store(0)
-	w.speedMeter = newSpeedMeter(defaultSpeedWindow, time.Now(), 0)
+	w.speedMeter = newSpeedMeter(defaultSpeedWindow, now, 0)
 	w.ioMon = disk.NewIOMonitor()
+	w.assignedBytes.Store(diskRec.AssignedBytes)
 	w.assignedItems.Store(diskRec.AssignedItems)
 	w.completedItems.Store(diskRec.CompletedItems)
 	if diskRec.CompletedItems > 0 {
@@ -178,7 +185,7 @@ func (w *DiskWorker) SetInitialDBPending(count int64) {
 }
 
 // MarkDBHasMore 通知本盘 SQLite 中有新改派进来的 PENDING 条目（用于大批量改派时不撑爆内存队列）。
-func (w *DiskWorker) MarkDBHasMore(addedCount int64, minItemID int64) {
+func (w *DiskWorker) MarkDBHasMore(addedCount int64, addedBytes int64, minItemID int64) {
 	if addedCount <= 0 {
 		return
 	}
@@ -194,6 +201,9 @@ func (w *DiskWorker) MarkDBHasMore(addedCount int64, minItemID int64) {
 	w.dbExhausted = false
 	w.mu.Unlock()
 	w.assignedItems.Add(addedCount)
+	if addedBytes > 0 {
+		w.assignedBytes.Add(addedBytes)
+	}
 	w.signalNotify()
 }
 
@@ -367,6 +377,8 @@ func (w *DiskWorker) Resume() error {
 		w.expectedDevID = newDevID
 		w.mediaType = newMedia
 		w.state = model.DiskStateOnline
+		w.activeStartedAt = time.Now()
+		w.activeStartBytes = w.writtenBytes.Load()
 		w.lastError = ""
 		w.mu.Unlock()
 
@@ -428,6 +440,9 @@ func (w *DiskWorker) Enqueue(items ...model.DownloadRunItemView) {
 		w.queuedIDs[it.ID] = struct{}{}
 		w.taskGroupSet[it.TaskGroup] = struct{}{}
 		w.assignedItems.Add(1)
+		if it.ExpectedBytes > 0 {
+			w.assignedBytes.Add(it.ExpectedBytes)
+		}
 	}
 	w.mu.Unlock()
 	w.signalNotify()
@@ -451,12 +466,14 @@ func (w *DiskWorker) RequeueLocal(items ...model.DownloadRunItemView) {
 	w.signalNotify()
 }
 
-// DecrementAssigned 扣减本盘归属条目数（用于将非在线盘的失败项改派到其他健康盘时对齐计数）。
-func (w *DiskWorker) DecrementAssigned(n int64) {
-	if n <= 0 {
-		return
+// DecrementAssigned 扣减本盘归属条目数与预估字节（用于将非在线盘的失败项改派到其他健康盘时对齐计数）。
+func (w *DiskWorker) DecrementAssigned(n int64, expectedBytes int64) {
+	if n > 0 {
+		addClampedAtomic(&w.assignedItems, -n)
 	}
-	addClampedAtomic(&w.assignedItems, -n)
+	if expectedBytes > 0 {
+		addClampedAtomic(&w.assignedBytes, -expectedBytes)
+	}
 }
 
 // addClampedAtomic 对原子整型执行增量更新并将下限钳制在 0，防止并发回滚出现负值。
@@ -513,9 +530,15 @@ func (w *DiskWorker) DrainPendingItems() []model.DownloadRunItemView {
 	}
 
 	if len(out) > 0 {
-		cur := w.assignedItems.Add(-int64(len(out)))
-		if cur < 0 {
-			w.assignedItems.Store(0)
+		var drainedBytes int64
+		for _, it := range out {
+			if it.ExpectedBytes > 0 {
+				drainedBytes += it.ExpectedBytes
+			}
+		}
+		addClampedAtomic(&w.assignedItems, -int64(len(out)))
+		if drainedBytes > 0 {
+			addClampedAtomic(&w.assignedBytes, -drainedBytes)
 		}
 	}
 	return out
@@ -692,6 +715,9 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	reserveBytes := w.reserveBytes
 	lastErr := w.lastError
 	sw := w.serialWriter
+	activeStartedAt := w.activeStartedAt
+	activeStartBytes := w.activeStartBytes
+	hasPending := len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted
 	remainSec := 0
 	if state == model.DiskStateWaitingReconnect {
 		if w.reconnectUnlimited {
@@ -740,6 +766,22 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		}
 	}
 
+	assignedItems := w.assignedItems.Load()
+	completedItems := w.completedItems.Load()
+	assignedBytes := w.assignedBytes.Load()
+	etaSec := estimateDiskETASeconds(diskETAInput{
+		state:            state,
+		hasPending:       hasPending,
+		assignedItems:    assignedItems,
+		completedItems:   completedItems,
+		assignedBytes:    assignedBytes,
+		writtenBytes:     curBytes,
+		speedMBps:        speedMBps,
+		activeStartedAt:  activeStartedAt,
+		activeStartBytes: activeStartBytes,
+		now:              now,
+	})
+
 	return model.DiskTelemetry{
 		DiskUUID:           w.diskUUID,
 		Label:              w.label,
@@ -751,9 +793,11 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		TotalBytes:         totalBytes,
 		FreeBytes:          freeBytes,
 		ReserveBytes:       reserveBytes,
+		AssignedBytes:      assignedBytes,
 		WrittenBytes:       curBytes,
-		AssignedItems:      w.assignedItems.Load(),
-		CompletedItems:     w.completedItems.Load(),
+		ETASeconds:         etaSec,
+		AssignedItems:      assignedItems,
+		CompletedItems:     completedItems,
 		ActiveFiles:        int(w.activeFiles.Load()),
 		SerialWriteActive:  serialActive,
 		SerialPendingJobs:  serialPending,
@@ -1241,6 +1285,8 @@ func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	w.expectedDevID = newDevID
 	w.mediaType = disk.DetectMediaType(newMount)
 	w.state = model.DiskStateOnline
+	w.activeStartedAt = time.Now()
+	w.activeStartBytes = w.writtenBytes.Load()
 	w.lastError = ""
 	// 将刚才中断的 inFlight 项放回队列头部优先续写，保住任务同盘亲和性
 	restored := make([]model.DownloadRunItemView, 0, len(w.inFlight))
