@@ -17,8 +17,8 @@ export interface RunItemsTableProps {
   onRetried: () => void;
 }
 
-/** 支持按状态/所属 SSD/关键字筛选与一键重试失败项的下载明细表 */
-export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRetried }) => {
+/** 支持按状态/所属 SSD/关键字筛选与一键重试失败项的下载明细表（React.memo 隔离 500ms 遥测重渲染） */
+export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, disks, onRetried }) => {
   const [items, setItems] = React.useState<DownloadRunItemView[]>([]);
   const [total, setTotal] = React.useState(0);
   const [page, setPage] = React.useState(1);
@@ -226,4 +226,4 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = ({ runId, disks, onRe
       />
     </div>
   );
-};
+});

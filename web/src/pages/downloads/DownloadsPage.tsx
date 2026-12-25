@@ -88,8 +88,8 @@ export const DownloadsPage: React.FC = () => {
   const activeRunId = selectedRunId || runs[0]?.run_id || '';
   const liveRun = useTelemetryStore((s) => (activeRunId ? s.runById[activeRunId] ?? null : null));
 
-  const loadRuns = React.useCallback(async () => {
-    setLoadingRuns(true);
+  const loadRuns = React.useCallback(async (silent = false) => {
+    if (!silent) setLoadingRuns(true);
     try {
       const res = await fetchDownloadRuns(1, 50, { hideCancelled });
       setRuns(res.items);
@@ -102,9 +102,11 @@ export const DownloadsPage: React.FC = () => {
         openDownloadRun(res.items[0].run_id);
       }
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '加载下载批次失败');
+      if (!silent) {
+        message.error(err instanceof Error ? err.message : '加载下载批次失败');
+      }
     } finally {
-      setLoadingRuns(false);
+      if (!silent) setLoadingRuns(false);
     }
   }, [selectedRunId, openDownloadRun, hideCancelled]);
 
@@ -121,6 +123,11 @@ export const DownloadsPage: React.FC = () => {
     }
   }, [activeRunId]);
 
+  const handleItemsRetried = React.useCallback(() => {
+    void loadDetail();
+    void loadRuns(true);
+  }, [loadDetail, loadRuns]);
+
   React.useEffect(() => {
     void loadRuns();
   }, [loadRuns]);
@@ -128,6 +135,24 @@ export const DownloadsPage: React.FC = () => {
   React.useEffect(() => {
     void loadDetail();
   }, [loadDetail]);
+
+  // 切到其他标签页超过 3 秒后切回前台时，静默同步一次批次列表与详情，避免后台期间批次完结或切盘后停留在旧快照
+  React.useEffect(() => {
+    let hiddenAt = document.hidden ? Date.now() : 0;
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+      } else if (hiddenAt > 0 && Date.now() - hiddenAt >= 3000) {
+        hiddenAt = 0;
+        void loadDetail();
+        void loadRuns(true);
+      } else {
+        hiddenAt = 0;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [loadDetail, loadRuns]);
 
   // 批次刚完成或退出 SSE 活跃列表时，自动重拉持久化详情与列表，避免状态停留在旧的 RUNNING
   const prevLiveRunIdRef = React.useRef<string>('');
@@ -435,10 +460,7 @@ export const DownloadsPage: React.FC = () => {
             <RunItemsTable
               runId={detail.run.run_id}
               disks={detail.disks}
-              onRetried={() => {
-                void loadDetail();
-                void loadRuns();
-              }}
+              onRetried={handleItemsRetried}
             />
           </Card>
         </>

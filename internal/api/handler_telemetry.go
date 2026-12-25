@@ -1,11 +1,15 @@
 package api
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+const sseWriteTimeout = 5 * time.Second
 
 // handleTelemetryStream 提供 500ms 聚合推送的 text/event-stream SSE 实时通道。
 func (s *Server) handleTelemetryStream(c *gin.Context) {
@@ -24,6 +28,9 @@ func (s *Server) handleTelemetryStream(c *gin.Context) {
 	ch, unsub := s.hub.Subscribe()
 	defer unsub()
 
+	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+
 	ctx := c.Request.Context()
 	for {
 		select {
@@ -33,10 +40,18 @@ func (s *Server) handleTelemetryStream(c *gin.Context) {
 			if !open {
 				return
 			}
+			// 限制单帧写超时，防止后台休眠/半开连接写满 TCP 缓冲区导致服务端协程永久挂死
+			_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
 			if _, err := fmt.Fprintf(w, "event: telemetry\ndata: %s\n\n", payload); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				if errors.Is(err, http.ErrNotSupported) {
+					flusher.Flush()
+				} else {
+					return
+				}
+			}
 		}
 	}
 }

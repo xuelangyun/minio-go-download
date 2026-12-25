@@ -51,7 +51,28 @@ const THEME_OPTIONS: { label: string; value: ThemePreference }[] = [
   { label: '主题：深色', value: 'dark' },
 ];
 
-/** 顶层应用骨架：维护单一 500ms SSE 连接（指数退避自动重连）与五大核心业务页面导航 */
+/** 切到后台标签页后延迟断开 SSE 的宽限时间（毫秒），短切标签不反复重建 */
+const SSE_BG_PAUSE_DELAY_MS = 4000;
+/** 前台处于连接态时超过该时长未收到任何 telemetry 帧则判定僵尸连接并强制重建（毫秒） */
+const SSE_STALE_FRAME_TIMEOUT_MS = 10000;
+/** 前台看门狗巡检周期（毫秒） */
+const SSE_WATCHDOG_INTERVAL_MS = 3000;
+
+/** 独立的顶部实时总吞吐标签：隔离 500ms 速率变化，避免触发顶层 App 与全页重渲染 */
+const HeaderThroughputTag: React.FC = React.memo(() => {
+  const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
+  const totalSpeed = useTelemetryStore((s) =>
+    s.activeRuns.reduce((acc, r) => acc + r.total_speed_mbps, 0),
+  );
+  if (activeRunsCount === 0) return null;
+  return (
+    <Tag color="blue" className="tabular-nums">
+      实时总吞吐：{totalSpeed.toFixed(1)} MB/s
+    </Tag>
+  );
+});
+
+/** 顶层应用骨架：维护单一 500ms SSE 连接（后台自动暂停、前台看门狗自愈与指数退避重连）与五大核心业务页面导航 */
 export const App: React.FC = () => {
   const activePage = useAppStore((s) => s.activePage);
   const setActivePage = useAppStore((s) => s.setActivePage);
@@ -60,9 +81,6 @@ export const App: React.FC = () => {
 
   const connected = useTelemetryStore((s) => s.connected);
   const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
-  const totalSpeed = useTelemetryStore((s) =>
-    s.activeRuns.reduce((acc, r) => acc + r.total_speed_mbps, 0),
-  );
   const hasActiveCheck = useTelemetryStore((s) => Boolean(s.activeCheck));
 
   const [shutdownPhase, setShutdownPhase] = React.useState<'idle' | 'stopping' | 'exited'>('idle');
@@ -74,54 +92,149 @@ export const App: React.FC = () => {
     shutdownPhaseRef.current = shutdownPhase;
   }, [shutdownPhase]);
 
-  // 单一全局 SSE 通道，断线按 1s -> 2s -> 5s 指数退避重连（安全退出后停止自动重连）
+  // 单一全局 SSE 通道：后台标签页自动暂停防止事件堆积与休眠卡死，切回前台秒级重建，前台 10s 无帧看门狗自愈
   React.useEffect(() => {
     let closed = false;
+    let pausedInBg = false;
     let retryIdx = 0;
+    let lastActivityAt = Date.now();
+    let bgPauseTimer: number | null = null;
     const delays = [1000, 2000, 5000];
 
-    const connect = () => {
-      if (closed || shutdownPhaseRef.current !== 'idle') return;
-      const es = new EventSource('/api/v1/telemetry/stream');
-      esRef.current = es;
-      es.onopen = () => {
-        retryIdx = 0;
-        useTelemetryStore.getState().setConnected(true);
-      };
-      es.addEventListener('telemetry', (evt) => {
-        try {
-          const frame = JSON.parse((evt as MessageEvent<string>).data) as TelemetryFrame;
-          useTelemetryStore.getState().applyFrame(frame);
-        } catch {
-          // 忽略异常帧
-        }
-      });
-      es.onerror = () => {
-        useTelemetryStore.getState().setConnected(false);
-        es.close();
-        if (esRef.current === es) {
-          esRef.current = null;
-        }
-        if (shutdownPhaseRef.current !== 'idle') {
-          return;
-        }
-        if (!closed) {
-          const wait = delays[Math.min(retryIdx, delays.length - 1)];
-          retryIdx++;
-          retryTimerRef.current = window.setTimeout(connect, wait);
-        }
-      };
-    };
-
-    connect();
-    return () => {
-      closed = true;
+    const clearRetryTimer = () => {
       if (retryTimerRef.current !== null) {
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
-      esRef.current?.close();
+    };
+
+    const clearBgPauseTimer = () => {
+      if (bgPauseTimer !== null) {
+        window.clearTimeout(bgPauseTimer);
+        bgPauseTimer = null;
+      }
+    };
+
+    const closeCurrentES = () => {
+      const cur = esRef.current;
       esRef.current = null;
+      if (cur) {
+        cur.close();
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (closed || pausedInBg || document.hidden || shutdownPhaseRef.current !== 'idle') {
+        return;
+      }
+      clearRetryTimer();
+      const wait = delays[Math.min(retryIdx, delays.length - 1)];
+      retryIdx++;
+      retryTimerRef.current = window.setTimeout(connect, wait);
+    };
+
+    const connect = () => {
+      if (closed || document.hidden || shutdownPhaseRef.current !== 'idle') return;
+      clearRetryTimer();
+      closeCurrentES();
+      pausedInBg = false;
+      lastActivityAt = Date.now();
+
+      const es = new EventSource('/api/v1/telemetry/stream');
+      esRef.current = es;
+
+      es.onopen = () => {
+        if (esRef.current !== es || closed) return;
+        retryIdx = 0;
+        lastActivityAt = Date.now();
+        useTelemetryStore.getState().setConnected(true);
+      };
+
+      es.addEventListener('telemetry', (evt) => {
+        if (esRef.current !== es || closed || document.hidden) return;
+        lastActivityAt = Date.now();
+        try {
+          const frame = JSON.parse((evt as MessageEvent<string>).data) as TelemetryFrame;
+          const store = useTelemetryStore.getState();
+          if (!store.connected) {
+            store.setConnected(true);
+          }
+          store.applyFrame(frame);
+        } catch {
+          // 忽略异常帧
+        }
+      });
+
+      es.onerror = () => {
+        if (esRef.current !== es) return;
+        useTelemetryStore.getState().setConnected(false);
+        closeCurrentES();
+        scheduleReconnect();
+      };
+    };
+
+    const handleVisibilityChange = () => {
+      if (closed || shutdownPhaseRef.current !== 'idle') return;
+      if (document.hidden) {
+        clearRetryTimer();
+        if (bgPauseTimer === null) {
+          bgPauseTimer = window.setTimeout(() => {
+            bgPauseTimer = null;
+            if (!closed && document.hidden) {
+              pausedInBg = true;
+              clearRetryTimer();
+              closeCurrentES();
+              useTelemetryStore.getState().setConnected(false);
+            }
+          }, SSE_BG_PAUSE_DELAY_MS);
+        }
+        return;
+      }
+
+      // 切回前台：取消后台断开计时，若已断开或连接已超时僵死则立即重建（Hub 会首帧立即推送最新状态）
+      clearBgPauseTimer();
+      const cur = esRef.current;
+      const stale = Date.now() - lastActivityAt > SSE_BG_PAUSE_DELAY_MS;
+      if (pausedInBg || !cur || cur.readyState === EventSource.CLOSED || stale) {
+        retryIdx = 0;
+        connect();
+      }
+    };
+
+    const handleOnline = () => {
+      if (closed || document.hidden || shutdownPhaseRef.current !== 'idle') return;
+      if (!esRef.current || esRef.current.readyState === EventSource.CLOSED) {
+        retryIdx = 0;
+        connect();
+      }
+    };
+
+    const watchdogTimer = window.setInterval(() => {
+      if (closed || pausedInBg || document.hidden || shutdownPhaseRef.current !== 'idle') return;
+      if (esRef.current && Date.now() - lastActivityAt > SSE_STALE_FRAME_TIMEOUT_MS) {
+        useTelemetryStore.getState().setConnected(false);
+        retryIdx = 0;
+        connect();
+      }
+    }, SSE_WATCHDOG_INTERVAL_MS);
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', handleOnline);
+
+    if (!document.hidden) {
+      connect();
+    } else {
+      pausedInBg = true;
+    }
+
+    return () => {
+      closed = true;
+      window.clearInterval(watchdogTimer);
+      clearBgPauseTimer();
+      clearRetryTimer();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', handleOnline);
+      closeCurrentES();
     };
   }, []);
 
@@ -267,11 +380,7 @@ export const App: React.FC = () => {
         <Header className="app-header">
           <h1 className="app-header-title">跨平台多 SSD 核查与 400MB/s 防掉盘下载控制台</h1>
           <Space size={10}>
-            {activeRunsCount > 0 ? (
-              <Tag color="blue" className="tabular-nums">
-                实时总吞吐：{totalSpeed.toFixed(1)} MB/s
-              </Tag>
-            ) : null}
+            <HeaderThroughputTag />
             <span aria-live="polite">
               {shutdownPhase === 'stopping' ? (
                 <Tag color="warning">正在安全退出...</Tag>
