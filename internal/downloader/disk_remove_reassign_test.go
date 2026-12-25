@@ -675,3 +675,239 @@ func TestRemovedDiskWithHistoryStaysOfflineAfterPauseResume(t *testing.T) {
 		t.Fatalf("已移出的盘在恢复运行后应保持 OFFLINE，实际=%+v", detail.Disks)
 	}
 }
+
+func TestReassignSkipsAndMarksOfflineStaleMountDeviceID(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirOld := filepath.Join(tmpDir, "disk_old_dev")
+	dirNew := filepath.Join(tmpDir, "disk_new_dev")
+	for _, d := range []string{dirOld, dirNew} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dOld, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirOld, Label: "旧盘(设备号失效)", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dNew, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirNew, Label: "新盘(正常)", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_stale_dev", Name: "挂载设备号校验测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_done", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_done", LocalRelPath: "g1/ep_done", ExpectedSize: 1024},
+		{EpisodeID: "ep_u1", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_u1", LocalRelPath: "g1/ep_u1", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_stale_dev"
+	runDisks := []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dOld.DiskUUID, Label: dOld.Label, MountPoint: dOld.MountPoint, DataRoot: dOld.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: 1024, WrittenBytes: 1024},
+		{RunID: runID, DiskUUID: dNew.DiskUUID, Label: dNew.Label, MountPoint: dNew.MountPoint, DataRoot: dNew.DataRoot, PriorityOrder: 1, RuntimeState: model.DiskStateOnline},
+	}
+	runItems := []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOld.DiskUUID, LocalRelPath: "g1/ep_done", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: "", LocalRelPath: "g1/ep_u1", Status: model.ItemStatusPending, ExpectedBytes: 1024, TaskGroup: "g1"},
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "设备号变更拦截测试",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 2, CompletedItems: 1, ExpectedBytes: 2048, DownloadedBytes: 1024, CreatedAt: now, StartedAt: now,
+	}, runDisks, runItems); err != nil {
+		t.Fatal(err)
+	}
+	pendingPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Status: model.ItemStatusPending, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:         dlMgr,
+		runID:       runID,
+		runName:     "设备号变更拦截测试",
+		totalItems:  2,
+		status:      model.RunStatusPausedWaitDisk,
+		workers:     make(map[string]*DiskWorker),
+		workerOrder: []string{dOld.DiskUUID, dNew.DiskUUID},
+		runCtx:      runCtx,
+		cancelFunc:  cancel,
+	}
+	wOld := NewDiskWorker(ar, runDisks[0], 0, 2, nil)
+	wOld.AddTaskGroups("g1")
+	// 模拟旧盘已卸载/换盘导致底层挂载设备号变化（即便旧盘优先级更高且命中共组亲和性）
+	wOld.mu.Lock()
+	if wOld.expectedDevID == 0 {
+		wOld.expectedDevID = 999999991
+	} else {
+		wOld.expectedDevID++
+	}
+	wOld.mu.Unlock()
+	wNew := NewDiskWorker(ar, runDisks[1], 0, 2, nil)
+	ar.workers[dOld.DiskUUID] = wOld
+	ar.workers[dNew.DiskUUID] = wNew
+	ar.workerCount.Store(2)
+
+	res := ar.reassignItemsFromDisk(ctx, "", pendingPage.Items, "换盘恢复重分配")
+	if res.ReassignedCount != 1 || res.UnassignedCount != 0 || res.RunStatus != model.RunStatusRunning {
+		t.Fatalf("期望 1 条全部改派到新盘且状态为 RUNNING，实际=%+v", res)
+	}
+	oldState, _, _, oldErr := wOld.StateSnapshot()
+	if oldState != model.DiskStateOffline || oldErr == "" {
+		t.Fatalf("设备号失效的旧 worker 应自动标记 OFFLINE 并记录原因，实际 state=%s err=%q", oldState, oldErr)
+	}
+	if wOld.PendingCount() != 0 || wNew.PendingCount() != 1 {
+		t.Fatalf("期望旧盘 0 待下、新盘 1 待下，实际 old=%d new=%d", wOld.PendingCount(), wNew.PendingCount())
+	}
+
+	detail, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range detail.Disks {
+		if d.DiskUUID == dOld.DiskUUID && d.RuntimeState != model.DiskStateOffline {
+			t.Fatalf("SQLite 中旧盘状态应同步更新为 OFFLINE，实际=%s", d.RuntimeState)
+		}
+	}
+	afterItems, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Status: model.ItemStatusPending, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterItems.Items) != 1 || afterItems.Items[0].AssignedDiskUUID != dNew.DiskUUID {
+		t.Fatalf("待分配条目应直接派给新盘 %s，实际=%+v", dNew.DiskUUID, afterItems.Items)
+	}
+}
+
+func TestReassignSkipsOldWorkerWhenSameMountPointSwappedToNewDisk(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	// 同一个挂载点路径（模拟 /mnt/temdata1 直接拔旧盘插新盘）
+	sharedSlot := filepath.Join(tmpDir, "temdata1")
+	if err := os.MkdirAll(sharedSlot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dOld, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: sharedSlot, Label: "旧盘1", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_same_mount_swap", Name: "同挂载点直接换盘测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_done", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_done", LocalRelPath: "g1/ep_done", ExpectedSize: 1024},
+		{EpisodeID: "ep_rest", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_rest", LocalRelPath: "g1/ep_rest", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_same_mount_swap"
+	runDisks := []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dOld.DiskUUID, Label: dOld.Label, MountPoint: sharedSlot, DataRoot: dOld.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: 1024, WrittenBytes: 1024},
+	}
+	runItems := []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOld.DiskUUID, LocalRelPath: "g1/ep_done", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: "", LocalRelPath: "g1/ep_rest", Status: model.ItemStatusPending, ExpectedBytes: 1024, TaskGroup: "g1"},
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "同挂载点换盘测试",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 2, CompletedItems: 1, ExpectedBytes: 2048, DownloadedBytes: 1024, CreatedAt: now, StartedAt: now,
+	}, runDisks, runItems); err != nil {
+		t.Fatal(err)
+	}
+	pendingPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Status: model.ItemStatusPending, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:             dlMgr,
+		runID:           runID,
+		runName:         "同挂载点换盘测试",
+		totalItems:      2,
+		status:          model.RunStatusPausedWaitDisk,
+		workers:         make(map[string]*DiskWorker),
+		workerOrder:     []string{dOld.DiskUUID},
+		unassignedQueue: pendingPage.Items,
+		runCtx:          runCtx,
+		cancelFunc:      cancel,
+	}
+	wOld := NewDiskWorker(ar, runDisks[0], 0, 2, nil)
+	wOld.AddTaskGroups("g1")
+	ar.workers[dOld.DiskUUID] = wOld
+	ar.workerCount.Store(1)
+	dlMgr.mu.Lock()
+	dlMgr.activeRuns[runID] = ar
+	dlMgr.mu.Unlock()
+	defer func() {
+		_ = dlMgr.PauseRun(context.Background(), runID)
+	}()
+
+	// 模拟用户未移出旧盘，直接在同一个挂载点 /temdata1 拔旧盘换上新空白盘并注册
+	if err := os.Remove(filepath.Join(sharedSlot, disk.IdentityFileName)); err != nil {
+		t.Fatal(err)
+	}
+	dNew, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: sharedSlot, Label: "新盘2", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dNew.DiskUUID == dOld.DiskUUID {
+		t.Fatalf("换上的新盘应生成独立 UUID，实际相同: %s", dNew.DiskUUID)
+	}
+
+	// 用户点击「选盘分配剩余」并勾选新盘 dNew
+	if err := dlMgr.ResumeRunWithDisks(ctx, runID, []string{dNew.DiskUUID}); err != nil {
+		t.Fatalf("ResumeRunWithDisks 失败: %v", err)
+	}
+
+	oldState, _, _, _ := wOld.StateSnapshot()
+	if oldState != model.DiskStateOffline {
+		t.Fatalf("同挂载点已换新盘后，旧 worker 应自动标记 OFFLINE，实际=%s", oldState)
+	}
+	if wOld.PendingCount() != 0 {
+		t.Fatalf("旧 worker 不应再被派入任务，实际 pending=%d", wOld.PendingCount())
+	}
+
+	afterItems, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNew := false
+	for _, it := range afterItems.Items {
+		if it.EpisodeID == "ep_rest" {
+			if it.AssignedDiskUUID != dNew.DiskUUID {
+				t.Fatalf("ep_rest 应直接分给新盘 %s，而不是误派给旧盘 %s", dNew.DiskUUID, it.AssignedDiskUUID)
+			}
+			foundNew = true
+		}
+	}
+	if !foundNew {
+		t.Fatalf("未找到待分配条目 ep_rest")
+	}
+}

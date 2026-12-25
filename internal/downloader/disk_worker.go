@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -843,6 +844,59 @@ func (w *DiskWorker) StateSnapshot() (state, mountPoint, dataRoot, lastErr strin
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.state, w.mountPoint, w.dataRoot, w.lastError
+}
+
+// VerifyMountAndIdentity 校验本盘当前挂载点设备号完整性（CheckMountIntegrity）及根目录 .minio_dl_disk.json 身份匹配，
+// 用于重分配前识别已拔盘或同挂载点已换上新盘的旧 worker，避免误派任务并触发掉盘等待。
+func (w *DiskWorker) VerifyMountAndIdentity() error {
+	w.mu.Lock()
+	mp := w.mountPoint
+	devID := w.expectedDevID
+	diskUUID := w.diskUUID
+	w.mu.Unlock()
+
+	if strings.TrimSpace(mp) == "" {
+		return fmt.Errorf("磁盘挂载点为空")
+	}
+	if err := disk.CheckMountIntegrity(mp, devID); err != nil {
+		return err
+	}
+	id, err := disk.ReadIdentityFile(mp)
+	if err != nil {
+		return fmt.Errorf("读取磁盘身份文件失败: %w", err)
+	}
+	if id != nil && id.DiskUUID != diskUUID {
+		return fmt.Errorf("同挂载点已更换新盘(期望 %s，实际 %s)", diskUUID, id.DiskUUID)
+	}
+	return nil
+}
+
+// MarkOffline 将仍处于 ONLINE 的失效 worker 立即标记为 OFFLINE（同步落库、取消在途上下文并在有待下项时触发改派）。
+func (w *DiskWorker) MarkOffline(reason string) bool {
+	w.mu.Lock()
+	if w.state != model.DiskStateOnline {
+		w.mu.Unlock()
+		return false
+	}
+	w.state = model.DiskStateOffline
+	w.lastError = reason
+	if len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted {
+		w.pendingFailover = true
+		w.pendingFailoverReason = reason
+	}
+	mp := w.mountPoint
+	dr := w.dataRoot
+	cancel := w.onlineCancel
+	w.mu.Unlock()
+
+	if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	w.signalNotify()
+	return true
 }
 
 // SampleTelemetry 计算 4 秒滑动窗口平滑速率并输出强类型 DiskTelemetry。

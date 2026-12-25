@@ -1166,6 +1166,11 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		if st != model.DiskStateOnline {
 			continue
 		}
+		// 重分配前校验挂载设备号完整性与身份文件，识别原盘已卸载或同挂载点已换新盘的旧 worker 并自动置为 OFFLINE
+		if err := w.VerifyMountAndIdentity(); err != nil {
+			w.MarkOffline(fmt.Sprintf("挂载校验失败，检测到原盘已卸载或同挂载点已换新盘: %v", err))
+			continue
+		}
 		sp, err := disk.GetDiskSpace(mp)
 		if err != nil {
 			continue
