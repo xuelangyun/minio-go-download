@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -36,16 +37,80 @@ type Server struct {
 	checkerEng  *checker.Engine
 	hub         *telemetry.Hub
 
-	shutdownMu   sync.RWMutex
-	onShutdown   func(reason string)
-	shuttingDown atomic.Bool
+	shutdownMu         sync.RWMutex
+	onShutdown         func(reason string)
+	onShutdownWithOpts func(req model.SystemShutdownRequest, reason string)
+	onForceAbort       func()
+	shuttingDown       atomic.Bool
+	shutdownMode       string
+	shutdownStartedAt  time.Time
+	shutdownTimeoutSec int
+	shutdownReason     string
 }
 
-// SetShutdownTrigger 注册优雅停机触发回调（供 Web UI 点击「安全退出」时触发主进程有序停机）。
+// SetShutdownTrigger 注册优雅停机触发回调（向后兼容旧签名，默认按普通停机触发）。
 func (s *Server) SetShutdownTrigger(fn func(reason string)) {
 	s.shutdownMu.Lock()
 	s.onShutdown = fn
 	s.shutdownMu.Unlock()
+}
+
+// SetShutdownHandlers 注册支持 Drain 模式与随时强制中止的安全退出回调。
+func (s *Server) SetShutdownHandlers(onStart func(req model.SystemShutdownRequest, reason string), onAbort func()) {
+	s.shutdownMu.Lock()
+	s.onShutdownWithOpts = onStart
+	s.onForceAbort = onAbort
+	s.shutdownMu.Unlock()
+}
+
+// MarkExternalShutdown 在进程收到 SIGINT/SIGTERM 等外部信号时同步退出状态，便于前端 SSE 实时显示收尾进度。
+func (s *Server) MarkExternalShutdown(mode string, timeoutSec int, reason string) {
+	s.shuttingDown.Store(true)
+	s.shutdownMu.Lock()
+	if s.shutdownStartedAt.IsZero() {
+		s.shutdownStartedAt = time.Now()
+	}
+	s.shutdownMode = mode
+	s.shutdownTimeoutSec = timeoutSec
+	s.shutdownReason = reason
+	s.shutdownMu.Unlock()
+}
+
+// ShutdownStatusSnapshot 返回当前安全退出实时状态（未处于退出流程时返回 nil，零额外 SSE 载荷）。
+func (s *Server) ShutdownStatusSnapshot() *model.ShutdownStatus {
+	if !s.shuttingDown.Load() {
+		return nil
+	}
+	s.shutdownMu.RLock()
+	mode := s.shutdownMode
+	startedAt := s.shutdownStartedAt
+	timeoutSec := s.shutdownTimeoutSec
+	reason := s.shutdownReason
+	s.shutdownMu.RUnlock()
+
+	if mode == "" {
+		mode = "drain"
+	}
+	elapsed := 0
+	if !startedAt.IsZero() {
+		elapsed = int(time.Since(startedAt).Seconds())
+		if elapsed < 0 {
+			elapsed = 0
+		}
+	}
+	var inFlight, activeFiles int
+	if s.dlMgr != nil {
+		_, inFlight, activeFiles = s.dlMgr.InFlightSummary()
+	}
+	return &model.ShutdownStatus{
+		Active:        true,
+		Mode:          mode,
+		InFlightItems: inFlight,
+		ActiveFiles:   activeFiles,
+		ElapsedSec:    elapsed,
+		TimeoutSec:    timeoutSec,
+		Reason:        reason,
+	}
 }
 
 // NewServer 构造 HTTP API 服务器实例。

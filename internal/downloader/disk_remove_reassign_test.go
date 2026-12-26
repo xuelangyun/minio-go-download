@@ -1358,3 +1358,138 @@ func TestRebalanceOversubscribedRunningRunTrimsExcessToNewDiskOrUnassigned(t *te
 		t.Fatalf("新盘应承接 1 条 / 100 MiB，实际 wNew=%v", wNew)
 	}
 }
+
+func TestShutdownWithOptionsDrainStopsDispatchAndRespectsAbort(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	slot := filepath.Join(tmpDir, "disk_drain")
+	if err := os.MkdirAll(slot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: slot, Label: "收尾盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_drain_shutdown", Name: "安全退出收尾测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: 1024},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_2", LocalRelPath: "g1/ep_2", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_drain_shutdown"
+	runDisk := model.DownloadRunDisk{
+		RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: slot, DataRoot: dA.DataRoot,
+		PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 2, AssignedBytes: 2048,
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "收尾测试批次",
+		Status: model.RunStatusRunning, TotalItems: 2, ExpectedBytes: 2048, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{runDisk}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/ep_1", Status: model.ItemStatusPending, ExpectedBytes: 1024, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/ep_2", Status: model.ItemStatusPending, ExpectedBytes: 1024, TaskGroup: "g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	itemsPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:           dlMgr,
+		runID:         runID,
+		runName:       "收尾测试批次",
+		totalItems:    2,
+		expectedBytes: 2048,
+		status:        model.RunStatusRunning,
+		workers:       make(map[string]*DiskWorker),
+		workerOrder:   []string{dA.DiskUUID},
+		runCtx:        runCtx,
+		cancelFunc:    cancel,
+	}
+	w := NewDiskWorker(ar, runDisk, 0, 2, itemsPage.Items)
+	// 验证 BeginDrain 后 popNextItemIfOnline 立即拒绝派发任何新条目
+	w.BeginDrain()
+	if _, ok := w.popNextItemIfOnline(); ok {
+		t.Fatalf("进入 Drain 模式后不应再派发任何新 Episode")
+	}
+
+	// 模拟一个正在落盘的在途任务（由 wg 代表其收尾耗时），验证 ShutdownWithOptions 在未收到 Abort 前保持活跃并等待其自然结束
+	w.mu.Lock()
+	w.inFlight[itemsPage.Items[0].ID] = itemsPage.Items[0]
+	w.mu.Unlock()
+	ar.workers[dA.DiskUUID] = w
+	ar.workerOrder = []string{dA.DiskUUID}
+	ar.workerCount.Store(1)
+	dlMgr.mu.Lock()
+	dlMgr.activeRuns[runID] = ar
+	dlMgr.mu.Unlock()
+
+	inFlightDone := make(chan struct{})
+	ar.wg.Add(1)
+	go func() {
+		defer ar.wg.Done()
+		select {
+		case <-inFlightDone:
+		case <-runCtx.Done():
+		}
+		w.mu.Lock()
+		delete(w.inFlight, itemsPage.Items[0].ID)
+		w.mu.Unlock()
+	}()
+
+	runsCnt, inFlightCnt, _ := dlMgr.InFlightSummary()
+	if runsCnt != 1 || inFlightCnt != 1 {
+		t.Fatalf("期望收尾前 InFlightSummary=(1,1)，实际=(%d,%d)", runsCnt, inFlightCnt)
+	}
+
+	shutDone := make(chan struct{})
+	go func() {
+		dlMgr.ShutdownWithOptions(ShutdownOptions{
+			DrainInFlight: true,
+			DrainTimeout:  5 * time.Second,
+		})
+		close(shutDone)
+	}()
+
+	// 收尾期间批次仍保留在 activeRuns 中以供 SSE 推送，同时禁止新启动/恢复批次
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-shutDone:
+		t.Fatalf("在途任务尚未结束前 ShutdownWithOptions(DrainInFlight=true) 不应提前返回")
+	default:
+	}
+	if err := dlMgr.ResumeRun(ctx, runID); err == nil {
+		t.Fatalf("进入安全退出流程后应禁止恢复批次")
+	}
+
+	// 模拟在途任务自然落盘结束，ShutdownWithOptions 应立即完成并将批次持久化为 PAUSED
+	close(inFlightDone)
+	select {
+	case <-shutDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("在途任务结束后 ShutdownWithOptions 未在 2s 内退出")
+	}
+
+	detail, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Run.Status != model.RunStatusPaused {
+		t.Fatalf("安全退出收尾后未完结批次应持久化为 PAUSED，实际=%s", detail.Run.Status)
+	}
+}

@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Badge, Button, Layout, Menu, Modal, Select, Space, Spin, Tag, message } from 'antd';
+import { Alert, Badge, Button, Layout, Menu, Modal, Radio, Select, Space, Spin, Tag, message } from 'antd';
 import {
   CloudDownloadOutlined,
   ConsoleSqlOutlined,
@@ -72,6 +72,56 @@ const HeaderThroughputTag: React.FC = React.memo(() => {
   );
 });
 
+/** 安全退出收尾期间的独立实时进度横幅：仅在 stopping 时订阅 SSE shutdown 字段，零影响正常下载性能 */
+const ShutdownProgressBanner: React.FC<{
+  fallbackMode: 'drain' | 'immediate';
+  aborting: boolean;
+  onForceAbort: () => void;
+}> = React.memo(({ fallbackMode, aborting, onForceAbort }) => {
+  const shut = useTelemetryStore((s) => s.shutdown);
+  const mode = shut?.mode || fallbackMode;
+  const isDrain = mode !== 'immediate';
+  const inFlight = shut?.in_flight_items ?? 0;
+  const activeFiles = shut?.active_files ?? 0;
+  const elapsed = shut?.elapsed_sec ?? 0;
+  const timeout = shut?.timeout_sec ?? 180;
+
+  if (isDrain) {
+    return (
+      <Alert
+        type="warning"
+        showIcon
+        style={{ marginBottom: 12 }}
+        message={
+          <span className="tabular-nums">
+            正在等待在途下载落盘后安全退出（已等待 {elapsed}s{timeout > 0 ? ` / 上限 ${timeout}s` : ''}）
+          </span>
+        }
+        description={
+          inFlight > 0 || activeFiles > 0
+            ? `已停止派发新任务，当前剩余 ${inFlight} 条在途 Episode（${activeFiles} 路文件）正在落盘，完成后将自动导出清单、刷新 SQLite 并退出，请勿强制杀进程或拔盘。`
+            : '在途下载已收拢，正在导出随盘清单、刷新 SQLite WAL 并关闭服务进程，请稍候...'
+        }
+        action={
+          <Button size="small" danger loading={aborting} onClick={onForceAbort}>
+            不再等待，立即中止
+          </Button>
+        }
+      />
+    );
+  }
+
+  return (
+    <Alert
+      type="warning"
+      showIcon
+      style={{ marginBottom: 12 }}
+      message="正在中止在途下载并安全退出服务，请勿强制杀进程或拔出磁盘"
+      description="系统正在终止剩余在途传输、清理 .staging 暂存残片并刷新 SQLite WAL，完成后将自动提示。"
+    />
+  );
+});
+
 /** 顶层应用骨架：维护单一 500ms SSE 连接（后台自动暂停、前台看门狗自愈与指数退避重连）与五大核心业务页面导航 */
 export const App: React.FC = () => {
   const activePage = useAppStore((s) => s.activePage);
@@ -82,8 +132,13 @@ export const App: React.FC = () => {
   const connected = useTelemetryStore((s) => s.connected);
   const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
   const hasActiveCheck = useTelemetryStore((s) => Boolean(s.activeCheck));
+  const serverShuttingDown = useTelemetryStore((s) => Boolean(s.shutdown?.active));
 
   const [shutdownPhase, setShutdownPhase] = React.useState<'idle' | 'stopping' | 'exited'>('idle');
+  const [exitModalOpen, setExitModalOpen] = React.useState(false);
+  const [exitMode, setExitMode] = React.useState<'drain' | 'immediate'>('drain');
+  const [exitSubmitting, setExitSubmitting] = React.useState(false);
+  const [abortingExit, setAbortingExit] = React.useState(false);
   const shutdownPhaseRef = React.useRef<'idle' | 'stopping' | 'exited'>('idle');
   const esRef = React.useRef<EventSource | null>(null);
   const retryTimerRef = React.useRef<number | null>(null);
@@ -91,6 +146,14 @@ export const App: React.FC = () => {
   React.useEffect(() => {
     shutdownPhaseRef.current = shutdownPhase;
   }, [shutdownPhase]);
+
+  // 若其他标签页或系统信号触发了服务端安全退出，当前页自动切入收尾提示态
+  React.useEffect(() => {
+    if (serverShuttingDown && shutdownPhase === 'idle') {
+      shutdownPhaseRef.current = 'stopping';
+      setShutdownPhase('stopping');
+    }
+  }, [serverShuttingDown, shutdownPhase]);
 
   // 单一全局 SSE 通道：后台标签页自动暂停防止事件堆积与休眠卡死，切回前台秒级重建，前台 10s 无帧看门狗自愈
   React.useEffect(() => {
@@ -238,7 +301,7 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // 安全退出触发后轮询探活，确认后端进程已彻底关闭并更新页面提示
+  // 安全退出触发后轮询探活，确认后端进程已彻底关闭并更新页面提示；同时保持 SSE 在线以显示在途收尾进度
   React.useEffect(() => {
     if (shutdownPhase !== 'stopping') return;
     let cancelled = false;
@@ -246,17 +309,23 @@ export const App: React.FC = () => {
       try {
         const resp = await fetch('/api/v1/settings', { cache: 'no-store' });
         if (!resp.ok && !cancelled) {
+          esRef.current?.close();
+          esRef.current = null;
+          useTelemetryStore.getState().setConnected(false);
           setShutdownPhase('exited');
         }
       } catch {
         if (!cancelled) {
+          esRef.current?.close();
+          esRef.current = null;
+          useTelemetryStore.getState().setConnected(false);
           setShutdownPhase('exited');
         }
       }
     };
     const timer = window.setInterval(() => {
       void checkStopped();
-    }, 600);
+    }, 800);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -265,49 +334,50 @@ export const App: React.FC = () => {
 
   const handleSafeExitClick = () => {
     if (shutdownPhase !== 'idle') return;
-    const statusHints: string[] = [];
-    if (activeRunsCount > 0) {
-      statusHints.push(`当前有 ${activeRunsCount} 个正在运行的下载批次`);
-    }
-    if (hasActiveCheck) {
-      statusHints.push('当前有正在运行的 PG 核查任务');
-    }
-
-    Modal.confirm({
-      title: '确认安全退出服务？',
-      okText: '确认安全退出',
-      cancelText: '取消',
-      okButtonProps: { danger: true },
-      content: (
-        <Space direction="vertical" size={6} style={{ marginTop: 6 }}>
-          {statusHints.length > 0 ? (
-            <Alert type="warning" showIcon message={statusHints.join('，')} />
-          ) : null}
-          <div>执行安全退出将按顺序完成以下保护动作：</div>
-          <div>1. 暂停所有在途下载并清理 .staging 暂存残片，已完成的 Episode 完整保留；</div>
-          <div>2. 优雅停止 PG 核查任务并刷新统计到 SQLite；</div>
-          <div>3. 执行 SQLite WAL 刷盘并安全关闭服务进程（重启后可一键无缝续传）。</div>
-        </Space>
-      ),
-      onOk: async () => {
-        try {
-          const res = await requestSafeShutdown();
-          shutdownPhaseRef.current = 'stopping';
-          setShutdownPhase('stopping');
-          if (retryTimerRef.current !== null) {
-            window.clearTimeout(retryTimerRef.current);
-            retryTimerRef.current = null;
-          }
-          esRef.current?.close();
-          esRef.current = null;
-          useTelemetryStore.getState().setConnected(false);
-          message.info(res.message || '已触发服务安全退出');
-        } catch (err) {
-          message.error(err instanceof Error ? err.message : '触发安全退出失败');
-        }
-      },
-    });
+    setExitMode('drain');
+    setExitModalOpen(true);
   };
+
+  const handleConfirmSafeExit = async () => {
+    setExitSubmitting(true);
+    try {
+      const res = await requestSafeShutdown({
+        drain_in_flight: exitMode === 'drain',
+        drain_timeout_sec: 180,
+      });
+      setExitModalOpen(false);
+      shutdownPhaseRef.current = 'stopping';
+      setShutdownPhase('stopping');
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      // Drain 模式下保持 SSE 连接，实时观察剩余在途条数清零；立即模式也可由探活自动感知退出
+      if (!res.drain_in_flight) {
+        esRef.current?.close();
+        esRef.current = null;
+        useTelemetryStore.getState().setConnected(false);
+      }
+      message.info(res.message || '已触发服务安全退出');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '触发安全退出失败');
+    } finally {
+      setExitSubmitting(false);
+    }
+  };
+
+  const handleForceAbortShutdown = React.useCallback(async () => {
+    setAbortingExit(true);
+    try {
+      const res = await requestSafeShutdown({ force_abort_now: true });
+      setExitMode('immediate');
+      message.warning(res.message || '已转为立即中止退出');
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '发送立即中止指令失败');
+    } finally {
+      setAbortingExit(false);
+    }
+  }, []);
 
   const menuItems: MenuProps['items'] = [
     {
@@ -421,12 +491,10 @@ export const App: React.FC = () => {
 
         <Content id="main-content" tabIndex={-1} className="app-content-main">
           {shutdownPhase === 'stopping' ? (
-            <Alert
-              type="warning"
-              showIcon
-              style={{ marginBottom: 12 }}
-              message="正在安全退出服务，请勿强制杀进程或拔出磁盘"
-              description="系统正在暂停在途下载、清理 .staging 暂存残片并刷新 SQLite WAL，完成后将自动提示。"
+            <ShutdownProgressBanner
+              fallbackMode={exitMode}
+              aborting={abortingExit}
+              onForceAbort={() => void handleForceAbortShutdown()}
             />
           ) : null}
           {shutdownPhase === 'exited' ? (
@@ -454,6 +522,58 @@ export const App: React.FC = () => {
           </React.Suspense>
         </Content>
       </Layout>
+
+      <Modal
+        title="确认安全退出服务？"
+        open={exitModalOpen}
+        onCancel={() => !exitSubmitting && setExitModalOpen(false)}
+        okText={exitMode === 'drain' ? '等待在途下完并退出' : '立即中止并退出'}
+        cancelText="取消"
+        okButtonProps={{ danger: exitMode === 'immediate', loading: exitSubmitting }}
+        onOk={() => void handleConfirmSafeExit()}
+        width={540}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 6 }}>
+          {activeRunsCount > 0 || hasActiveCheck ? (
+            <Alert
+              type="warning"
+              showIcon
+              message={[
+                activeRunsCount > 0 ? `当前有 ${activeRunsCount} 个正在运行的下载批次` : '',
+                hasActiveCheck ? '当前有正在运行的 PG 核查任务' : '',
+              ]
+                .filter(Boolean)
+                .join('，')}
+            />
+          ) : null}
+
+          <Radio.Group
+            value={exitMode}
+            onChange={(e) => setExitMode(e.target.value as 'drain' | 'immediate')}
+            style={{ width: '100%' }}
+          >
+            <Space direction="vertical" size={10} style={{ width: '100%' }}>
+              <Radio value="drain" style={{ alignItems: 'flex-start' }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>等待正在下载的条目落盘后退出（推荐，不浪费已下载流量）</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                    立即停止派发新任务，等待当前在途 Episode 写完提交并导出随盘清单后再关机（最长等待 180 秒；收尾期间随时可点「立即中止」）。
+                  </div>
+                </div>
+              </Radio>
+              <Radio value="immediate" style={{ alignItems: 'flex-start' }}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>立即中止在途下载并快速退出</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                    立刻中断当前在途传输并清理 .staging 残片，未完成条目下次重启后重新拉取（已完成的 Episode 完整保留）。
+                  </div>
+                </div>
+              </Radio>
+            </Space>
+          </Radio.Group>
+        </Space>
+      </Modal>
     </Layout>
   );
 };

@@ -313,3 +313,108 @@ func TestGetDownloadRunDetailProbesDiskPresenceAfterSameMountSwap(t *testing.T) 
 		}
 	}
 }
+
+func TestSystemShutdownDrainAndForceAbortHTTP(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "api_shutdown_drain.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	baseCfg := config.DefaultConfig()
+	baseCfg.Server.DataDir = tmpDir
+	baseCfg.MinIO.Endpoint = "127.0.0.1:1"
+	rtCfg, err := config.NewRuntimeManager(ctx, baseCfg, store)
+	if err != nil {
+		t.Fatalf("初始化运行时配置失败: %v", err)
+	}
+	cur := rtCfg.Get()
+	pgCli := pg.NewClient(cur.PG)
+	defer pgCli.Close()
+	minioCli := minioext.NewClient(cur.MinIO)
+	querySvc := query.NewService(pgCli, minioCli, store)
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	dlMgr := downloader.NewManager(store, manifestSvc, diskMgr, minioCli, rtCfg)
+	checkerEng := checker.NewEngine(pgCli, minioCli, store)
+	hub := telemetry.NewHub(&testSampler{dlMgr: dlMgr, checkerEng: checkerEng})
+
+	srv := NewServer(rtCfg, store, pgCli, minioCli, querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub)
+	startCh := make(chan model.SystemShutdownRequest, 1)
+	abortCh := make(chan struct{}, 1)
+	srv.SetShutdownHandlers(
+		func(req model.SystemShutdownRequest, _ string) {
+			startCh <- req
+		},
+		func() {
+			abortCh <- struct{}{}
+		},
+	)
+	router, err := srv.NewRouter()
+	if err != nil {
+		t.Fatalf("构建路由失败: %v", err)
+	}
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	// 1. 首次触发默认 Drain 模式安全退出
+	drainTrue := true
+	body1, _ := json.Marshal(model.SystemShutdownRequest{DrainInFlight: &drainTrue, DrainTimeoutSec: 90})
+	resp1, err := http.Post(ts.URL+"/api/v1/system/shutdown", "application/json", bytes.NewReader(body1))
+	if err != nil {
+		t.Fatalf("触发 Drain 安全退出失败: %v", err)
+	}
+	var out1 model.ApiResponse[model.SystemShutdownResult]
+	if err := json.NewDecoder(resp1.Body).Decode(&out1); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || out1.Code != 0 || !out1.Data.Accepted || !out1.Data.DrainInFlight || out1.Data.AlreadyShuttingDown {
+		t.Fatalf("首次 Drain 退出返回异常: status=%d body=%+v", resp1.StatusCode, out1)
+	}
+
+	select {
+	case req := <-startCh:
+		if req.DrainInFlight == nil || !*req.DrainInFlight || req.DrainTimeoutSec != 90 {
+			t.Fatalf("安全退出回调参数不符: %+v", req)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("安全退出回调未在 1s 内触发")
+	}
+
+	// 验证快照已进入 drain 状态
+	snap1 := srv.ShutdownStatusSnapshot()
+	if snap1 == nil || !snap1.Active || snap1.Mode != "drain" || snap1.TimeoutSec != 90 {
+		t.Fatalf("期望 ShutdownStatusSnapshot 为 drain(90s)，实际=%+v", snap1)
+	}
+
+	// 2. 收尾期间请求 force_abort_now=true 立即中止
+	body2, _ := json.Marshal(model.SystemShutdownRequest{ForceAbortNow: true})
+	resp2, err := http.Post(ts.URL+"/api/v1/system/shutdown", "application/json", bytes.NewReader(body2))
+	if err != nil {
+		t.Fatalf("触发立即中止失败: %v", err)
+	}
+	var out2 model.ApiResponse[model.SystemShutdownResult]
+	if err := json.NewDecoder(resp2.Body).Decode(&out2); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || out2.Code != 0 || !out2.Data.AlreadyShuttingDown || !out2.Data.ForceAborted || out2.Data.DrainInFlight {
+		t.Fatalf("立即中止返回异常: status=%d body=%+v", resp2.StatusCode, out2)
+	}
+
+	select {
+	case <-abortCh:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("强制中止回调未在 1s 内触发")
+	}
+
+	snap2 := srv.ShutdownStatusSnapshot()
+	if snap2 == nil || snap2.Mode != "immediate" {
+		t.Fatalf("强制中止后期望快照切换为 immediate，实际=%+v", snap2)
+	}
+}

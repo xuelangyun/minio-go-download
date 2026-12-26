@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { CheckJobSummary } from '../types/checker';
-import type { ActiveRunTelemetry, DiskTelemetry, TelemetryFrame } from '../types/telemetry';
+import type { ActiveRunTelemetry, DiskTelemetry, ShutdownStatus, TelemetryFrame } from '../types/telemetry';
 
 /** SSE 实时遥测状态（按盘细粒度索引减少重渲染） */
 export interface TelemetryState {
@@ -16,6 +16,8 @@ export interface TelemetryState {
   diskByKey: Record<string, DiskTelemetry>;
   /** 当前活跃 PG 核查任务 */
   activeCheck: CheckJobSummary | null;
+  /** 服务端安全退出实时收尾状态（正常运行时为 null） */
+  shutdown: ShutdownStatus | null;
   /** 设置连接状态 */
   setConnected: (connected: boolean) => void;
   /** 推入一帧 500ms SSE 遥测数据 */
@@ -29,6 +31,7 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
   runById: {},
   diskByKey: {},
   activeCheck: null,
+  shutdown: null,
 
   setConnected: (connected) => set({ connected }),
 
@@ -51,6 +54,7 @@ export const useTelemetryStore = create<TelemetryState>((set) => ({
         runById,
         diskByKey,
         activeCheck: frame.active_check ?? null,
+        shutdown: frame.shutdown ?? null,
       };
     }),
 }));

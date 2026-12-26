@@ -18,13 +18,27 @@ type PageResult[T any] struct {
 // EmptyResult 无数据载荷时的空响应结构体。
 type EmptyResult struct{}
 
+// SystemShutdownRequest 安全退出请求参数（空请求体向后兼容，默认等待在途 Episode 落盘后再退出）。
+type SystemShutdownRequest struct {
+	// DrainInFlight 为 true（默认）时停止派发新任务，等待正在下载的在途 Episode 落盘提交后再退出；
+	// 为 false 时立即中止在途写入并清理 .staging 后退出。
+	DrainInFlight *bool `json:"drain_in_flight,omitempty"`
+	// ForceAbortNow 为 true 时，在已处于安全退出收尾阶段时强制立刻中止剩余在途写入并退出。
+	ForceAbortNow bool `json:"force_abort_now,omitempty"`
+	// DrainTimeoutSec 最长等待在途收尾秒数（<=0 默认 180 秒；超时后自动转为强制中止防无限卡死）。
+	DrainTimeoutSec int `json:"drain_timeout_sec,omitempty"`
+}
+
 // SystemShutdownResult 安全退出请求响应结构。
 type SystemShutdownResult struct {
-	Accepted            bool   `json:"accepted"`              // 是否已受理安全退出请求
-	AlreadyShuttingDown bool   `json:"already_shutting_down"` // 是否已在优雅停机流程中
-	ActiveRunsCount     int    `json:"active_runs_count"`     // 触发时活跃下载批次数
-	HasActiveCheck      bool   `json:"has_active_check"`      // 触发时是否存在运行中的核查任务
-	Message             string `json:"message"`               // 中文状态说明
+	Accepted            bool   `json:"accepted"`                // 是否已受理安全退出请求
+	AlreadyShuttingDown bool   `json:"already_shutting_down"`   // 是否已在优雅停机流程中
+	DrainInFlight       bool   `json:"drain_in_flight"`         // 当前退出模式是否为等待在途落盘
+	ForceAborted        bool   `json:"force_aborted,omitempty"` // 本次请求是否已触发从等待切换为立即中止
+	ActiveRunsCount     int    `json:"active_runs_count"`       // 触发时活跃下载批次数
+	InFlightItems       int    `json:"in_flight_items"`         // 触发时正在下载的在途 Episode 条数
+	HasActiveCheck      bool   `json:"has_active_check"`        // 触发时是否存在运行中的核查任务
+	Message             string `json:"message"`                 // 中文状态说明
 }
 
 // OkResponse 构造成功的统一 API 响应。

@@ -3,6 +3,7 @@ package downloader
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -28,8 +29,16 @@ type Manager struct {
 	minioClient *minioext.Client
 	runtimeCfg  *config.RuntimeManager
 
-	mu         sync.RWMutex
-	activeRuns map[string]*activeRun
+	mu           sync.RWMutex
+	activeRuns   map[string]*activeRun
+	shuttingDown atomic.Bool
+}
+
+// ShutdownOptions 控制下载管理器安全退出行为（支持等在途下完再退出、最长等待超时与随时强制中止）。
+type ShutdownOptions struct {
+	DrainInFlight bool            // true: 停止派发新任务并等待在途 Episode 落盘；false: 立即中止
+	DrainTimeout  time.Duration   // Drain 最长等待时长（<=0 默认 180 秒）
+	AbortCh       <-chan struct{} // 关闭该通道时立即从 Drain 转为强制中止
 }
 
 // NewManager 创建下载批次管理器。
@@ -118,6 +127,9 @@ func (m *Manager) PlanDownload(ctx context.Context, req model.PlanDownloadReques
 
 // CreateAndStartRun 基于指定 manifest_id 创建新的独立下载执行批次并立即异步启动（按组规划 + SQL 内部直灌）。
 func (m *Manager) CreateAndStartRun(ctx context.Context, req model.CreateDownloadRunRequest) (model.DownloadRunSummary, error) {
+	if m.shuttingDown.Load() {
+		return model.DownloadRunSummary{}, fmt.Errorf("服务正在执行安全退出，已禁止启动新下载批次")
+	}
 	groupStats, err := m.manifestSvc.GetGroupPlanStats(ctx, req.ManifestID)
 	if err != nil {
 		return model.DownloadRunSummary{}, err
@@ -238,6 +250,9 @@ func (m *Manager) ResumeRunWithDisks(ctx context.Context, runID string, diskUUID
 //     req.DiskUUIDs 非 nil 时严格仅处理所选盘（绝不误拉其他并发批次正在使用的盘）；
 //   - 当批次处于已暂停/重启恢复态时，先仅按原绑定盘启动；若显式传入了 req.DiskUUIDs 或 req.RebalanceOversubscribed，再立即追加所选盘/整理超配并重分配。
 func (m *Manager) ResumeRunWithOptions(ctx context.Context, runID string, req model.ResumeRunRequest) error {
+	if m.shuttingDown.Load() {
+		return fmt.Errorf("服务正在执行安全退出，已禁止恢复或变更下载批次")
+	}
 	m.mu.RLock()
 	_, running := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -656,19 +671,130 @@ func (m *Manager) ActiveRunsTelemetry() []model.ActiveRunTelemetry {
 	return out
 }
 
-// Shutdown 在服务收到 SIGINT/SIGTERM 时优雅暂停所有运行中的下载批次并刷新 SQLite 统计。
-func (m *Manager) Shutdown() {
-	m.mu.Lock()
+// InFlightSummary 返回当前全部活跃下载批次的批次数、正在传输中的在途 Episode 条数与活跃写入文件路数。
+func (m *Manager) InFlightSummary() (activeRuns int, inFlightItems int, activeFiles int) {
+	m.mu.RLock()
 	runs := make([]*activeRun, 0, len(m.activeRuns))
-	for id, r := range m.activeRuns {
+	for _, r := range m.activeRuns {
 		runs = append(runs, r)
-		delete(m.activeRuns, id)
+	}
+	m.mu.RUnlock()
+
+	activeRuns = len(runs)
+	for _, r := range runs {
+		r.mu.Lock()
+		workers := make([]*DiskWorker, 0, len(r.workers))
+		for _, w := range r.workers {
+			if w != nil {
+				workers = append(workers, w)
+			}
+		}
+		r.mu.Unlock()
+		for _, w := range workers {
+			inFlightItems += w.InFlightCount()
+			activeFiles += int(w.activeFiles.Load())
+		}
+	}
+	return activeRuns, inFlightItems, activeFiles
+}
+
+// Shutdown 立即暂停所有运行中的下载批次并刷新 SQLite 统计（向后兼容接口）。
+func (m *Manager) Shutdown() {
+	m.ShutdownWithOptions(ShutdownOptions{DrainInFlight: false})
+}
+
+// ShutdownWithOptions 有序关闭全部运行中的下载批次：
+//   - DrainInFlight=true 时保持 activeRuns 可见以便 SSE 持续推送收尾进度，先停派新任务并等待在途 Episode 落盘提交；
+//   - 若达到 DrainTimeout 或 AbortCh 被关闭，自动降级为立即取消剩余在途传输并清理 .staging；
+//   - 全部收拢后导出增量随盘清单，并将未自然完结的批次统一持久化为 PAUSED。
+func (m *Manager) ShutdownWithOptions(opts ShutdownOptions) {
+	m.shuttingDown.Store(true)
+
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for _, r := range m.activeRuns {
+		runs = append(runs, r)
+	}
+	m.mu.RUnlock()
+
+	if len(runs) == 0 {
+		return
+	}
+
+	// 先将所有 worker 切入 Drain，阻止任何新 Episode 派发与预列举
+	for _, r := range runs {
+		r.beginDrain()
+	}
+
+	allDone := make(chan struct{})
+	go func() {
+		for _, r := range runs {
+			r.wg.Wait()
+		}
+		close(allDone)
+	}()
+
+	forcedAbort := false
+	if !opts.DrainInFlight {
+		forcedAbort = true
+		for _, r := range runs {
+			if r.cancelFunc != nil {
+				r.cancelFunc()
+			}
+		}
+		<-allDone
+	} else {
+		timeout := opts.DrainTimeout
+		if timeout <= 0 {
+			timeout = 180 * time.Second
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
+		select {
+		case <-allDone:
+			log.Printf("安全退出收尾完成：所有在途 Episode 已落盘提交。")
+		case <-opts.AbortCh:
+			forcedAbort = true
+			log.Printf("安全退出收尾被人工/信号中断，立即取消剩余在途传输并清理 .staging...")
+			for _, r := range runs {
+				if r.cancelFunc != nil {
+					r.cancelFunc()
+				}
+			}
+			<-allDone
+		case <-timer.C:
+			forcedAbort = true
+			log.Printf("安全退出等待在途落盘超过 %v，自动转为强制中止并清理 .staging...", timeout)
+			for _, r := range runs {
+				if r.cancelFunc != nil {
+					r.cancelFunc()
+				}
+			}
+			<-allDone
+		}
+	}
+
+	// 所有协程已彻底收拢：从活跃表摘除、导出增量随盘清单、并刷新未完结批次状态至 SQLite
+	m.mu.Lock()
+	for _, r := range runs {
+		delete(m.activeRuns, r.runID)
 	}
 	m.mu.Unlock()
 
+	pauseReason := "服务安全退出已等待在途落盘后暂停，重启后可无缝恢复"
+	if forcedAbort {
+		pauseReason = "服务优雅停机已暂停，重启后可恢复"
+	}
 	for _, r := range runs {
-		r.stopWorkers()
-		_ = m.store.SyncDownloadRunStats(context.Background(), r.runID, model.RunStatusPaused, "服务优雅停机已暂停，重启后可恢复", false)
+		r.exportAllDiskCSVs(context.Background())
+		r.mu.Lock()
+		curStatus := r.status
+		r.mu.Unlock()
+		if curStatus == model.RunStatusCompleted || curStatus == model.RunStatusPartialFailed || curStatus == model.RunStatusCancelled {
+			continue
+		}
+		_ = m.store.SyncDownloadRunStats(context.Background(), r.runID, model.RunStatusPaused, pauseReason, false)
 	}
 }
 
@@ -1192,6 +1318,20 @@ func (ar *activeRun) startAllWorkers() {
 
 	for _, w := range workers {
 		ar.startWorker(w)
+	}
+}
+
+func (ar *activeRun) beginDrain() {
+	ar.mu.Lock()
+	workers := make([]*DiskWorker, 0, len(ar.workerOrder))
+	for _, du := range ar.workerOrder {
+		if w, ok := ar.workers[du]; ok && w != nil {
+			workers = append(workers, w)
+		}
+	}
+	ar.mu.Unlock()
+	for _, w := range workers {
+		w.BeginDrain()
 	}
 }
 

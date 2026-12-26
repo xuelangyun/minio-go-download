@@ -85,6 +85,24 @@ export interface ActiveRunTelemetry {
   disks: DiskTelemetry[];
 }
 
+/** 服务端安全退出实时收尾状态 */
+export interface ShutdownStatus {
+  /** 是否正在执行安全退出 */
+  active: boolean;
+  /** 退出模式：drain（等在途落盘）或 immediate（立即中止） */
+  mode: 'drain' | 'immediate' | string;
+  /** 剩余正在下载的在途 Episode 条数 */
+  in_flight_items: number;
+  /** 剩余活跃写入文件路数 */
+  active_files: number;
+  /** 已进入安全退出流程秒数 */
+  elapsed_sec: number;
+  /** Drain 最长等待秒数（0 表示立即中止模式） */
+  timeout_sec: number;
+  /** 退出触发来源 */
+  reason: string;
+}
+
 /** 500ms SSE 实时遥测顶层帧 */
 export interface TelemetryFrame {
   /** 服务器毫秒时间戳 */
@@ -93,4 +111,6 @@ export interface TelemetryFrame {
   active_runs: ActiveRunTelemetry[];
   /** 当前活跃 PG 核查任务 */
   active_check: CheckJobSummary | null;
+  /** 服务端安全退出实时进度（正常运行时为空） */
+  shutdown?: ShutdownStatus | null;
 }

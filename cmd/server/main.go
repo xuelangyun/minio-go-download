@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,17 +28,23 @@ import (
 	"minio-downloader/internal/telemetry"
 )
 
-// telemetrySampler 聚合下载批次与 PG 核查引擎状态，为 SSE Hub 生成 500ms 遥测帧。
+// telemetrySampler 聚合下载批次、PG 核查引擎与安全退出进度，为 SSE Hub 生成 500ms 遥测帧。
 type telemetrySampler struct {
-	dlMgr      *downloader.Manager
-	checkerEng *checker.Engine
+	dlMgr            *downloader.Manager
+	checkerEng       *checker.Engine
+	shutdownStatusFn func() *model.ShutdownStatus
 }
 
 func (t *telemetrySampler) SampleFrame() model.TelemetryFrame {
+	var shut *model.ShutdownStatus
+	if t.shutdownStatusFn != nil {
+		shut = t.shutdownStatusFn()
+	}
 	return model.TelemetryFrame{
 		TimestampMs: time.Now().UnixMilli(),
 		ActiveRuns:  t.dlMgr.ActiveRunsTelemetry(),
 		ActiveCheck: t.checkerEng.ActiveJobSnapshot(),
+		Shutdown:    shut,
 	}
 }
 
@@ -90,23 +97,53 @@ func main() {
 	dlMgr := downloader.NewManager(store, manifestSvc, diskMgr, minioClient, runtimeCfg)
 	checkerEng := checker.NewEngine(pgClient, minioClient, store)
 
-	hub := telemetry.NewHub(&telemetrySampler{
+	sampler := &telemetrySampler{
 		dlMgr:      dlMgr,
 		checkerEng: checkerEng,
-	})
+	}
+	hub := telemetry.NewHub(sampler)
 	go hub.Run(rootCtx)
 
 	apiServer := api.NewServer(
 		runtimeCfg, store, pgClient, minioClient,
 		querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub,
 	)
-	webShutdownCh := make(chan string, 1)
-	apiServer.SetShutdownTrigger(func(reason string) {
-		select {
-		case webShutdownCh <- reason:
-		default:
-		}
-	})
+	sampler.shutdownStatusFn = apiServer.ShutdownStatusSnapshot
+
+	type shutdownRequestSignal struct {
+		drainInFlight bool
+		timeout       time.Duration
+		reason        string
+	}
+	webShutdownCh := make(chan shutdownRequestSignal, 1)
+	abortCh := make(chan struct{})
+	var abortOnce sync.Once
+	triggerForceAbort := func() {
+		abortOnce.Do(func() {
+			close(abortCh)
+		})
+	}
+	apiServer.SetShutdownHandlers(
+		func(req model.SystemShutdownRequest, reason string) {
+			drain := true
+			if req.DrainInFlight != nil {
+				drain = *req.DrainInFlight
+			}
+			timeout := time.Duration(req.DrainTimeoutSec) * time.Second
+			if drain && timeout <= 0 {
+				timeout = 180 * time.Second
+			}
+			select {
+			case webShutdownCh <- shutdownRequestSignal{
+				drainInFlight: drain,
+				timeout:       timeout,
+				reason:        reason,
+			}:
+			default:
+			}
+		},
+		triggerForceAbort,
+	)
 	router, err := apiServer.NewRouter()
 	if err != nil {
 		log.Fatalf("初始化 HTTP 路由失败: %v", err)
@@ -122,8 +159,8 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	// 监听 SIGINT / SIGTERM 与 Web UI 安全退出请求
-	sigCh := make(chan os.Signal, 1)
+	// 监听 SIGINT / SIGTERM 与 Web UI 安全退出请求（缓冲区为 2，确保二次信号可立刻强退）
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
@@ -134,18 +171,48 @@ func main() {
 		}
 	}()
 
+	var drainInFlight bool
+	var drainTimeout time.Duration
 	select {
 	case sig := <-sigCh:
-		log.Printf("收到系统信号 %v，开始优雅停机...", sig)
-	case reason := <-webShutdownCh:
-		log.Printf("收到安全退出指令 (%s)，开始优雅停机...", reason)
+		// 系统信号（如 Ctrl+C / systemd stop）：默认给 15s 短收尾窗口，再次收到信号立即强退
+		drainInFlight = true
+		drainTimeout = 15 * time.Second
+		apiServer.MarkExternalShutdown("drain", 15, fmt.Sprintf("收到系统信号 %v", sig))
+		log.Printf("收到系统信号 %v，开始等待在途下载收尾（最长 15s，再次发送信号可立即中止）...", sig)
+	case req := <-webShutdownCh:
+		drainInFlight = req.drainInFlight
+		drainTimeout = req.timeout
+		if drainInFlight {
+			log.Printf("收到安全退出指令 (%s)，开始等待在途下载落盘（最长 %v）...", req.reason, drainTimeout)
+		} else {
+			log.Printf("收到立即安全退出指令 (%s)，开始中止在途传输并停机...", req.reason)
+		}
 	}
-	rootCancel()
 
-	// 先暂停在途下载与核查，确保 .staging 清理完毕且当前批次状态刷新到 SQLite
-	dlMgr.Shutdown()
+	// 收尾等待期间监听二次系统信号，随时允许立刻中止退出
+	drainDone := make(chan struct{})
+	go func() {
+		select {
+		case sig2 := <-sigCh:
+			log.Printf("安全退出收尾期间收到系统信号 %v，立即转为强制中止...", sig2)
+			apiServer.MarkExternalShutdown("immediate", 0, fmt.Sprintf("收到信号 %v 强制中止", sig2))
+			triggerForceAbort()
+		case <-drainDone:
+		}
+	}()
+
+	// 收尾期间保持 HTTP 与 SSE 在线，让前端实时看到剩余在途条数并可随时点击「立即中止退出」
 	checkerEng.StopAll()
+	dlMgr.ShutdownWithOptions(downloader.ShutdownOptions{
+		DrainInFlight: drainInFlight,
+		DrainTimeout:  drainTimeout,
+		AbortCh:       abortCh,
+	})
+	close(drainDone)
 
+	// 所有在途下载与 SQLite 统计均已落盘后，再停止 SSE Hub 与 HTTP 服务
+	rootCancel()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {

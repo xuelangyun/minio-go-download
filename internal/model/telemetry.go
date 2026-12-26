@@ -46,9 +46,21 @@ type ActiveRunTelemetry struct {
 	Disks             []DiskTelemetry `json:"disks"`               // 各盘遥测数组
 }
 
+// ShutdownStatus 服务端安全退出实时进度（正常运行时为 nil，触发停机后通过 500ms SSE 推送至前端）。
+type ShutdownStatus struct {
+	Active        bool   `json:"active"`          // 是否正在执行安全退出流程
+	Mode          string `json:"mode"`            // drain（等待在途落盘）或 immediate（立即中止）
+	InFlightItems int    `json:"in_flight_items"` // 剩余正在下载的在途 Episode 条数
+	ActiveFiles   int    `json:"active_files"`    // 剩余活跃写入文件路数
+	ElapsedSec    int    `json:"elapsed_sec"`     // 已进入安全退出流程的秒数
+	TimeoutSec    int    `json:"timeout_sec"`     // Drain 最长等待秒数（0 表示立即中止模式）
+	Reason        string `json:"reason"`          // 退出触发来源
+}
+
 // TelemetryFrame SSE 每 500ms 推送一次的顶层帧。
 type TelemetryFrame struct {
-	TimestampMs int64                `json:"timestamp_ms"` // 服务器毫秒时间戳
-	ActiveRuns  []ActiveRunTelemetry `json:"active_runs"`  // 当前活跃下载批次列表
-	ActiveCheck *CheckJobSummary     `json:"active_check"` // 当前活跃 PG 核查任务（无则为 nil）
+	TimestampMs int64                `json:"timestamp_ms"`       // 服务器毫秒时间戳
+	ActiveRuns  []ActiveRunTelemetry `json:"active_runs"`        // 当前活跃下载批次列表
+	ActiveCheck *CheckJobSummary     `json:"active_check"`       // 当前活跃 PG 核查任务（无则为 nil）
+	Shutdown    *ShutdownStatus      `json:"shutdown,omitempty"` // 安全退出收尾实时状态（正常运行时为 nil）
 }

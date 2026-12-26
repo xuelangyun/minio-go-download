@@ -1,5 +1,5 @@
 import { requestJson } from './http';
-import type { SystemShutdownResult } from '../types/common';
+import type { SystemShutdownRequest, SystemShutdownResult } from '../types/common';
 import type {
   ConnectionTestResult,
   DownloadTuningConfig,
@@ -35,7 +35,7 @@ export function testMinioConnection(cfg: MinioConnectionConfig): Promise<MinioTe
   return requestJson<MinioTestResult, MinioConnectionConfig>('/settings/test-minio', 'POST', cfg, 15000);
 }
 
-/** 触发服务端安全退出（暂停在途下载、清理 .staging、停止核查并刷盘关闭 SQLite 后退出进程） */
-export function requestSafeShutdown(): Promise<SystemShutdownResult> {
-  return requestJson<SystemShutdownResult>('/system/shutdown', 'POST', undefined, 15000);
+/** 触发服务端安全退出（默认等待在途 Episode 落盘后再退出；收尾中可传 force_abort_now: true 立即中止） */
+export function requestSafeShutdown(req?: SystemShutdownRequest): Promise<SystemShutdownResult> {
+  return requestJson<SystemShutdownResult, SystemShutdownRequest | undefined>('/system/shutdown', 'POST', req, 15000);
 }

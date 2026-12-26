@@ -87,6 +87,7 @@ type DiskWorker struct {
 	// 热路径原子计数器（不触碰 SQLite）
 	// transferBytes 单调累加实际传输流量供速率计算；writtenBytes 记录有效落盘进度（失败重试时回滚）。
 	started        atomic.Bool
+	draining       atomic.Bool // 安全退出收尾标志：停止派发新任务并等待已启动的 inFlight Episode 落盘完成
 	transferBytes  atomic.Int64
 	writtenBytes   atomic.Int64
 	speedMeter     *speedMeter
@@ -731,6 +732,19 @@ func (w *DiskWorker) HasTaskGroup(taskGroup string) bool {
 	return ok
 }
 
+// BeginDrain 进入安全退出收尾模式：立即停止派发新条目并唤醒主循环，仅等待已启动的在途 Episode 落盘提交。
+func (w *DiskWorker) BeginDrain() {
+	w.draining.Store(true)
+	w.signalNotify()
+}
+
+// InFlightCount 返回本盘当前正在传输落盘的在途 Episode 条数。
+func (w *DiskWorker) InFlightCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.inFlight)
+}
+
 // PendingCount 返回本盘剩余排队数（含内存队列、在途项与 SQLite 待分页拉取数）。
 func (w *DiskWorker) PendingCount() int64 {
 	w.mu.Lock()
@@ -1307,6 +1321,19 @@ func (w *DiskWorker) Run(ctx context.Context) {
 			return
 		}
 
+		// 安全退出收尾模式：立即停掉预列举、不再拉取或派发新条目，等待已启动的在途 Episode 落盘提交后安全退出；
+		// 若外层超时或人工触发强制中止取消了 ctx，onlineCtx 会联动取消所有在途传输并由 defer 清理收拢。
+		if w.draining.Load() {
+			if prefetcher != nil {
+				prefetcher.Close()
+				prefetcher = nil
+			}
+			itemWG.Wait()
+			w.stopSerialWriter()
+			_ = w.ExportManifestCSV(context.Background(), false)
+			return
+		}
+
 		// 优先响应人工热移出本盘请求：同步收拢在途写入、导出已完成清单、清理 .staging 并将全部未完成项交回上层改派
 		if evictReq := w.takeEvictRequest(); evictReq != nil {
 			cancelOnlineAndWait()
@@ -1424,6 +1451,9 @@ func (w *DiskWorker) Run(ctx context.Context) {
 		}
 
 		// 等待并发槽位前提前投递队头前瞻目标，使 ListObjectsV2 与当前文件传输完全重叠
+		if w.draining.Load() {
+			continue
+		}
 		w.feedPrefetcher(prefetcher)
 
 		// 申请 1 个单盘 Episode 并发槽（支持运行时热调大立即唤醒、掉盘/满盘取消 onlineCtx 立即退出等待）
@@ -1528,7 +1558,7 @@ func (w *DiskWorker) hasQueuedItem() bool {
 func (w *DiskWorker) popNextItemIfOnline() (model.DownloadRunItemView, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.state != model.DiskStateOnline || len(w.queue) == 0 {
+	if w.draining.Load() || w.state != model.DiskStateOnline || len(w.queue) == 0 {
 		return model.DownloadRunItemView{}, false
 	}
 	it := w.queue[0]
@@ -1620,7 +1650,12 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 	}
 
 	getTuning := func() model.DownloadTuningConfig {
-		return w.run.mgr.runtimeCfg.Get().DownloadTuning
+		t := w.run.mgr.runtimeCfg.Get().DownloadTuning
+		if w.draining.Load() {
+			// 收尾阶段遇网络抖动不再做长耗时退避重试，避免拖慢安全退出
+			t.MaxRetries = 0
+		}
+		return t
 	}
 	var res EpisodeTransferResult
 	var txErr error
@@ -1652,7 +1687,7 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 				w.activeFiles.Add(delta)
 			},
 		})
-		if txErr != nil && spaceAttempt == 0 && errors.Is(txErr, ErrInsufficientSpace) && epCtx.Err() == nil {
+		if txErr != nil && spaceAttempt == 0 && errors.Is(txErr, ErrInsufficientSpace) && epCtx.Err() == nil && !w.draining.Load() {
 			// 并发预检二次复核：若同盘仍有其他在途写入，等待至少一条落盘释放临时空间后再复检一次，防止瞬时占位误报 FULL
 			if w.waitForOtherInFlightForSpaceRecheck(epCtx, item.ID, 10*time.Second) && epCtx.Err() == nil {
 				continue
@@ -1695,8 +1730,8 @@ func (w *DiskWorker) executeItem(runCtx, epCtx context.Context, item model.Downl
 		return
 	}
 
-	// 批次被主动暂停或取消：将当前项放回 PENDING，不记为失败
-	if runCtx.Err() != nil {
+	// 批次被主动暂停/取消，或安全退出收尾阶段遇异常：将当前项放回 PENDING，不记为失败
+	if runCtx.Err() != nil || w.draining.Load() {
 		w.mu.Lock()
 		delete(w.inFlight, item.ID)
 		delete(w.queuedIDs, item.ID)
@@ -1803,7 +1838,7 @@ func (w *DiskWorker) handleReconnectWait(ctx context.Context) {
 			w.transitionToOfflineAndFailover("人工触发立即切盘")
 			return
 		case <-w.notifyCh:
-			if w.hasEvictRequest() {
+			if w.hasEvictRequest() || w.draining.Load() {
 				return
 			}
 		case <-w.retryOnlineCh:
