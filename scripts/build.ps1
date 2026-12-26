@@ -1,5 +1,8 @@
 $ErrorActionPreference = "Stop"
 
+Write-Host "==> 0. 生成统一应用图标"
+go run ./scripts/genicon
+
 Write-Host "==> 1. 构建 React + TypeScript 前端产物"
 Push-Location web
 npm install
