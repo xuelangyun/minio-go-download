@@ -1,44 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MinIO 多盘高速下载系统">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MinIO Downloader">
   <defs>
-    <linearGradient id="bgGrad" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f294a"/>
-      <stop offset="52%" stop-color="#0b3b75"/>
-      <stop offset="100%" stop-color="#071e3d"/>
-    </linearGradient>
-    <radialGradient id="ambientGlow" cx="128" cy="100" r="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="arrowGrad" x1="128" y1="44" x2="128" y2="155" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#bae6fd"/>
-      <stop offset="48%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#0284c7"/>
-    </linearGradient>
-    <linearGradient id="drive1Grad" x1="128" y1="164" x2="128" y2="201" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#dbeafe"/>
-    </linearGradient>
-    <linearGradient id="drive2Grad" x1="56" y1="214" x2="200" y2="214" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0ea5e9"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
+    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse"><stop stop-color="#263449"/><stop offset="1" stop-color="#101827"/></linearGradient>
+    <linearGradient id="amber" x1="128" y1="38" x2="128" y2="145" gradientUnits="userSpaceOnUse"><stop stop-color="#ffd08a"/><stop offset="1" stop-color="#f97316"/></linearGradient>
+    <linearGradient id="drive" x1="48" y1="154" x2="208" y2="213" gradientUnits="userSpaceOnUse"><stop stop-color="#f8fafc"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
   </defs>
-
-  <!-- 圆角深蓝徽章底板 -->
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)"/>
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#ambientGlow)"/>
-  <rect x="13.25" y="13.25" width="229.5" height="229.5" rx="52.75" fill="none" stroke="#7dd3fc" stroke-opacity="0.26" stroke-width="2.5"/>
-
-  <!-- 极速向下传输箭头 -->
-  <rect x="112" y="44" width="32" height="72" rx="12" fill="url(#arrowGrad)"/>
-  <polygon points="82,108 174,108 128,148" fill="url(#arrowGrad)" stroke="url(#arrowGrad)" stroke-width="14" stroke-linejoin="round"/>
-
-  <!-- 多盘 SSD 堆叠底座（副盘） -->
-  <rect x="56" y="207" width="144" height="14" rx="7" fill="url(#drive2Grad)" fill-opacity="0.78"/>
-
-  <!-- 主 SSD 盘体与状态指示灯 -->
-  <rect x="42" y="164" width="172" height="37" rx="12" fill="url(#drive1Grad)"/>
-  <rect x="58" y="176.5" width="76" height="12" rx="6" fill="#0b3366"/>
-  <circle cx="168" cy="182.5" r="6.5" fill="#0ea5e9"/>
-  <circle cx="191" cy="182.5" r="6.5" fill="#10b981"/>
+  <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#bg)"/>
+  <path d="M128 38v76m-36-30 36 36 36-36" fill="none" stroke="url(#amber)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="48" y="151" width="160" height="55" rx="16" fill="url(#drive)"/>
+  <path d="M69 169h67" stroke="#29445a" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="171" cy="179" r="7" fill="#f97316"/><circle cx="190" cy="179" r="7" fill="#64748b"/>
+  <path d="M64 218h128" stroke="#f59e0b" stroke-width="10" stroke-linecap="round"/>
 </svg>
