@@ -448,12 +448,12 @@ func TestDiskWorkerPauseResumeAndLiveHotUpdate(t *testing.T) {
 	dlMgr.activeRuns[ar.runID] = ar
 	dlMgr.mu.Unlock()
 
-	// 1. 热更新全局调优参数与单盘并发流数
+	// 1. 热更新全局调优参数与单盘备注名、并发流数、预留空间
 	dlMgr.ApplyTuningUpdate(model.DownloadTuningConfig{
 		EpisodeConcurrencyPerDisk: 3,
 		SmallFileConcurrency:      9,
 	})
-	dlMgr.ApplyDiskConfigUpdate("disk-p1", 8, 10*1024*1024*1024)
+	dlMgr.ApplyDiskConfigUpdate("disk-p1", "硬盘盒1号位-4T", 8, 10*1024*1024*1024)
 
 	if w.episodeSem.Limit() != 3 || w.smallFileSem.Limit() != 9 || w.largeFileSem.Limit() != 8 {
 		t.Fatalf("热更新并发上限未生效: ep=%d small=%d large=%d",
@@ -461,6 +461,13 @@ func TestDiskWorkerPauseResumeAndLiveHotUpdate(t *testing.T) {
 	}
 	if w.ReserveBytes() != 10*1024*1024*1024 {
 		t.Fatalf("热更新预留空间未生效: %d", w.ReserveBytes())
+	}
+	if tel := w.SampleTelemetry(time.Now()); tel.Label != "硬盘盒1号位-4T" {
+		t.Fatalf("热更新单盘备注名未反映到遥测: got=%q", tel.Label)
+	}
+	dlMgr.ApplyDiskLabelUpdate("disk-p1", "/dev/sde1 (/mnt/temdata1)")
+	if tel := w.SampleTelemetry(time.Now()); tel.Label != "/dev/sde1 (/mnt/temdata1)" {
+		t.Fatalf("ApplyDiskLabelUpdate 未实时反映到遥测: got=%q", tel.Label)
 	}
 
 	// 2. 指定盘暂停：应进入 PAUSED 且保留全部未完成项（不切盘），恢复后回到 ONLINE

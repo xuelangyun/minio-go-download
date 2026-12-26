@@ -142,6 +142,10 @@ export interface DownloadRunDisk {
   assigned_bytes: number;
   /** 已写字节 */
   written_bytes: number;
+  /** 非活跃批次详情接口实时核验该 UUID 物理盘当前是否在位 */
+  disk_online?: boolean;
+  /** 实时核验不在位原因（如已换盘/未挂载） */
+  disk_offline_reason?: string;
 }
 
 /** 单批次详情与绑定磁盘 */

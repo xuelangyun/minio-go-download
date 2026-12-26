@@ -96,6 +96,15 @@ func (s *Store) UpdateDiskMountPoint(ctx context.Context, diskUUID, newMountPoin
 	return err
 }
 
+// UpdateDiskLabel 更新已注册磁盘的显示备注名（用于重启后自动同步旧版 /dev/sdX 或漂移盘符默认命名）。
+func (s *Store) UpdateDiskLabel(ctx context.Context, diskUUID, newLabel string) error {
+	_, err := s.writeDB.ExecContext(ctx, `
+		UPDATE registered_disks SET label = ?, updated_at = ?
+		WHERE disk_uuid = ?
+	`, newLabel, nowRFC3339(), diskUUID)
+	return err
+}
+
 // UpdateDiskSpeed 更新指定磁盘最近一次顺序写测速结果。
 func (s *Store) UpdateDiskSpeed(ctx context.Context, diskUUID string, speedMBps float64) error {
 	_, err := s.writeDB.ExecContext(ctx, `

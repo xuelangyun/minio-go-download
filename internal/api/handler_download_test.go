@@ -180,3 +180,136 @@ func TestDownloadDiskRemovePreviewRemoveAndSelectiveResumeHTTP(t *testing.T) {
 		t.Fatalf("期望仅绑定目标盘B(%s)，不含无关盘C(%s)，实际=%+v", dB.DiskUUID, dOther.DiskUUID, detail.Disks)
 	}
 }
+
+func TestGetDownloadRunDetailProbesDiskPresenceAfterSameMountSwap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmpDir, "api_presence.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	baseCfg := config.DefaultConfig()
+	baseCfg.Server.DataDir = tmpDir
+	baseCfg.MinIO.Endpoint = "127.0.0.1:1"
+	rtCfg, err := config.NewRuntimeManager(ctx, baseCfg, store)
+	if err != nil {
+		t.Fatalf("初始化运行时配置失败: %v", err)
+	}
+	cur := rtCfg.Get()
+	pgCli := pg.NewClient(cur.PG)
+	defer pgCli.Close()
+	minioCli := minioext.NewClient(cur.MinIO)
+	querySvc := query.NewService(pgCli, minioCli, store)
+	manifestSvc := manifest.NewService(store)
+	diskMgr := disk.NewManager(store)
+	dlMgr := downloader.NewManager(store, manifestSvc, diskMgr, minioCli, rtCfg)
+	checkerEng := checker.NewEngine(pgCli, minioCli, store)
+	hub := telemetry.NewHub(&testSampler{dlMgr: dlMgr, checkerEng: checkerEng})
+
+	srv := NewServer(rtCfg, store, pgCli, minioCli, querySvc, manifestSvc, diskMgr, dlMgr, checkerEng, hub)
+	router, err := srv.NewRouter()
+	if err != nil {
+		t.Fatalf("构建路由失败: %v", err)
+	}
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	slot := filepath.Join(tmpDir, "temdata1")
+	if err := os.MkdirAll(slot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dOld, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: slot, Label: "旧盘1", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_presence", Name: "归档盘在位核验测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 创建一个已完结批次（COMPLETED）与一个已暂停批次（PAUSED），均绑定旧盘且快照状态为 ONLINE
+	for _, tc := range []struct {
+		runID  string
+		status string
+	}{
+		{runID: "run_done_presence", status: model.RunStatusCompleted},
+		{runID: "run_paused_presence", status: model.RunStatusPaused},
+	} {
+		if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+			RunID: tc.runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: tc.runID,
+			Status: tc.status, TotalItems: 1, CompletedItems: 1, ExpectedBytes: 1024, DownloadedBytes: 1024, CreatedAt: now, StartedAt: now,
+		}, []model.DownloadRunDisk{
+			{RunID: tc.runID, DiskUUID: dOld.DiskUUID, Label: dOld.Label, MountPoint: slot, DataRoot: dOld.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: 1024, WrittenBytes: 1024},
+		}, []model.DownloadRunItemView{
+			{RunID: tc.runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOld.DiskUUID, LocalRelPath: "g1/ep_1", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "g1"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fetchDetail := func(runID string) model.DownloadRunDetail {
+		resp, err := http.Get(ts.URL + "/api/v1/downloads/runs/" + runID)
+		if err != nil {
+			t.Fatalf("GET detail(%s) 失败: %v", runID, err)
+		}
+		defer resp.Body.Close()
+		var out model.ApiResponse[model.DownloadRunDetail]
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("解析 detail(%s) 失败: %v", runID, err)
+		}
+		if resp.StatusCode != http.StatusOK || out.Code != 0 {
+			t.Fatalf("detail(%s) 返回异常: status=%d body=%+v", runID, resp.StatusCode, out)
+		}
+		return out.Data
+	}
+
+	// 1. 换盘前：原盘仍在位，disk_online 应为 true
+	beforeDone := fetchDetail("run_done_presence")
+	if len(beforeDone.Disks) != 1 || beforeDone.Disks[0].DiskOnline == nil || !*beforeDone.Disks[0].DiskOnline {
+		t.Fatalf("换盘前原盘应在位: %+v", beforeDone.Disks)
+	}
+
+	// 2. 模拟同挂载点拔掉旧盘换上新盘并注册（生成新 UUID）
+	if err := os.Remove(filepath.Join(slot, disk.IdentityFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: slot, Label: "新盘2", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 换盘后：已完结批次与暂停批次详情均应实时识别旧盘不在位（disk_online=false 且带换盘原因），同时保留历史快照 runtime_state 不破坏数据
+	for _, runID := range []string{"run_done_presence", "run_paused_presence"} {
+		after := fetchDetail(runID)
+		if len(after.Disks) != 1 {
+			t.Fatalf("%s 期望 1 块绑定盘，实际=%d", runID, len(after.Disks))
+		}
+		d := after.Disks[0]
+		if d.DiskOnline == nil || *d.DiskOnline {
+			t.Fatalf("%s 换盘后期望 disk_online=false，实际=%+v", runID, d)
+		}
+		if d.DiskOfflineReason == "" {
+			t.Fatalf("%s 换盘后期望返回明确 disk_offline_reason，实际为空", runID)
+		}
+		if d.RuntimeState != model.DiskStateOnline {
+			t.Fatalf("%s 历史表 runtime_state 不应被破坏，实际=%s", runID, d.RuntimeState)
+		}
+	}
+}

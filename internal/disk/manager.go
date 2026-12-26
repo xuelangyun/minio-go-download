@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +19,9 @@ import (
 type Manager struct {
 	store *sqlite.Store
 	ioMon *IOMonitor
+
+	hookMu        sync.RWMutex
+	onLabelSynced func(diskUUID, newLabel string)
 }
 
 // NewManager 创建跨平台磁盘管理器。
@@ -28,15 +32,38 @@ func NewManager(store *sqlite.Store) *Manager {
 	}
 }
 
-// ScanVolumes 扫描当前 OS 挂载卷，读取 .minio_dl_disk.json 并自动重绑漂移的盘符/挂载点。
+// SetOnLabelSynced 注册磁盘备注名自动同步回调，用于实时热更新运行中下载批次的显示名称。
+func (m *Manager) SetOnLabelSynced(fn func(diskUUID, newLabel string)) {
+	m.hookMu.Lock()
+	m.onLabelSynced = fn
+	m.hookMu.Unlock()
+}
+
+func (m *Manager) notifyLabelSynced(diskUUID, newLabel string) {
+	m.hookMu.RLock()
+	fn := m.onLabelSynced
+	m.hookMu.RUnlock()
+	if fn != nil {
+		fn(diskUUID, newLabel)
+	}
+}
+
+// ScanVolumes 扫描当前 OS 挂载卷，读取 .minio_dl_disk.json 并自动重绑漂移的盘符/挂载点及同步旧版 /dev/sdX 默认备注名。
 func (m *Manager) ScanVolumes(ctx context.Context) ([]model.DetectedVolume, error) {
 	vols, err := DetectOSVolumes()
 	if err != nil {
 		return nil, err
 	}
+	if err := m.reconcileScannedVolumes(ctx, vols); err != nil {
+		return nil, err
+	}
+	return vols, nil
+}
+
+func (m *Manager) reconcileScannedVolumes(ctx context.Context, vols []model.DetectedVolume) error {
 	registered, err := m.store.ListRegisteredDisks(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	regMap := make(map[string]model.RegisteredDisk, len(registered))
 	for _, d := range registered {
@@ -61,9 +88,81 @@ func (m *Manager) ScanVolumes(ctx context.Context) ([]model.DetectedVolume, erro
 					v.AutoRebound = true
 				}
 			}
+			// 若备注名仍为旧版自动生成的 /dev/sdX 或含旧盘符格式，同步修正为当前真实设备名/挂载点（不改写用户自定义名称）
+			if nextLabel, changed := syncLegacyAutoLabel(reg.Label, reg.MountPoint, v.MountPoint, v.DeviceName); changed {
+				if uErr := m.store.UpdateDiskLabel(ctx, reg.DiskUUID, nextLabel); uErr == nil {
+					id.Label = nextLabel
+					_ = WriteIdentityFile(v.MountPoint, *id)
+					m.notifyLabelSynced(reg.DiskUUID, nextLabel)
+				}
+			}
 		}
 	}
-	return vols, nil
+	return nil
+}
+
+// syncLegacyAutoLabel 自动同步受重启/插拔影响的旧版默认命名（绝不改写用户自定义名称）：
+//  1. 旧版 Linux 默认格式 "/dev/sdX (/mnt/xxx)" 或裸 "/dev/sdX"：当实际块设备名或挂载点变化时同步更新；
+//  2. 带旧挂载点尾缀的默认格式 "<前缀> (<oldMount>)" 或 "SSD-<旧盘符>"/"HDD-<旧盘符>"：挂载点漂移时同步更新。
+func syncLegacyAutoLabel(curLabel, oldMount, newMount, curDeviceName string) (string, bool) {
+	trimmed := strings.TrimSpace(curLabel)
+	if trimmed == "" {
+		return curLabel, false
+	}
+	oldTrim := strings.TrimSpace(oldMount)
+	newTrim := strings.TrimSpace(newMount)
+	mountChanged := oldTrim != "" && newTrim != "" &&
+		!strings.EqualFold(filepath.Clean(oldTrim), filepath.Clean(newTrim))
+	devName := strings.TrimSpace(curDeviceName)
+
+	// 1. 旧版 Linux 一键注册产生的 "/dev/sdb1 (/mnt/temdata1)" 或裸 "/dev/sdb1"
+	if strings.HasPrefix(trimmed, "/dev/") {
+		if idx := strings.Index(trimmed, " ("); idx > 0 && strings.HasSuffix(trimmed, ")") {
+			labelDev := strings.TrimSpace(trimmed[:idx])
+			labelMount := strings.TrimSpace(trimmed[idx+2 : len(trimmed)-1])
+			nextDev := labelDev
+			if strings.HasPrefix(devName, "/dev/") {
+				nextDev = devName
+			}
+			nextMount := labelMount
+			if newTrim != "" {
+				nextMount = newTrim
+			}
+			candidate := fmt.Sprintf("%s (%s)", nextDev, nextMount)
+			if candidate != trimmed {
+				return candidate, true
+			}
+			return curLabel, false
+		}
+		if !strings.ContainsAny(trimmed, " \t") && strings.HasPrefix(devName, "/dev/") && devName != trimmed {
+			return devName, true
+		}
+		return curLabel, false
+	}
+
+	// 2. 盘符或挂载点漂移时，同步 "<卷标> (<oldMount>)" 与 "SSD-<盘符>"/"HDD-<盘符>"
+	if mountChanged {
+		oldSuffix := " (" + oldTrim + ")"
+		if len(trimmed) > len(oldSuffix) && strings.EqualFold(trimmed[len(trimmed)-len(oldSuffix):], oldSuffix) {
+			prefix := trimmed[:len(trimmed)-len(oldSuffix)]
+			return prefix + " (" + newTrim + ")", true
+		}
+		oldCompact := compactMountToken(oldTrim)
+		newCompact := compactMountToken(newTrim)
+		if oldCompact != "" && newCompact != "" && !strings.EqualFold(oldCompact, newCompact) {
+			for _, pfx := range []string{"SSD-", "HDD-"} {
+				if strings.EqualFold(trimmed, pfx+oldCompact) {
+					return pfx + newCompact, true
+				}
+			}
+		}
+	}
+	return curLabel, false
+}
+
+func compactMountToken(mp string) string {
+	r := strings.NewReplacer(":", "", "\\", "", "/", "")
+	return strings.TrimSpace(r.Replace(mp))
 }
 
 // ListRegisteredDisks 列出已注册 SSD 台账并附带实时在线状态、身份校验与可用空间水位。
@@ -89,6 +188,67 @@ func (m *Manager) GetRegisteredDiskView(ctx context.Context, diskUUID string) (m
 		return model.RegisteredDiskView{}, ok, err
 	}
 	return m.inspectRegisteredDisk(d), true, nil
+}
+
+// ProbeDiskPresence 轻量实时核验指定 disk_uuid 对应的物理盘当前是否在位（仅核验盘根身份 UUID 与空间可访问，不做 IO 采样）。
+// 若原挂载点已换盘或离线，会尝试扫描当前挂载卷定位是否仅发生盘符漂移；仍未找到则返回不在位与具体原因。
+func (m *Manager) ProbeDiskPresence(ctx context.Context, diskUUID, fallbackMount string) (online bool, mountPoint string, reason string) {
+	checkPath := func(mp string) (bool, string) {
+		trimmed := strings.TrimSpace(mp)
+		if trimmed == "" {
+			return false, "挂载路径为空"
+		}
+		if isSys, sysReason := IsProtectedSystemPath(trimmed); isSys {
+			return false, sysReason
+		}
+		if _, err := GetDiskSpace(trimmed); err != nil {
+			return false, fmt.Sprintf("挂载点离线或不可访问: %v", err)
+		}
+		id, err := ReadIdentityFile(trimmed)
+		if err != nil || id == nil {
+			return false, "原挂载点缺少 .minio_dl_disk.json 身份文件（可能已换盘或已卸载）"
+		}
+		if id.DiskUUID != diskUUID {
+			return false, fmt.Sprintf("原挂载点已更换其他磁盘（期望 UUID %s，实际 %s）", shortUUID(diskUUID), shortUUID(id.DiskUUID))
+		}
+		return true, ""
+	}
+
+	reg, exists, err := m.store.GetRegisteredDisk(ctx, diskUUID)
+	if err != nil {
+		return false, fallbackMount, fmt.Sprintf("查询磁盘台账失败: %v", err)
+	}
+	if !exists {
+		if ok, _ := checkPath(fallbackMount); ok {
+			return true, fallbackMount, ""
+		}
+		return false, fallbackMount, "已从磁盘台账移除且原路径不可用"
+	}
+
+	// 1. 优先核验台账记录的挂载点（原盘未换盘/未漂移时零全卷扫描开销）
+	ok, directReason := checkPath(reg.MountPoint)
+	if ok {
+		return true, reg.MountPoint, ""
+	}
+	// 若历史快照路径与台账不同，顺带快速检查一次历史路径
+	if fallbackMount != "" && !strings.EqualFold(filepath.Clean(fallbackMount), filepath.Clean(reg.MountPoint)) {
+		if fOK, _ := checkPath(fallbackMount); fOK {
+			return true, fallbackMount, ""
+		}
+	}
+
+	// 2. 尝试遍历当前 OS 挂载卷排查是否仅发生盘符/挂载点漂移
+	if locatedMP, _, found := m.LocateDiskByUUID(ctx, diskUUID); found && locatedMP != "" {
+		return true, locatedMP, ""
+	}
+	return false, reg.MountPoint, directReason
+}
+
+func shortUUID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
 }
 
 // LocateDiskByUUID 遍历所有 OS 挂载点查找指定 disk_uuid（用于掉盘等待重连状态机每秒探测）。
@@ -117,6 +277,13 @@ func (m *Manager) LocateDiskByUUID(ctx context.Context, diskUUID string) (mountP
 		id, err := ReadIdentityFile(v.MountPoint)
 		if err == nil && id != nil && id.DiskUUID == diskUUID {
 			_ = m.store.UpdateDiskMountPoint(ctx, diskUUID, v.MountPoint)
+			if nextLabel, changed := syncLegacyAutoLabel(reg.Label, reg.MountPoint, v.MountPoint, v.DeviceName); changed {
+				if uErr := m.store.UpdateDiskLabel(ctx, diskUUID, nextLabel); uErr == nil {
+					id.Label = nextLabel
+					_ = WriteIdentityFile(v.MountPoint, *id)
+					m.notifyLabelSynced(diskUUID, nextLabel)
+				}
+			}
 			return v.MountPoint, BuildDataRoot(v.MountPoint, reg.DataSubdir), true
 		}
 	}

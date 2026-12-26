@@ -54,12 +54,26 @@ func (s *Server) handleListDownloadRuns(c *gin.Context) {
 }
 
 // handleGetDownloadRunDetail 获取单批次详情与各绑定盘状态。
+// 对非活跃批次（已完结或已暂停未启动），实时核验各绑定盘的物理 UUID 在位状态，避免换盘后仍误显「在线」。
 func (s *Server) handleGetDownloadRunDetail(c *gin.Context) {
+	ctx := c.Request.Context()
 	runID := c.Param("runId")
-	detail, err := s.store.GetDownloadRunDetail(c.Request.Context(), runID)
+	detail, err := s.store.GetDownloadRunDetail(ctx, runID)
 	if err != nil {
 		writeErr(c, http.StatusNotFound, err.Error())
 		return
+	}
+	isActive := s.dlMgr != nil && s.dlMgr.IsRunActive(runID)
+	if !isActive && s.diskMgr != nil {
+		for i := range detail.Disks {
+			online, mp, reason := s.diskMgr.ProbeDiskPresence(ctx, detail.Disks[i].DiskUUID, detail.Disks[i].MountPoint)
+			v := online
+			detail.Disks[i].DiskOnline = &v
+			detail.Disks[i].DiskOfflineReason = reason
+			if online && mp != "" {
+				detail.Disks[i].MountPoint = mp
+			}
+		}
 	}
 	writeOK(c, detail)
 }

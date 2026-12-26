@@ -61,6 +61,9 @@ func NewServer(
 	checkerEng *checker.Engine,
 	hub *telemetry.Hub,
 ) *Server {
+	if diskMgr != nil && dlMgr != nil {
+		diskMgr.SetOnLabelSynced(dlMgr.ApplyDiskLabelUpdate)
+	}
 	return &Server{
 		runtimeCfg:  runtimeCfg,
 		store:       store,

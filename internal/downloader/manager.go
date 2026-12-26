@@ -882,6 +882,14 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 	return nil
 }
 
+// IsRunActive 返回指定下载批次当前是否正在内存中活跃运行。
+func (m *Manager) IsRunActive(runID string) bool {
+	m.mu.RLock()
+	_, ok := m.activeRuns[runID]
+	m.mu.RUnlock()
+	return ok
+}
+
 // ApplyTuningUpdate 将最新的全局下载调优参数实时热更新到所有运行中的下载批次，无需暂停或重启。
 func (m *Manager) ApplyTuningUpdate(tuning model.DownloadTuningConfig) {
 	m.mu.RLock()
@@ -904,8 +912,8 @@ func (m *Manager) ApplyTuningUpdate(tuning model.DownloadTuningConfig) {
 	}
 }
 
-// ApplyDiskConfigUpdate 将单盘并发流数与预留空间热更新到所有运行中的下载批次，立即生效无需暂停。
-func (m *Manager) ApplyDiskConfigUpdate(diskUUID string, maxConcurrency int, reserveBytes int64) {
+// ApplyDiskConfigUpdate 将单盘备注名、并发流数与预留空间热更新到所有运行中的下载批次，立即生效无需暂停。
+func (m *Manager) ApplyDiskConfigUpdate(diskUUID, label string, maxConcurrency int, reserveBytes int64) {
 	m.mu.RLock()
 	runs := make([]*activeRun, 0, len(m.activeRuns))
 	for _, ar := range m.activeRuns {
@@ -918,7 +926,26 @@ func (m *Manager) ApplyDiskConfigUpdate(diskUUID string, maxConcurrency int, res
 		w, ok := ar.workers[diskUUID]
 		ar.mu.Unlock()
 		if ok && w != nil {
-			w.ApplyDiskConfig(maxConcurrency, reserveBytes)
+			w.ApplyDiskConfig(label, maxConcurrency, reserveBytes)
+		}
+	}
+}
+
+// ApplyDiskLabelUpdate 将磁盘最新备注名热更新到所有运行中的下载批次，避免重启自动同步后仍显示旧名。
+func (m *Manager) ApplyDiskLabelUpdate(diskUUID, label string) {
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for _, ar := range m.activeRuns {
+		runs = append(runs, ar)
+	}
+	m.mu.RUnlock()
+
+	for _, ar := range runs {
+		ar.mu.Lock()
+		w, ok := ar.workers[diskUUID]
+		ar.mu.Unlock()
+		if ok && w != nil {
+			w.ApplyLabel(label)
 		}
 	}
 }

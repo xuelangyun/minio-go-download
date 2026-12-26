@@ -284,3 +284,166 @@ func TestBenchmarkAlignedBufAndConcurrentMultiDisk(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncLegacyAutoLabel(t *testing.T) {
+	cases := []struct {
+		name      string
+		curLabel  string
+		oldMount  string
+		newMount  string
+		curDev    string
+		wantLabel string
+		wantChg   bool
+	}{
+		{
+			name:      "Linux 挂载点不变但 /dev/sdX 重启漂移",
+			curLabel:  "/dev/sdb1 (/mnt/temdata1)",
+			oldMount:  "/mnt/temdata1",
+			newMount:  "/mnt/temdata1",
+			curDev:    "/dev/sde1",
+			wantLabel: "/dev/sde1 (/mnt/temdata1)",
+			wantChg:   true,
+		},
+		{
+			name:      "Linux 挂载点与 /dev/sdX 同时漂移",
+			curLabel:  "/dev/sdb1 (/mnt/temdata1)",
+			oldMount:  "/mnt/temdata1",
+			newMount:  "/mnt/temdata3",
+			curDev:    "/dev/sdf1",
+			wantLabel: "/dev/sdf1 (/mnt/temdata3)",
+			wantChg:   true,
+		},
+		{
+			name:      "Linux 裸 /dev/sdX 备注名同步",
+			curLabel:  "/dev/sdb1",
+			oldMount:  "/mnt/temdata1",
+			newMount:  "/mnt/temdata1",
+			curDev:    "/dev/sdd1",
+			wantLabel: "/dev/sdd1",
+			wantChg:   true,
+		},
+		{
+			name:      "Linux 新默认名称与自定义名称不被改写",
+			curLabel:  "HDD-temdata1",
+			oldMount:  "/mnt/temdata1",
+			newMount:  "/mnt/temdata1",
+			curDev:    "/dev/sde1",
+			wantLabel: "HDD-temdata1",
+			wantChg:   false,
+		},
+		{
+			name:      "用户自定义名称在挂载点漂移时不被改写",
+			curLabel:  "硬盘盒1号位-4T",
+			oldMount:  "/mnt/temdata1",
+			newMount:  "/mnt/temdata2",
+			curDev:    "/dev/sde1",
+			wantLabel: "硬盘盒1号位-4T",
+			wantChg:   false,
+		},
+		{
+			name:      "Windows 卷标带盘符漂移自动更新",
+			curLabel:  `新加卷 (E:\)`,
+			oldMount:  `E:\`,
+			newMount:  `F:\`,
+			curDev:    "新加卷",
+			wantLabel: `新加卷 (F:\)`,
+			wantChg:   true,
+		},
+		{
+			name:      "Windows SSD-盘符 默认名漂移自动更新",
+			curLabel:  "SSD-E",
+			oldMount:  `E:\`,
+			newMount:  `G:\`,
+			curDev:    "",
+			wantLabel: "SSD-G",
+			wantChg:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, changed := syncLegacyAutoLabel(tc.curLabel, tc.oldMount, tc.newMount, tc.curDev)
+			if changed != tc.wantChg || got != tc.wantLabel {
+				t.Fatalf("syncLegacyAutoLabel(%q, %q, %q, %q) = (%q, %v), want (%q, %v)",
+					tc.curLabel, tc.oldMount, tc.newMount, tc.curDev, got, changed, tc.wantLabel, tc.wantChg)
+			}
+		})
+	}
+}
+
+func TestReconcileScannedVolumesSyncsLegacyDevLabelAndNotifiesHook(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := sqlite.Open(ctx, filepath.Join(tmp, "reconcile_label.db"))
+	if err != nil {
+		t.Fatalf("打开 SQLite 失败: %v", err)
+	}
+	defer store.Close()
+
+	mgr := NewManager(store)
+	slot1 := filepath.Join(tmp, "temdata1")
+	slot2 := filepath.Join(tmp, "temdata2")
+	_ = os.MkdirAll(slot1, 0o755)
+	_ = os.MkdirAll(slot2, 0o755)
+
+	// 1. 注册旧版带 /dev/sdb1 前缀的磁盘，以及一块用户自定义命名的磁盘
+	legacyDisk, err := mgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     slot1,
+		Label:          "/dev/sdb1 (" + slot1 + ")",
+		DataSubdir:     "minio_data",
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册旧命名盘失败: %v", err)
+	}
+	customDisk, err := mgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint:     slot2,
+		Label:          "硬盘盒2号位",
+		DataSubdir:     "minio_data",
+		MaxConcurrency: 2,
+		Enabled:        true,
+	})
+	if err != nil {
+		t.Fatalf("注册自定义盘失败: %v", err)
+	}
+
+	synced := make(map[string]string)
+	mgr.SetOnLabelSynced(func(diskUUID, newLabel string) {
+		synced[diskUUID] = newLabel
+	})
+
+	vols := []model.DetectedVolume{
+		{MountPoint: slot1, DeviceName: "/dev/sde1", FileSystem: "ext4"},
+		{MountPoint: slot2, DeviceName: "/dev/sdf1", FileSystem: "ext4"},
+	}
+	if err := mgr.reconcileScannedVolumes(ctx, vols); err != nil {
+		t.Fatalf("reconcileScannedVolumes 失败: %v", err)
+	}
+
+	wantLegacyLabel := "/dev/sde1 (" + slot1 + ")"
+	gotLegacy, ok, err := store.GetRegisteredDisk(ctx, legacyDisk.DiskUUID)
+	if err != nil || !ok {
+		t.Fatalf("查询 legacyDisk 失败: ok=%v err=%v", ok, err)
+	}
+	if gotLegacy.Label != wantLegacyLabel {
+		t.Fatalf("旧版 /dev/sdX 备注名应自动同步为 %q，实际=%q", wantLegacyLabel, gotLegacy.Label)
+	}
+	if id, err := ReadIdentityFile(slot1); err != nil || id == nil || id.Label != wantLegacyLabel {
+		t.Fatalf("根目录 .minio_dl_disk.json 应同步更新为 %q，实际=%+v err=%v", wantLegacyLabel, id, err)
+	}
+	if synced[legacyDisk.DiskUUID] != wantLegacyLabel {
+		t.Fatalf("期望触发热更新回调 %q，实际=%v", wantLegacyLabel, synced)
+	}
+
+	gotCustom, ok, err := store.GetRegisteredDisk(ctx, customDisk.DiskUUID)
+	if err != nil || !ok {
+		t.Fatalf("查询 customDisk 失败: ok=%v err=%v", ok, err)
+	}
+	if gotCustom.Label != "硬盘盒2号位" {
+		t.Fatalf("用户自定义名称不应被改写，实际=%q", gotCustom.Label)
+	}
+	if _, called := synced[customDisk.DiskUUID]; called {
+		t.Fatalf("未变更名称的磁盘不应触发回调")
+	}
+}

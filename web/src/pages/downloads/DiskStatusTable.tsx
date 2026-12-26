@@ -13,6 +13,7 @@ import { BytesText, formatBytes } from '../../components/BytesText';
 import { DurationText, formatFinishClockTime } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
+import { resolveDiskBadgeDisplay } from './diskDisplayState';
 
 /** 多盘紧凑表格视图属性 */
 export interface DiskStatusTableProps {
@@ -41,16 +42,21 @@ interface DiskCellProps {
 }
 
 /** 磁盘标识列：仅订阅离散标量，正常下载中 0 重渲染 */
-const DiskIdentityCell: React.FC<{ runId: string; disk: DownloadRunDisk }> = React.memo(({ runId, disk }) => {
+const DiskIdentityCell: React.FC<DiskCellProps> = React.memo(({ runId, runStatus, disk }) => {
   const key = `${runId}::${disk.disk_uuid}`;
+  const isLive = useTelemetryStore(
+    (s) => (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(s.diskByKey[key]),
+  );
   const label = useTelemetryStore((s) => s.diskByKey[key]?.label ?? disk.label);
   const mountPoint = useTelemetryStore((s) => s.diskByKey[key]?.mount_point ?? disk.mount_point);
+  const state = useTelemetryStore((s) => s.diskByKey[key]?.runtime_state ?? disk.runtime_state);
   const mediaType = useTelemetryStore((s) => s.diskByKey[key]?.media_type ?? '');
   const serialActive = useTelemetryStore((s) => Boolean(s.diskByKey[key]?.serial_write_active));
+  const badgeInfo = resolveDiskBadgeDisplay(runStatus, state, isLive, disk);
 
   return (
     <Space size={4} wrap={false} style={{ maxWidth: 210 }}>
-      <Tooltip title={`${label} (${mountPoint})`}>
+      <Tooltip title={`${label} (${badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint})`}>
         <strong style={{ whiteSpace: 'nowrap' }}>{label}</strong>
       </Tooltip>
       {mediaType === 'HDD' ? (
@@ -67,28 +73,50 @@ const DiskIdentityCell: React.FC<{ runId: string; disk: DownloadRunDisk }> = Rea
           串行
         </Tag>
       ) : null}
-      <Typography.Text type="secondary" ellipsis style={{ fontSize: 11, maxWidth: 96 }} title={mountPoint}>
-        {mountPoint}
-      </Typography.Text>
+      <Tooltip
+        title={
+          badgeInfo.isStaleMount
+            ? `历史挂载点：${mountPoint}（${badgeInfo.tooltip || '原盘当前不在位'}）`
+            : mountPoint
+        }
+      >
+        <Typography.Text
+          type="secondary"
+          ellipsis
+          style={{ fontSize: 11, maxWidth: 108, opacity: badgeInfo.isStaleMount ? 0.72 : 1 }}
+        >
+          {badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint}
+        </Typography.Text>
+      </Tooltip>
     </Space>
   );
 });
 
 /** 状态列：仅订阅状态与重连倒计时标量，正常在线时 0 重渲染 */
-const DiskStateCell: React.FC<{ runId: string; disk: DownloadRunDisk }> = React.memo(({ runId, disk }) => {
+const DiskStateCell: React.FC<DiskCellProps> = React.memo(({ runId, runStatus, disk }) => {
   const key = `${runId}::${disk.disk_uuid}`;
+  const isLive = useTelemetryStore(
+    (s) => (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(s.diskByKey[key]),
+  );
   const state = useTelemetryStore((s) => s.diskByKey[key]?.runtime_state ?? disk.runtime_state);
   const lastError = useTelemetryStore((s) => s.diskByKey[key]?.last_error ?? '');
   const remainSec = useTelemetryStore((s) => s.diskByKey[key]?.reconnect_remain_sec ?? 0);
+  const badgeInfo = resolveDiskBadgeDisplay(runStatus, state, isLive, disk, lastError);
 
   return (
     <Space size={4}>
-      <Tooltip title={lastError || undefined}>
+      <Tooltip title={badgeInfo.tooltip}>
         <span>
-          <StatusTag status={state} />
+          {badgeInfo.customLabel ? (
+            <Tag color={badgeInfo.customColor} style={{ marginInlineEnd: 0 }}>
+              {badgeInfo.customLabel}
+            </Tag>
+          ) : (
+            <StatusTag status={state} />
+          )}
         </span>
       </Tooltip>
-      {state === 'WAITING_RECONNECT' && remainSec >= 0 ? (
+      {isLive && state === 'WAITING_RECONNECT' && remainSec >= 0 ? (
         <span className="tabular-nums" style={{ fontSize: 11, color: '#d46b08' }}>
           {remainSec}s
         </span>
@@ -367,14 +395,14 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
       {
         title: '磁盘 / 挂载点',
         key: 'disk',
-        width: 220,
-        render: (_, rd) => <DiskIdentityCell runId={runId} disk={rd} />,
+        width: 230,
+        render: (_, rd) => <DiskIdentityCell runId={runId} runStatus={runStatus} disk={rd} />,
       },
       {
         title: '状态',
         key: 'state',
-        width: 110,
-        render: (_, rd) => <DiskStateCell runId={runId} disk={rd} />,
+        width: 142,
+        render: (_, rd) => <DiskStateCell runId={runId} runStatus={runStatus} disk={rd} />,
       },
       {
         title: '速率 / 并发',

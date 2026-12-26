@@ -911,3 +911,99 @@ func TestReassignSkipsOldWorkerWhenSameMountPointSwappedToNewDisk(t *testing.T) 
 		t.Fatalf("未找到待分配条目 ep_rest")
 	}
 }
+
+func TestIdleOnlineWorkerSampleTelemetryDetectsSwappedDiskAndMarksOffline(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	slot := filepath.Join(tmpDir, "temdata_idle")
+	if err := os.MkdirAll(slot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dOld, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: slot, Label: "已下完旧盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_idle_swap", Name: "运行中空闲盘换盘检测测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_done", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_done", LocalRelPath: "g1/ep_done", ExpectedSize: 1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_idle_swap"
+	runDisk := model.DownloadRunDisk{
+		RunID: runID, DiskUUID: dOld.DiskUUID, Label: dOld.Label, MountPoint: slot, DataRoot: dOld.DataRoot,
+		PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: 1024, WrittenBytes: 1024,
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "空闲盘换盘检测",
+		Status: model.RunStatusRunning, TotalItems: 1, CompletedItems: 1, ExpectedBytes: 1024, DownloadedBytes: 1024, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{runDisk}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOld.DiskUUID, LocalRelPath: "g1/ep_done", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:         dlMgr,
+		runID:       runID,
+		runName:     "空闲盘换盘检测",
+		totalItems:  1,
+		status:      model.RunStatusRunning,
+		workers:     make(map[string]*DiskWorker),
+		workerOrder: []string{dOld.DiskUUID},
+		runCtx:      runCtx,
+		cancelFunc:  cancel,
+	}
+	w := NewDiskWorker(ar, runDisk, 0, 2, nil)
+	ar.workers[dOld.DiskUUID] = w
+
+	// 1. 换盘前采样：应保持 ONLINE 并正常返回空间容量
+	t0 := time.Now()
+	telBefore := w.SampleTelemetry(t0)
+	if telBefore.RuntimeState != model.DiskStateOnline || telBefore.TotalBytes <= 0 {
+		t.Fatalf("换盘前空闲盘应为 ONLINE 且带容量信息，实际=%+v", telBefore)
+	}
+
+	// 2. 同挂载点换上新盘（覆盖新 UUID）
+	if err := os.Remove(filepath.Join(slot, disk.IdentityFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: slot, Label: "同槽新盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 推进超过 3 秒空闲复核窗口后采样：应自动转 OFFLINE，且不再错显新盘空间与 IO
+	telAfter := w.SampleTelemetry(t0.Add(idleMountVerifyInterval + time.Second))
+	if telAfter.RuntimeState != model.DiskStateOffline {
+		t.Fatalf("同挂载点换盘后空闲盘应自动转为 OFFLINE，实际=%+v", telAfter)
+	}
+	if telAfter.TotalBytes != 0 || telAfter.FreeBytes != 0 || telAfter.IO != nil {
+		t.Fatalf("转为 OFFLINE 后不应再错显新盘空间与 IO，实际 total=%d free=%d io=%+v", telAfter.TotalBytes, telAfter.FreeBytes, telAfter.IO)
+	}
+	if telAfter.LastError == "" {
+		t.Fatalf("转为 OFFLINE 后应记录换盘离线原因")
+	}
+
+	detail, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Disks) != 1 || detail.Disks[0].RuntimeState != model.DiskStateOffline {
+		t.Fatalf("SQLite download_run_disks 应同步更新为 OFFLINE，实际=%+v", detail.Disks)
+	}
+}

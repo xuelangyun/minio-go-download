@@ -40,6 +40,9 @@ func (s *Server) handleRegisterDisk(c *gin.Context) {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.dlMgr != nil {
+		s.dlMgr.ApplyDiskConfigUpdate(view.DiskUUID, view.Label, view.MaxConcurrency, view.ReserveBytes)
+	}
 	writeOK(c, view)
 }
 
@@ -57,7 +60,7 @@ func (s *Server) handleUpdateDisk(c *gin.Context) {
 		return
 	}
 	if s.dlMgr != nil {
-		s.dlMgr.ApplyDiskConfigUpdate(view.DiskUUID, view.MaxConcurrency, view.ReserveBytes)
+		s.dlMgr.ApplyDiskConfigUpdate(view.DiskUUID, view.Label, view.MaxConcurrency, view.ReserveBytes)
 	}
 	writeOK(c, view)
 }

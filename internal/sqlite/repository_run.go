@@ -432,7 +432,8 @@ func (s *Store) GetDownloadRunDetail(ctx context.Context, runID string) (model.D
 	}
 
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT d.id, d.run_id, d.disk_uuid, COALESCE(rd.label, d.disk_uuid), d.mount_point,
+		SELECT d.id, d.run_id, d.disk_uuid, COALESCE(rd.label, d.disk_uuid),
+			CASE WHEN rd.mount_point IS NOT NULL AND rd.mount_point <> '' THEN rd.mount_point ELSE d.mount_point END,
 			d.data_root, d.priority_order, d.runtime_state, d.assigned_items,
 			d.completed_items, d.assigned_bytes, d.written_bytes
 		FROM download_run_disks d

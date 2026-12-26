@@ -20,6 +20,8 @@ const (
 	diskQueuePageSize = 2000
 	// diskQueueRefillLowWater 单盘内存队列低于该水位时自动续拉下一页。
 	diskQueueRefillLowWater = 200
+	// idleMountVerifyInterval 运行中已下完队列的空闲 ONLINE 盘低频复核挂载与身份的周期，防止直接同挂载点换盘后错显新盘指标。
+	idleMountVerifyInterval = 3 * time.Second
 )
 
 // diskEvictRequest 人工热移出单盘并改派其未完成项的同步请求。
@@ -60,6 +62,7 @@ type DiskWorker struct {
 	reconnectUnlimited    bool
 	activeStartedAt       time.Time // 本盘最近一次进入 ONLINE 的起点时刻（用于单盘 ETA 均速兜底）
 	activeStartBytes      int64     // 本盘最近一次进入 ONLINE 时的累计已写字节基线
+	lastIdleVerifyAt      time.Time // 空闲 ONLINE 盘最近一次低频复核挂载完整性与身份的时刻
 	queue                 []model.DownloadRunItemView
 	inFlight              map[int64]model.DownloadRunItemView
 	queuedIDs             map[int64]struct{}
@@ -136,6 +139,7 @@ func NewDiskWorker(
 		state:            diskRec.RuntimeState,
 		activeStartedAt:  now,
 		activeStartBytes: diskRec.WrittenBytes,
+		lastIdleVerifyAt: now,
 		runDone:          make(chan struct{}),
 		queue:            make([]model.DownloadRunItemView, 0, len(initialItems)),
 		inFlight:      make(map[int64]model.DownloadRunItemView),
@@ -286,14 +290,18 @@ func (w *DiskWorker) ApplyTuning(t model.DownloadTuningConfig) {
 	w.signalNotify()
 }
 
-// ApplyDiskConfig 运行时热更新单盘大文件并发写流数与安全预留空间，立即生效无需暂停批次。
-func (w *DiskWorker) ApplyDiskConfig(maxConcurrency int, reserveBytes int64) {
+// ApplyDiskConfig 运行时热更新单盘备注名、大文件并发写流数与安全预留空间，立即生效无需暂停批次。
+func (w *DiskWorker) ApplyDiskConfig(label string, maxConcurrency int, reserveBytes int64) {
 	if maxConcurrency < 1 {
 		maxConcurrency = 1
 	} else if maxConcurrency > 16 {
 		maxConcurrency = 16
 	}
+	trimmedLabel := strings.TrimSpace(label)
 	w.mu.Lock()
+	if trimmedLabel != "" {
+		w.label = trimmedLabel
+	}
 	w.concurrency = maxConcurrency
 	if reserveBytes >= 0 {
 		w.reserveBytes = reserveBytes
@@ -301,6 +309,17 @@ func (w *DiskWorker) ApplyDiskConfig(maxConcurrency int, reserveBytes int64) {
 	w.mu.Unlock()
 	w.largeFileSem.SetLimit(maxConcurrency)
 	w.signalNotify()
+}
+
+// ApplyLabel 运行时热更新单盘显示备注名（改名或重启自动同步后即时反映到 SSE 遥测）。
+func (w *DiskWorker) ApplyLabel(label string) {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" {
+		return
+	}
+	w.mu.Lock()
+	w.label = trimmed
+	w.mu.Unlock()
 }
 
 // SetBenchmarkSpeed 记录最近一次单盘顺序写基准测速值（MB/s），供前端监控判读 SSD 负载参考。
@@ -906,6 +925,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	curBytes := w.writtenBytes.Load()
 
 	w.mu.Lock()
+	label := w.label
 	state := w.state
 	mp := w.mountPoint
 	mt := w.mediaType
@@ -916,6 +936,13 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	activeStartedAt := w.activeStartedAt
 	activeStartBytes := w.activeStartBytes
 	hasPending := len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted
+	needIdleVerify := false
+	if state == model.DiskStateOnline && !hasPending && strings.TrimSpace(mp) != "" {
+		if w.lastIdleVerifyAt.IsZero() || now.Sub(w.lastIdleVerifyAt) >= idleMountVerifyInterval {
+			w.lastIdleVerifyAt = now
+			needIdleVerify = true
+		}
+	}
 	remainSec := 0
 	if state == model.DiskStateWaitingReconnect {
 		if w.reconnectUnlimited {
@@ -929,6 +956,17 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 		}
 	}
 	w.mu.Unlock()
+
+	// 运行中批次里已下完队列的空闲盘低频复核设备号与盘根身份，检测到直接拔盘或同挂载点换新盘后立即转 OFFLINE，避免错显新盘空间与 IO
+	if needIdleVerify {
+		if vErr := w.VerifyMountAndIdentity(); vErr != nil {
+			offlineReason := fmt.Sprintf("检测到原盘已卸载或同挂载点已换新盘: %v", vErr)
+			if w.MarkOffline(offlineReason) {
+				state = model.DiskStateOffline
+				lastErr = offlineReason
+			}
+		}
+	}
 
 	var bufUsed, bufCap, serialPending int64
 	serialActive := false
@@ -982,7 +1020,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 
 	return model.DiskTelemetry{
 		DiskUUID:           w.diskUUID,
-		Label:              w.label,
+		Label:              label,
 		MountPoint:         mp,
 		MediaType:          mt,
 		BenchmarkSpeedMBps: benchSpeed,

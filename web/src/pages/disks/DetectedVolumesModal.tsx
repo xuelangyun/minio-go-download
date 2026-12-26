@@ -19,6 +19,25 @@ export interface DetectedVolumesModalProps {
 
 const DEFAULT_RESERVE = 5 * 1024 * 1024 * 1024;
 
+/** 生成稳定的一键注册默认备注名：Linux 跳过易变的 /dev/sdX 块设备路径，改用介质+挂载目录名 */
+function buildDefaultDiskLabel(vol: DetectedVolume): string {
+  const isHDD = vol.media_type === 'HDD';
+  const prefix = isHDD ? 'HDD' : 'SSD';
+  const existingLabel = (vol.identity?.label ?? '').trim();
+  if (existingLabel && !existingLabel.startsWith('/dev/')) {
+    return existingLabel;
+  }
+  const devName = (vol.device_name ?? '').trim();
+  // Linux 的 device_name 是 /dev/sdX 等内核块设备名，重启/热插拔极易变化，不写入固定备注名
+  if (devName && !devName.startsWith('/dev/')) {
+    return `${devName} (${vol.mount_point})`;
+  }
+  const trimmedMount = vol.mount_point.replace(/[\\/]+$/, '');
+  const segments = trimmedMount.split(/[\\/]/).filter(Boolean);
+  const leaf = segments[segments.length - 1] || trimmedMount.replace(/[:\\/]/g, '');
+  return `${prefix}-${leaf || 'disk'}`;
+}
+
 /** 实时扫描 Windows 盘符 / Linux 挂载点并一键注册（系统盘锁定置灰） */
 export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   open,
@@ -66,10 +85,7 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
     setSubmittingMount(vol.mount_point);
     try {
       const isHDD = vol.media_type === 'HDD';
-      const prefix = isHDD ? 'HDD' : 'SSD';
-      const label = vol.device_name
-        ? `${vol.device_name} (${vol.mount_point})`
-        : `${prefix}-${vol.mount_point.replace(/[:\\/]/g, '')}`;
+      const label = buildDefaultDiskLabel(vol);
       await registerDisk({
         mount_point: vol.mount_point,
         label,

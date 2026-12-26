@@ -12,6 +12,7 @@ import { BytesText, formatBytes } from '../../components/BytesText';
 import { DurationText, formatFinishClockTime } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
+import { isTerminalRunStatus, resolveDiskBadgeDisplay } from './diskDisplayState';
 
 /** 单盘状态卡片属性 */
 export interface DiskStatusCardProps {
@@ -86,15 +87,21 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
 
   // 仅当批次状态为活跃且后端 SSE 已上报该盘实时遥测（确认在 activeRuns 运行中）时，才启用单盘运行态操作按钮
   const isRunActive = (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(live);
+  const isRunTerminal = isTerminalRunStatus(runStatus);
   const canRemoveFromRun =
     runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK' || runStatus === 'PAUSED';
   const isDiskDone = assigned > 0 && completed >= assigned && (!isRunActive || etaSeconds === 0);
   const showETA = isRunActive && state === 'ONLINE' && !isDiskDone && etaSeconds > 0;
   const finishClock = showETA ? formatFinishClockTime(etaSeconds) : '';
   const showMountInHeader = shouldShowMountBadge(label, mountPoint);
+  const badgeInfo = resolveDiskBadgeDisplay(runStatus, state, isRunActive, fallbackDisk, lastError);
 
   const progressStatus =
-    state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isRunActive && !isDiskDone ? 'active' : 'normal';
+    state === 'OFFLINE' || (!isRunTerminal && badgeInfo.isInactiveAbsent)
+      ? 'exception'
+      : state === 'ONLINE' && isRunActive && !isDiskDone
+        ? 'active'
+        : 'normal';
 
   const ioAnalysis = analyzeDiskIO(io, mediaType, benchmarkSpeed);
   const ioHighLatency = ioAnalysis.highLatency;
@@ -110,12 +117,30 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
 
   // 计算右下角状态诊断文本（固定占位，避免不同状态卡片高度跳动）
   const diagInfo = React.useMemo((): { text: string; color: string } => {
+    if (isRunTerminal) {
+      if (badgeInfo.isInactiveAbsent) {
+        return {
+          text: fallbackDisk.disk_offline_reason || '原盘已换/离线（历史）',
+          color: 'var(--text-secondary)',
+        };
+      }
+      return {
+        text: fallbackDisk.disk_online ? '已归档（原盘在位）' : '已归档快照',
+        color: 'var(--text-secondary)',
+      };
+    }
+    if (!isRunActive && badgeInfo.isInactiveAbsent) {
+      return {
+        text: fallbackDisk.disk_offline_reason || '原盘离线/已换盘，请插回或移出',
+        color: '#cf1322',
+      };
+    }
     if (state === 'PAUSED') return { text: '已暂停，队列保留', color: 'var(--text-secondary)' };
     if (state === 'WAITING_RECONNECT') return { text: '掉线等待原盘重连', color: '#d46b08' };
     if (state === 'OFFLINE') return { text: lastError || '已离线，可探测或移出', color: '#cf1322' };
     if (state === 'FULL') return { text: '触及预留水位已停写', color: '#d46b08' };
     if (isDiskDone) return { text: '交付就绪', color: '#52c41a' };
-    if (!isRunActive) return { text: '批次未运行（快照）', color: 'var(--text-secondary)' };
+    if (!isRunActive) return { text: '批次未运行（待恢复）', color: 'var(--text-secondary)' };
     if (io?.supported && ioAnalysis.congested) {
       return { text: '排队拥堵，建议减并发', color: '#d46b08' };
     }
@@ -130,9 +155,28 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     }
     if (state === 'ONLINE') return { text: '写入健康', color: '#52c41a' };
     return { text: '就绪待命', color: 'var(--text-secondary)' };
-  }, [state, lastError, isRunActive, isDiskDone, io, ioAnalysis.congested, mediaType, lowFreeWarn, reserveBytes]);
+  }, [
+    isRunTerminal,
+    badgeInfo.isInactiveAbsent,
+    fallbackDisk.disk_offline_reason,
+    fallbackDisk.disk_online,
+    state,
+    lastError,
+    isRunActive,
+    isDiskDone,
+    io,
+    ioAnalysis.congested,
+    mediaType,
+    lowFreeWarn,
+    reserveBytes,
+  ]);
 
   const speedSubText = React.useMemo(() => {
+    if (isRunTerminal) {
+      if (badgeInfo.isInactiveAbsent) return '已归档·原盘离线';
+      return isDiskDone ? '已归档·已完成' : '已归档';
+    }
+    if (!isRunActive && badgeInfo.isInactiveAbsent) return '原盘离线/已换盘';
     if (isDiskDone) return '本盘已完成';
     if (state === 'FULL') return '已满停写';
     if (state === 'PAUSED') return '已暂停';
@@ -140,15 +184,26 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     if (state === 'WAITING_RECONNECT') return '等待重连';
     if (serialWriteActive && serialPendingJobs > 0) return `活跃 ${activeFiles} 路 · 队 ${serialPendingJobs}`;
     return `活跃 ${activeFiles} 路`;
-  }, [isDiskDone, state, serialWriteActive, serialPendingJobs, activeFiles]);
+  }, [
+    isRunTerminal,
+    isRunActive,
+    badgeInfo.isInactiveAbsent,
+    isDiskDone,
+    state,
+    serialWriteActive,
+    serialPendingJobs,
+    activeFiles,
+  ]);
 
   const footerMetaText = React.useMemo(() => {
     const parts: string[] = [];
     if (io?.device_name) parts.push(io.device_name);
-    if (mountPoint) parts.push(mountPoint);
+    if (mountPoint) {
+      parts.push(badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint);
+    }
     if (benchmarkSpeed > 0) parts.push(`基准 ${benchmarkSpeed.toFixed(0)} MB/s`);
     return parts.join(' · ');
-  }, [io?.device_name, mountPoint, benchmarkSpeed]);
+  }, [io?.device_name, mountPoint, badgeInfo.isStaleMount, benchmarkSpeed]);
 
   const handleTogglePause = async (pause: boolean) => {
     setToggling(true);
@@ -209,34 +264,60 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
               </Tooltip>
             ) : null}
             {showMountInHeader ? (
-              <Tooltip title={`挂载点：${mountPoint}`}>
+              <Tooltip
+                title={
+                  badgeInfo.isStaleMount
+                    ? `历史挂载点：${mountPoint}（${badgeInfo.tooltip || '原盘当前不在位'}）`
+                    : `挂载点：${mountPoint}`
+                }
+              >
                 <span
                   style={{
                     fontSize: 11,
                     color: 'var(--text-secondary)',
+                    opacity: badgeInfo.isStaleMount ? 0.72 : 1,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {mountPoint}
+                  {badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint}
                 </span>
               </Tooltip>
             ) : null}
           </div>
         }
-        extra={<StatusTag status={state} />}
+        extra={
+          badgeInfo.customLabel ? (
+            <Tooltip title={badgeInfo.tooltip}>
+              <Tag color={badgeInfo.customColor} style={{ marginInlineEnd: 0 }}>
+                {badgeInfo.customLabel}
+              </Tag>
+            </Tooltip>
+          ) : badgeInfo.tooltip ? (
+            <Tooltip title={badgeInfo.tooltip}>
+              <span>
+                <StatusTag status={state} />
+              </span>
+            </Tooltip>
+          ) : (
+            <StatusTag status={state} />
+          )
+        }
         style={{
-          borderColor:
-            state === 'WAITING_RECONNECT'
-              ? '#faad14'
-              : state === 'OFFLINE'
-                ? '#ff4d4f'
-                : state === 'PAUSED'
-                  ? 'var(--border-strong)'
-                  : isDiskDone
-                    ? '#52c41a'
-                    : undefined,
+          borderColor: isRunTerminal
+            ? undefined
+            : !isRunActive && badgeInfo.isInactiveAbsent
+              ? '#ff4d4f'
+              : state === 'WAITING_RECONNECT'
+                ? '#faad14'
+                : state === 'OFFLINE'
+                  ? '#ff4d4f'
+                  : state === 'PAUSED'
+                    ? 'var(--border-strong)'
+                    : isDiskDone
+                      ? '#52c41a'
+                      : undefined,
         }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, flex: 1 }}>

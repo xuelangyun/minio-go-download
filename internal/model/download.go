@@ -106,18 +106,20 @@ type DownloadRunSummary struct {
 
 // DownloadRunDisk 批次绑定磁盘持久化记录。
 type DownloadRunDisk struct {
-	ID             int64  `json:"id"`              // 自增主键
-	RunID          string `json:"run_id"`          // 所属批次 ID
-	DiskUUID       string `json:"disk_uuid"`       // 绑定磁盘 UUID
-	Label          string `json:"label"`           // 磁盘备注名（展示用）
-	MountPoint     string `json:"mount_point"`     // 运行时挂载点快照
-	DataRoot       string `json:"data_root"`       // 实际数据根目录
-	PriorityOrder  int    `json:"priority_order"`  // 调度优先级（越小越先选）
-	RuntimeState   string `json:"runtime_state"`   // 运行状态枚举
-	AssignedItems  int64  `json:"assigned_items"`  // 分配条目数
-	CompletedItems int64  `json:"completed_items"` // 完成条目数
-	AssignedBytes  int64  `json:"assigned_bytes"`  // 分配预估字节
-	WrittenBytes   int64  `json:"written_bytes"`   // 实际写入字节
+	ID                int64  `json:"id"`                            // 自增主键
+	RunID             string `json:"run_id"`                        // 所属批次 ID
+	DiskUUID          string `json:"disk_uuid"`                     // 绑定磁盘 UUID
+	Label             string `json:"label"`                         // 磁盘备注名（展示用）
+	MountPoint        string `json:"mount_point"`                   // 运行时挂载点快照
+	DataRoot          string `json:"data_root"`                     // 实际数据根目录
+	PriorityOrder     int    `json:"priority_order"`                // 调度优先级（越小越先选）
+	RuntimeState      string `json:"runtime_state"`                 // 运行状态枚举
+	AssignedItems     int64  `json:"assigned_items"`                // 分配条目数
+	CompletedItems    int64  `json:"completed_items"`               // 完成条目数
+	AssignedBytes     int64  `json:"assigned_bytes"`                // 分配预估字节
+	WrittenBytes      int64  `json:"written_bytes"`                 // 实际写入字节
+	DiskOnline        *bool  `json:"disk_online,omitempty"`         // 非活跃批次详情接口实时核验该 UUID 物理盘当前是否在位
+	DiskOfflineReason string `json:"disk_offline_reason,omitempty"` // 实时核验不在位原因（如已换盘/未挂载）
 }
 
 // DownloadRunDetail 单批次详情与绑定磁盘列表。
