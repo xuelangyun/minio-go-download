@@ -73,6 +73,8 @@ export interface ActiveRunTelemetry {
   failed_items: number;
   /** 未分配挂起条数 */
   unassigned_items?: number;
+  /** 未分配挂起预估字节 */
+  unassigned_bytes?: number;
   /** 预估总字节 */
   expected_bytes: number;
   /** 已下载字节 */

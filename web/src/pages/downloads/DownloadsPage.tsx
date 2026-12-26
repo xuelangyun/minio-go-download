@@ -604,7 +604,10 @@ export const DownloadsPage: React.FC = () => {
               <DiskStatusTable
                 runId={detail.run.run_id}
                 runStatus={curStatus}
+                runSummary={detail.run}
                 disks={detail.disks}
+                fallbackUnassignedItems={detail.unassigned_items ?? 0}
+                fallbackUnassignedBytes={detail.unassigned_bytes ?? 0}
                 onForceFailover={handleForceFailover}
                 onRetryOnline={handleRetryOnline}
                 onPauseDisk={handlePauseDisk}
@@ -617,7 +620,10 @@ export const DownloadsPage: React.FC = () => {
               <DiskSummaryBar
                 runId={detail.run.run_id}
                 runStatus={curStatus}
+                runSummary={detail.run}
                 disks={detail.disks}
+                fallbackUnassignedItems={detail.unassigned_items ?? 0}
+                fallbackUnassignedBytes={detail.unassigned_bytes ?? 0}
               />
               <div className="disk-card-grid">
                 {detail.disks.map((d) => (

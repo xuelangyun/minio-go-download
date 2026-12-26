@@ -39,6 +39,7 @@ type ActiveRunTelemetry struct {
 	SkippedEmptyItems int64           `json:"skipped_empty_items"` // 空目录跳过条数
 	FailedItems       int64           `json:"failed_items"`        // 失败条数
 	UnassignedItems   int64           `json:"unassigned_items"`    // 未分配挂起条数
+	UnassignedBytes   int64           `json:"unassigned_bytes"`    // 未分配挂起预估字节
 	ExpectedBytes     int64           `json:"expected_bytes"`      // 预估总字节
 	DownloadedBytes   int64           `json:"downloaded_bytes"`    // 累计已写字节
 	ETASeconds        int64           `json:"eta_seconds"`         // 预计剩余秒数（-1 表示未知）

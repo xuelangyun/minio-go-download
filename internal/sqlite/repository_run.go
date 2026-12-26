@@ -458,10 +458,23 @@ func (s *Store) GetDownloadRunDetail(ctx context.Context, runID string) (model.D
 		}
 		disks = append(disks, d)
 	}
+	if err := rows.Err(); err != nil {
+		return model.DownloadRunDetail{}, err
+	}
+	// 独立查询未分配 PENDING 条数与预估字节（命中 idx_run_items_dispatch 前缀索引），供前端精确核对总大小
+	var unassignedItems, unassignedBytes int64
+	_ = s.readDB.QueryRowContext(ctx, `
+		SELECT COUNT(1), COALESCE(SUM(expected_bytes), 0)
+		FROM download_run_items
+		WHERE run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ''
+	`, runID).Scan(&unassignedItems, &unassignedBytes)
+
 	return model.DownloadRunDetail{
-		Run:   run,
-		Disks: disks,
-	}, rows.Err()
+		Run:             run,
+		Disks:           disks,
+		UnassignedItems: unassignedItems,
+		UnassignedBytes: unassignedBytes,
+	}, nil
 }
 
 // ListDownloadRunItems 按条件分页查询下载批次明细（静态字段经 manifest_items 关联，常规筛选走索引计数）。
@@ -571,10 +584,16 @@ func (s *Store) ResetRunDownloadingToPending(ctx context.Context, runID string) 
 	return err
 }
 
-// GetRunPendingCountsByDisk 统计批次下各磁盘（含空串未分配）当前待执行 PENDING 条目数（走覆盖索引，避免全量加载明细）。
-func (s *Store) GetRunPendingCountsByDisk(ctx context.Context, runID string) (map[string]int64, error) {
+// DiskPendingStats 单盘待执行 PENDING 条目数与预估字节汇总。
+type DiskPendingStats struct {
+	Count         int64
+	ExpectedBytes int64
+}
+
+// GetRunPendingStatsByDisk 统计批次下各磁盘（含空串未分配）当前待执行 PENDING 条目数与预估字节。
+func (s *Store) GetRunPendingStatsByDisk(ctx context.Context, runID string) (map[string]DiskPendingStats, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT assigned_disk_uuid, COUNT(1)
+		SELECT assigned_disk_uuid, COUNT(1), COALESCE(SUM(expected_bytes), 0)
 		FROM download_run_items
 		WHERE run_id = ? AND status = 'PENDING'
 		GROUP BY assigned_disk_uuid
@@ -584,16 +603,29 @@ func (s *Store) GetRunPendingCountsByDisk(ctx context.Context, runID string) (ma
 	}
 	defer rows.Close()
 
-	res := make(map[string]int64)
+	res := make(map[string]DiskPendingStats)
 	for rows.Next() {
 		var du string
-		var cnt int64
-		if err := rows.Scan(&du, &cnt); err != nil {
+		var st DiskPendingStats
+		if err := rows.Scan(&du, &st.Count, &st.ExpectedBytes); err != nil {
 			return nil, err
 		}
-		res[du] = cnt
+		res[du] = st
 	}
 	return res, rows.Err()
+}
+
+// GetRunPendingCountsByDisk 统计批次下各磁盘（含空串未分配）当前待执行 PENDING 条目数（走覆盖索引，避免全量加载明细）。
+func (s *Store) GetRunPendingCountsByDisk(ctx context.Context, runID string) (map[string]int64, error) {
+	stats, err := s.GetRunPendingStatsByDisk(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	res := make(map[string]int64, len(stats))
+	for du, st := range stats {
+		res[du] = st.Count
+	}
+	return res, nil
 }
 
 // UnassignDiskPendingItems 将离线或未知磁盘名下的全部 PENDING 条目在 SQLite 内部一次性置为未分配（assigned_disk_uuid = ''）。

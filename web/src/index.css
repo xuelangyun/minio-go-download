@@ -210,53 +210,113 @@ body,
   box-sizing: border-box;
 }
 
-/* 目标磁盘监控双行合计条（卡片视图：含已完成 / 正在执行） */
-.disk-summary-bar {
+/* 目标磁盘监控三列等高合计面板（卡片视图：已经下载 / 正在下载 / 全批合计） */
+.disk-summary-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 12px;
+  gap: 8px;
+  padding: 10px 12px;
   border-radius: 8px;
   background: var(--surface-elevated);
   border: 1px solid var(--border-subtle);
 }
 
-.disk-summary-row {
+.disk-summary-header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 18px;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.disk-summary-header-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.disk-summary-title {
   font-size: 12px;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
-.disk-summary-row-active {
-  padding-top: 6px;
-  border-top: 1px dashed var(--border-subtle);
+.disk-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }
 
-.disk-summary-label {
-  display: inline-flex;
-  align-items: center;
+@media (max-width: 1080px) {
+  .disk-summary-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.disk-summary-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
   gap: 6px;
-  min-width: 146px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.disk-summary-card-head,
+.disk-summary-card-main,
+.disk-summary-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
 }
 
 .disk-summary-count {
   font-size: 11px;
   color: var(--text-secondary);
-}
-
-.disk-summary-item {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
   white-space: nowrap;
 }
 
-.disk-summary-key {
+.disk-summary-primary {
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.disk-summary-sep {
+  margin: 0 5px;
+  color: var(--text-secondary);
+}
+
+.disk-summary-accent {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.disk-summary-card-foot {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.disk-summary-foot-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.disk-summary-foot-right {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .disk-table-summary-row > td {

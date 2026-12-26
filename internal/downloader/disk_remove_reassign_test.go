@@ -1007,3 +1007,88 @@ func TestIdleOnlineWorkerSampleTelemetryDetectsSwappedDiskAndMarksOffline(t *tes
 		t.Fatalf("SQLite download_run_disks 应同步更新为 OFFLINE，实际=%+v", detail.Disks)
 	}
 }
+
+func TestRunSizeReconciliationWithOfflineDiskAndUnassignedBytes(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirOff := filepath.Join(tmpDir, "disk_offline_reconcile")
+	if err := os.MkdirAll(dirOff, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dOff, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirOff, Label: "停用离线盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_reconcile_bytes", Name: "总大小独立对账测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		// 已完成项：预估 1000B，实际写入 1200B（模拟 PG 预估与 MinIO 真实大小不同）
+		{EpisodeID: "ep_done", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_done", LocalRelPath: "g1/ep_done", ExpectedSize: 1000},
+		// 仍在离线盘上的待下项：预估 3000B，启动恢复时应退回待分配
+		{EpisodeID: "ep_pend", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_pend", LocalRelPath: "g1/ep_pend", ExpectedSize: 3000},
+		// 原本就未分配的待下项：预估 6000B
+		{EpisodeID: "ep_unassigned", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g2", FolderName: "ep_unassigned", LocalRelPath: "g2/ep_unassigned", ExpectedSize: 6000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_reconcile_bytes"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "对账测试批次",
+		Status: model.RunStatusPaused, TotalItems: 3, CompletedItems: 1, ExpectedBytes: 10000, DownloadedBytes: 1200, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dOff.DiskUUID, Label: dOff.Label, MountPoint: dirOff, DataRoot: dOff.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 2, CompletedItems: 1, AssignedBytes: 4000, WrittenBytes: 1200},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOff.DiskUUID, LocalRelPath: "g1/ep_done", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 1000, ActualBytes: 1200, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dOff.DiskUUID, LocalRelPath: "g1/ep_pend", Status: model.ItemStatusPending, ExpectedBytes: 3000, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[2].ID, AssignedDiskUUID: "", LocalRelPath: "g2/ep_unassigned", Status: model.ItemStatusPending, ExpectedBytes: 6000, TaskGroup: "g2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动恢复：停用盘 dOff 的 ep_pend(3000B) 退回待分配；dOff 保留 ep_done(expected=1000B, actual=1200B)
+	if err := dlMgr.ResumeRun(ctx, runID); err != nil {
+		t.Fatalf("ResumeRun 失败: %v", err)
+	}
+	defer func() {
+		_ = dlMgr.PauseRun(context.Background(), runID)
+	}()
+
+	tels := dlMgr.ActiveRunsTelemetry()
+	if len(tels) != 1 {
+		t.Fatalf("期望 1 条活跃遥测，实际=%d", len(tels))
+	}
+	tel := tels[0]
+	if tel.UnassignedItems != 2 || tel.UnassignedBytes != 9000 {
+		t.Fatalf("期望待分配 2 条 / 9000B，实际 items=%d bytes=%d", tel.UnassignedItems, tel.UnassignedBytes)
+	}
+	if len(tel.Disks) != 1 {
+		t.Fatalf("期望 1 块盘遥测，实际=%d", len(tel.Disks))
+	}
+	// 关键断言：各盘分配预估(1000) + 待分配预估(9000) == 批次总预估(10000)，不得把 actual_bytes(1200) 混入 AssignedBytes
+	if tel.Disks[0].AssignedBytes != 1000 || tel.Disks[0].WrittenBytes != 1200 {
+		t.Fatalf("期望盘 AssignedBytes=1000 WrittenBytes=1200，实际 assigned=%d written=%d", tel.Disks[0].AssignedBytes, tel.Disks[0].WrittenBytes)
+	}
+	if tel.Disks[0].AssignedBytes+tel.UnassignedBytes != tel.ExpectedBytes {
+		t.Fatalf("预估总大小对账失败: disk=%d + unassigned=%d != expected=%d",
+			tel.Disks[0].AssignedBytes, tel.UnassignedBytes, tel.ExpectedBytes)
+	}
+
+	// 验证详情接口独立返回的 unassigned_items / unassigned_bytes 同样精确一致
+	detail, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.UnassignedItems != 2 || detail.UnassignedBytes != 9000 {
+		t.Fatalf("详情接口期望待分配 2 条 / 9000B，实际 items=%d bytes=%d", detail.UnassignedItems, detail.UnassignedBytes)
+	}
+}

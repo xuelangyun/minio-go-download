@@ -8,7 +8,7 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { useTelemetryStore } from '../../stores/telemetryStore';
-import type { DownloadRunDisk } from '../../types/download';
+import type { DownloadRunDisk, DownloadRunSummary } from '../../types/download';
 import { BytesText, formatBytes } from '../../components/BytesText';
 import { DurationText, formatFinishClockTime } from '../../components/DurationText';
 import { StatusTag } from '../../components/StatusTag';
@@ -22,8 +22,14 @@ export interface DiskStatusTableProps {
   runId: string;
   /** 当前批次状态 */
   runStatus: string;
+  /** 批次持久化摘要（供底部合计与总大小对账使用） */
+  runSummary: DownloadRunSummary;
   /** 批次绑定磁盘快照 */
   disks: DownloadRunDisk[];
+  /** 详情接口独立返回的待分配条数 */
+  fallbackUnassignedItems: number;
+  /** 详情接口独立返回的待分配预估字节 */
+  fallbackUnassignedBytes: number;
   /** 强制切盘回调 */
   onForceFailover: (diskUuid: string) => void;
   /** 重插盘立即恢复上线回调 */
@@ -381,7 +387,10 @@ const DiskActionsCell: React.FC<DiskActionsCellProps> = React.memo(({
 export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
   runId,
   runStatus,
+  runSummary,
   disks,
+  fallbackUnassignedItems,
+  fallbackUnassignedBytes,
   onForceFailover,
   onRetryOnline,
   onPauseDisk,
@@ -470,10 +479,17 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
   const renderSummary = React.useCallback(
     () => (
       <Table.Summary fixed>
-        <DiskSummaryTableRows runId={runId} runStatus={runStatus} disks={disks} />
+        <DiskSummaryTableRows
+          runId={runId}
+          runStatus={runStatus}
+          runSummary={runSummary}
+          disks={disks}
+          fallbackUnassignedItems={fallbackUnassignedItems}
+          fallbackUnassignedBytes={fallbackUnassignedBytes}
+        />
       </Table.Summary>
     ),
-    [runId, runStatus, disks],
+    [runId, runStatus, runSummary, disks, fallbackUnassignedItems, fallbackUnassignedBytes],
   );
 
   return (

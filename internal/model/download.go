@@ -124,8 +124,10 @@ type DownloadRunDisk struct {
 
 // DownloadRunDetail 单批次详情与绑定磁盘列表。
 type DownloadRunDetail struct {
-	Run   DownloadRunSummary `json:"run"`   // 批次摘要
-	Disks []DownloadRunDisk  `json:"disks"` // 绑定磁盘状态列表
+	Run             DownloadRunSummary `json:"run"`                        // 批次摘要
+	Disks           []DownloadRunDisk  `json:"disks"`                      // 绑定磁盘状态列表
+	UnassignedItems int64              `json:"unassigned_items,omitempty"` // 独立统计的待分配 PENDING 条目数（供前端总大小对账）
+	UnassignedBytes int64              `json:"unassigned_bytes,omitempty"` // 独立统计的待分配 PENDING 预估字节（供前端总大小对账）
 }
 
 // DownloadRunItemView 批次内单条 episode 下载执行明细。

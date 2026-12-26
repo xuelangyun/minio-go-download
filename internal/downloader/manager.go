@@ -68,6 +68,7 @@ type activeRun struct {
 	workerOrder       []string
 	unassignedQueue   []model.DownloadRunItemView
 	unassignedDBCount int64
+	unassignedDBBytes int64
 	runCtx            context.Context
 	cancelFunc        context.CancelFunc
 	wg                sync.WaitGroup
@@ -81,6 +82,16 @@ type activeRun struct {
 
 func (ar *activeRun) unassignedTotalLocked() int64 {
 	return int64(len(ar.unassignedQueue)) + ar.unassignedDBCount
+}
+
+func (ar *activeRun) unassignedBytesTotalLocked() int64 {
+	total := ar.unassignedDBBytes
+	for _, it := range ar.unassignedQueue {
+		if it.ExpectedBytes > 0 {
+			total += it.ExpectedBytes
+		}
+	}
+	return total
 }
 
 // PlanDownload 执行按组聚合的二级亲和分盘 Dry-Run 预演，不写数据库（15 万+ 明细仅按组聚合计算）。
@@ -717,7 +728,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 			return err
 		}
 	}
-	pendingByDisk, err := m.store.GetRunPendingCountsByDisk(ctx, runID)
+	pendingStatsByDisk, err := m.store.GetRunPendingStatsByDisk(ctx, runID)
 	if err != nil {
 		return err
 	}
@@ -751,7 +762,8 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 	ar.failedItems.Store(detail.Run.FailedItems)
 	ar.downloadedBytes.Store(detail.Run.DownloadedBytes)
 
-	unassignedDBCount := pendingByDisk[""]
+	unassignedDBCount := pendingStatsByDisk[""].Count
+	unassignedDBBytes := pendingStatsByDisk[""].ExpectedBytes
 	tuning := m.runtimeCfg.Get().DownloadTuning
 	knownDisks := make(map[string]struct{}, len(detail.Disks))
 	relocatedAny := false
@@ -762,7 +774,8 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		conc := tuning.DefaultDiskConcurrency
 		benchSpeed := 0.0
 		online := false
-		diskPending := pendingByDisk[d.DiskUUID]
+		diskPendingStat := pendingStatsByDisk[d.DiskUUID]
+		diskPending := diskPendingStat.Count
 		if rv, ok := regMap[d.DiskUUID]; ok {
 			reserve = rv.ReserveBytes
 			conc = rv.MaxConcurrency
@@ -795,6 +808,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 				moved, uErr := m.store.UnassignDiskPendingItems(ctx, runID, d.DiskUUID)
 				if uErr == nil {
 					unassignedDBCount += moved
+					unassignedDBBytes += diskPendingStat.ExpectedBytes
 					relocatedAny = true
 				}
 				if d.AssignedItems >= diskPending {
@@ -802,7 +816,12 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 				} else {
 					d.AssignedItems = 0
 				}
-				d.AssignedBytes = d.WrittenBytes
+				// 按预估字节口径扣减已退回项的 expected_bytes，避免混用 actual written_bytes 导致总预估大小对账偏差
+				if d.AssignedBytes >= diskPendingStat.ExpectedBytes {
+					d.AssignedBytes -= diskPendingStat.ExpectedBytes
+				} else {
+					d.AssignedBytes = 0
+				}
 				diskPending = 0
 			}
 		}
@@ -819,8 +838,8 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 	ar.workerCount.Store(int32(len(ar.workerOrder)))
 
 	// 处理归属到未知盘 UUID 的孤儿待执行项
-	for du, cnt := range pendingByDisk {
-		if du == "" || cnt <= 0 {
+	for du, st := range pendingStatsByDisk {
+		if du == "" || st.Count <= 0 {
 			continue
 		}
 		if _, exists := knownDisks[du]; exists {
@@ -828,10 +847,12 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		}
 		if moved, uErr := m.store.UnassignDiskPendingItems(ctx, runID, du); uErr == nil {
 			unassignedDBCount += moved
+			unassignedDBBytes += st.ExpectedBytes
 			relocatedAny = true
 		}
 	}
 	ar.unassignedDBCount = unassignedDBCount
+	ar.unassignedDBBytes = unassignedDBBytes
 
 	// 并发防重：若同时有另一个恢复请求已启动该批次，则取消本地构造对象并按开关决定是否热重分配
 	m.mu.Lock()
@@ -1046,6 +1067,7 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 	ar.unassignedQueue = ar.unassignedQueue[:0]
 	hasDBUnassigned := ar.unassignedDBCount > 0
 	ar.unassignedDBCount = 0
+	ar.unassignedDBBytes = 0
 	ar.mu.Unlock()
 
 	// 先同步唤醒已重插/显式选中的原盘，确保后续 reassignItemsFromDisk 立刻将其识别为 ONLINE 参与分盘
@@ -1296,6 +1318,11 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 			ar.unassignedQueue = append(ar.unassignedQueue, leftover...)
 		} else {
 			ar.unassignedDBCount += int64(len(leftover))
+			for _, lf := range leftover {
+				if lf.ExpectedBytes > 0 {
+					ar.unassignedDBBytes += lf.ExpectedBytes
+				}
+			}
 		}
 		totalUnassigned := ar.unassignedTotalLocked()
 		ar.status = model.RunStatusPausedWaitDisk
@@ -1364,6 +1391,7 @@ func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
 	ar.mu.Lock()
 	status := ar.status
 	unassignedItems := ar.unassignedTotalLocked()
+	unassignedBytes := ar.unassignedBytesTotalLocked()
 	order := append([]string(nil), ar.workerOrder...)
 	workers := make([]*DiskWorker, 0, len(order))
 	for _, du := range order {
@@ -1412,6 +1440,7 @@ func (ar *activeRun) sampleTelemetry() model.ActiveRunTelemetry {
 		SkippedEmptyItems: ar.skippedEmptyItems.Load(),
 		FailedItems:       ar.failedItems.Load(),
 		UnassignedItems:   unassignedItems,
+		UnassignedBytes:   unassignedBytes,
 		ExpectedBytes:     ar.expectedBytes,
 		DownloadedBytes:   dlBytes,
 		ETASeconds:        etaSec,

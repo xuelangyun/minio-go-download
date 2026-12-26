@@ -154,6 +154,10 @@ export interface DownloadRunDetail {
   run: DownloadRunSummary;
   /** 绑定磁盘数组 */
   disks: DownloadRunDisk[];
+  /** 独立统计的待分配 PENDING 条目数 */
+  unassigned_items?: number;
+  /** 独立统计的待分配 PENDING 预估字节 */
+  unassigned_bytes?: number;
 }
 
 /** 单条 episode 下载执行明细 */

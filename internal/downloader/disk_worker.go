@@ -62,7 +62,8 @@ type DiskWorker struct {
 	reconnectUnlimited    bool
 	activeStartedAt       time.Time // 本盘最近一次进入 ONLINE 的起点时刻（用于单盘 ETA 均速兜底）
 	activeStartBytes      int64     // 本盘最近一次进入 ONLINE 时的累计已写字节基线
-	lastIdleVerifyAt      time.Time // 空闲 ONLINE 盘最近一次低频复核挂载完整性与身份的时刻
+	lastIdleVerifyAt      time.Time // 空闲 ONLINE / FULL / PAUSED 盘最近一次低频复核挂载完整性与身份的时刻
+	lastIdleVerifyFailed  bool      // 最近一次低频复核是否失败（用于 PAUSED 盘在复核间隔内持续抑制误采新盘空间/IO）
 	queue                 []model.DownloadRunItemView
 	inFlight              map[int64]model.DownloadRunItemView
 	queuedIDs             map[int64]struct{}
@@ -411,6 +412,7 @@ func (w *DiskWorker) Resume() error {
 		w.state = model.DiskStateOnline
 		w.activeStartedAt = time.Now()
 		w.activeStartBytes = w.writtenBytes.Load()
+		w.lastIdleVerifyFailed = false
 		w.lastError = ""
 		w.mu.Unlock()
 
@@ -890,6 +892,34 @@ func (w *DiskWorker) VerifyMountAndIdentity() error {
 	return nil
 }
 
+// markIdleOrFullOffline 将空闲 ONLINE 盘或 FULL 满盘标记为 OFFLINE（同步落库），用于检测到同挂载点换新盘后立即停采新盘空间与 IO。
+func (w *DiskWorker) markIdleOrFullOffline(reason string) bool {
+	w.mu.Lock()
+	if w.state != model.DiskStateOnline && w.state != model.DiskStateFull {
+		w.mu.Unlock()
+		return false
+	}
+	w.state = model.DiskStateOffline
+	w.lastError = reason
+	if len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted {
+		w.pendingFailover = true
+		w.pendingFailoverReason = reason
+	}
+	mp := w.mountPoint
+	dr := w.dataRoot
+	cancel := w.onlineCancel
+	w.mu.Unlock()
+
+	if w.run != nil && w.run.mgr != nil && w.run.mgr.store != nil {
+		_ = w.run.mgr.store.UpdateDownloadRunDiskState(context.Background(), w.run.runID, w.diskUUID, mp, dr, model.DiskStateOffline)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	w.signalNotify()
+	return true
+}
+
 // MarkOffline 将仍处于 ONLINE 的失效 worker 立即标记为 OFFLINE（同步落库、取消在途上下文并在有待下项时触发改派）。
 func (w *DiskWorker) MarkOffline(reason string) bool {
 	w.mu.Lock()
@@ -937,7 +967,9 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	activeStartBytes := w.activeStartBytes
 	hasPending := len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted
 	needIdleVerify := false
-	if state == model.DiskStateOnline && !hasPending && strings.TrimSpace(mp) != "" {
+	mountIdentityValid := !w.lastIdleVerifyFailed
+	if ((state == model.DiskStateOnline && !hasPending) || state == model.DiskStateFull || state == model.DiskStatePaused) &&
+		strings.TrimSpace(mp) != "" {
 		if w.lastIdleVerifyAt.IsZero() || now.Sub(w.lastIdleVerifyAt) >= idleMountVerifyInterval {
 			w.lastIdleVerifyAt = now
 			needIdleVerify = true
@@ -957,14 +989,27 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	}
 	w.mu.Unlock()
 
-	// 运行中批次里已下完队列的空闲盘低频复核设备号与盘根身份，检测到直接拔盘或同挂载点换新盘后立即转 OFFLINE，避免错显新盘空间与 IO
+	// 运行中批次里空闲/已满/暂停盘低频复核设备号与盘根身份，防止同挂载点换新盘后错显新盘空间与 IO：
+	// - ONLINE 空闲盘与 FULL 满盘（队列均已空）检测到换盘直接转 OFFLINE；
+	// - PAUSED 盘保留队列状态，但持续抑制 GetDiskSpace / IO 采样避免误显新盘容量。
 	if needIdleVerify {
 		if vErr := w.VerifyMountAndIdentity(); vErr != nil {
-			offlineReason := fmt.Sprintf("检测到原盘已卸载或同挂载点已换新盘: %v", vErr)
-			if w.MarkOffline(offlineReason) {
-				state = model.DiskStateOffline
-				lastErr = offlineReason
+			mountIdentityValid = false
+			w.mu.Lock()
+			w.lastIdleVerifyFailed = true
+			w.mu.Unlock()
+			if state == model.DiskStateOnline || state == model.DiskStateFull {
+				offlineReason := fmt.Sprintf("检测到原盘已卸载或同挂载点已换新盘: %v", vErr)
+				if w.markIdleOrFullOffline(offlineReason) {
+					state = model.DiskStateOffline
+					lastErr = offlineReason
+				}
 			}
+		} else {
+			mountIdentityValid = true
+			w.mu.Lock()
+			w.lastIdleVerifyFailed = false
+			w.mu.Unlock()
 		}
 	}
 
@@ -992,7 +1037,7 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 
 	var totalBytes, freeBytes int64
 	var ioStats *model.DiskIOStats
-	if state == model.DiskStateOnline || state == model.DiskStatePaused || state == model.DiskStateFull {
+	if mountIdentityValid && (state == model.DiskStateOnline || state == model.DiskStatePaused || state == model.DiskStateFull) {
 		if sp, err := disk.GetDiskSpace(mp); err == nil {
 			totalBytes = sp.TotalBytes
 			freeBytes = sp.FreeBytes
