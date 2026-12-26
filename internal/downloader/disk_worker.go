@@ -738,6 +738,182 @@ func (w *DiskWorker) PendingCount() int64 {
 	return int64(len(w.queue)+len(w.inFlight)) + w.dbRemainingCount
 }
 
+// InMemoryPendingBytes 返回本盘当前内存队列与在途项合计的预估字节数（供纯内存单测及重分配额度兜底）。
+func (w *DiskWorker) InMemoryPendingBytes() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var total int64
+	for _, it := range w.queue {
+		if it.ExpectedBytes > 0 {
+			total += it.ExpectedBytes
+		}
+	}
+	for _, it := range w.inFlight {
+		if it.ExpectedBytes > 0 {
+			total += it.ExpectedBytes
+		}
+	}
+	return total
+}
+
+// TrimExcessPendingItems 按当前物理可用预算（已扣安全预留）从尾部修剪本盘超配的 PENDING 队列，
+// 保留前缀与全部正在下载的 inFlight 条目不中断，并将被修剪项在 SQLite 置为未分配后交回上层统一重分配。
+func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes int64) []model.DownloadRunItemView {
+	if usableFreeBytes < 0 {
+		usableFreeBytes = 0
+	}
+	w.mu.Lock()
+	if w.state != model.DiskStateOnline {
+		w.mu.Unlock()
+		return nil
+	}
+	var inFlightBytes int64
+	var maxInFlightID int64
+	inFlightIDs := make(map[int64]struct{}, len(w.inFlight))
+	for id, it := range w.inFlight {
+		inFlightIDs[id] = struct{}{}
+		if id > maxInFlightID {
+			maxInFlightID = id
+		}
+		if it.ExpectedBytes > 0 {
+			inFlightBytes += it.ExpectedBytes
+		}
+	}
+	hasAnyPending := len(w.queue) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted
+	w.mu.Unlock()
+
+	if !hasAnyPending || w.run == nil || w.run.mgr == nil || w.run.mgr.store == nil {
+		return nil
+	}
+
+	pendingBudget := usableFreeBytes - inFlightBytes
+	if pendingBudget < 0 {
+		pendingBudget = 0
+	}
+
+	dbItems, err := w.run.mgr.store.FetchDiskPendingItemsAfter(context.Background(), w.run.runID, w.diskUUID, 0)
+	if err != nil || len(dbItems) == 0 {
+		return nil
+	}
+
+	var totalPendingBytes int64
+	for _, it := range dbItems {
+		if _, active := inFlightIDs[it.ID]; active {
+			continue
+		}
+		if it.ExpectedBytes > 0 {
+			totalPendingBytes += it.ExpectedBytes
+		}
+	}
+	if totalPendingBytes <= pendingBudget {
+		return nil
+	}
+
+	// 严格保留前缀（按 id ASC）使已加载/预取队列不被打乱，仅从尾部修剪超出真实剩余空间的待下条目
+	var keptBytes int64
+	var lastKeptID int64 = maxInFlightID
+	trimming := false
+	for _, it := range dbItems {
+		if _, active := inFlightIDs[it.ID]; active {
+			if it.ID > lastKeptID {
+				lastKeptID = it.ID
+			}
+			continue
+		}
+		if !trimming && it.ID <= maxInFlightID {
+			if it.ExpectedBytes > 0 {
+				keptBytes += it.ExpectedBytes
+			}
+			continue
+		}
+		exp := it.ExpectedBytes
+		if exp < 0 {
+			exp = 0
+		}
+		if !trimming && keptBytes+exp <= pendingBudget {
+			keptBytes += exp
+			if it.ID > lastKeptID {
+				lastKeptID = it.ID
+			}
+		} else {
+			trimming = true
+		}
+	}
+
+	// 在锁内二次确认最新 inFlight（防止查询窗口内刚被取走的队头条目被误修剪），并临时暂停分页续拉
+	w.mu.Lock()
+	if w.state != model.DiskStateOnline {
+		w.mu.Unlock()
+		return nil
+	}
+	for id := range w.inFlight {
+		if id > lastKeptID {
+			lastKeptID = id
+		}
+	}
+
+	trimmed := make([]model.DownloadRunItemView, 0)
+	var trimmedBytes int64
+	keptInDBCount := int64(0)
+	for _, it := range dbItems {
+		if it.ID > lastKeptID {
+			it.AssignedDiskUUID = ""
+			trimmed = append(trimmed, it)
+			if it.ExpectedBytes > 0 {
+				trimmedBytes += it.ExpectedBytes
+			}
+		} else {
+			if _, inQ := w.queuedIDs[it.ID]; !inQ {
+				if _, inF := w.inFlight[it.ID]; !inF && it.ID > w.dbCursorID {
+					keptInDBCount++
+				}
+			}
+		}
+	}
+	if len(trimmed) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+
+	keptQueue := w.queue[:0]
+	for _, qit := range w.queue {
+		if qit.ID > lastKeptID {
+			delete(w.queuedIDs, qit.ID)
+			continue
+		}
+		keptQueue = append(keptQueue, qit)
+	}
+	w.queue = keptQueue
+	// 临时置为已耗尽，防止 SQLite UPDATE 完成前 refillQueueFromDB 把尾部修剪项重新拉回内存队列
+	w.dbExhausted = true
+	w.dbRemainingCount = 0
+	w.mu.Unlock()
+
+	if _, uErr := w.run.mgr.store.UnassignDiskPendingItemsAfter(context.Background(), w.run.runID, w.diskUUID, lastKeptID); uErr != nil {
+		// SQLite 更新失败时保守恢复分页状态，由后续自然拉取兜底
+		w.mu.Lock()
+		w.dbRemainingCount = keptInDBCount + int64(len(trimmed))
+		w.dbExhausted = w.dbRemainingCount == 0
+		w.mu.Unlock()
+		w.signalNotify()
+		return nil
+	}
+
+	addClampedAtomic(&w.assignedItems, -int64(len(trimmed)))
+	if trimmedBytes > 0 {
+		addClampedAtomic(&w.assignedBytes, -trimmedBytes)
+	}
+
+	w.mu.Lock()
+	if w.state == model.DiskStateOnline {
+		w.dbRemainingCount = keptInDBCount
+		w.dbExhausted = keptInDBCount == 0
+	}
+	w.mu.Unlock()
+	w.signalNotify()
+	return trimmed
+}
+
 // HasPendingWork 判断本盘是否仍有待处理任务（含尚未确认耗尽的 SQLite 分页）。
 func (w *DiskWorker) HasPendingWork() bool {
 	w.mu.Lock()

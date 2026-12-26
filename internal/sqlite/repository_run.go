@@ -615,6 +615,32 @@ func (s *Store) GetRunPendingStatsByDisk(ctx context.Context, runID string) (map
 	return res, rows.Err()
 }
 
+// GetRunActivePendingStatsByDisk 统计批次下各磁盘（含空串未分配）当前尚未落盘完成（PENDING + DOWNLOADING）的条目数与预估字节，
+// 供动态改派时扣除已排队但尚未占满磁盘的预估体积，防止单盘容量超卖。
+func (s *Store) GetRunActivePendingStatsByDisk(ctx context.Context, runID string) (map[string]DiskPendingStats, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT assigned_disk_uuid, COUNT(1), COALESCE(SUM(expected_bytes), 0)
+		FROM download_run_items
+		WHERE run_id = ? AND status IN ('PENDING', 'DOWNLOADING')
+		GROUP BY assigned_disk_uuid
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string]DiskPendingStats)
+	for rows.Next() {
+		var du string
+		var st DiskPendingStats
+		if err := rows.Scan(&du, &st.Count, &st.ExpectedBytes); err != nil {
+			return nil, err
+		}
+		res[du] = st
+	}
+	return res, rows.Err()
+}
+
 // GetRunPendingCountsByDisk 统计批次下各磁盘（含空串未分配）当前待执行 PENDING 条目数（走覆盖索引，避免全量加载明细）。
 func (s *Store) GetRunPendingCountsByDisk(ctx context.Context, runID string) (map[string]int64, error) {
 	stats, err := s.GetRunPendingStatsByDisk(ctx, runID)
@@ -635,6 +661,21 @@ func (s *Store) UnassignDiskPendingItems(ctx context.Context, runID, diskUUID st
 		SET assigned_disk_uuid = '', updated_at = ?
 		WHERE run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ?
 	`, nowRFC3339(), runID, diskUUID)
+	if err != nil {
+		return 0, err
+	}
+	aff, _ := res.RowsAffected()
+	return aff, nil
+}
+
+// UnassignDiskPendingItemsAfter 将指定磁盘在 SQLite 中主键大于 afterID 的 PENDING 条目一次性置为未分配（assigned_disk_uuid = ''），
+// 用于超配盘尾部队列无损修剪重平衡，绝不触碰已完成或正在下载的条目。
+func (s *Store) UnassignDiskPendingItemsAfter(ctx context.Context, runID, diskUUID string, afterID int64) (int64, error) {
+	res, err := s.writeDB.ExecContext(ctx, `
+		UPDATE download_run_items
+		SET assigned_disk_uuid = '', updated_at = ?
+		WHERE run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ? AND id > ?
+	`, nowRFC3339(), runID, diskUUID, afterID)
 	if err != nil {
 		return 0, err
 	}

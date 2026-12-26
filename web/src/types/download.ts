@@ -16,6 +16,8 @@ export interface CreateDownloadRunRequest {
 export interface ResumeRunRequest {
   /** 显式指定要追加或重新激活的目标盘 UUID 列表（有序，不会拉入未勾选的其他盘） */
   disk_uuids?: string[];
+  /** 是否按各在线盘真实剩余空间同步修剪超配盘尾部的待下队列并重分配 */
+  rebalance_oversubscribed?: boolean;
 }
 
 /** 移出单盘并改派请求参数 */

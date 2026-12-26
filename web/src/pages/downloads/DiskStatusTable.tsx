@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Progress, Space, Table, Tag, Tooltip, Typography } from 'antd';
+import { Button, Progress, Space, Table, Tag, Tooltip } from 'antd';
 import {
   PauseCircleOutlined,
   PlayCircleOutlined,
@@ -62,40 +62,79 @@ const DiskIdentityCell: React.FC<DiskCellProps> = React.memo(({ runId, runStatus
   const badgeInfo = resolveDiskBadgeDisplay(runStatus, state, isLive, disk);
 
   return (
-    <Space size={4} wrap={false} style={{ maxWidth: 210 }}>
-      <Tooltip title={`${label} (${badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint})`}>
-        <strong style={{ whiteSpace: 'nowrap' }}>{label}</strong>
-      </Tooltip>
-      {mediaType === 'HDD' ? (
-        <Tag color="gold" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
-          HDD
-        </Tag>
-      ) : mediaType === 'SSD' ? (
-        <Tag color="cyan" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
-          SSD
-        </Tag>
-      ) : null}
-      {serialActive ? (
-        <Tag color="purple" style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px' }}>
-          串行
-        </Tag>
-      ) : null}
-      <Tooltip
-        title={
-          badgeInfo.isStaleMount
-            ? `历史挂载点：${mountPoint}（${badgeInfo.tooltip || '原盘当前不在位'}）`
-            : mountPoint
-        }
-      >
-        <Typography.Text
-          type="secondary"
-          ellipsis
-          style={{ fontSize: 11, maxWidth: 108, opacity: badgeInfo.isStaleMount ? 0.72 : 1 }}
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2,
+        width: '100%',
+        maxWidth: 214,
+        overflow: 'hidden',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, overflow: 'hidden' }}>
+        <Tooltip title={`${label}${mountPoint ? ` (${badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint})` : ''}`}>
+          <span
+            style={{
+              fontWeight: 600,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              minWidth: 0,
+              flex: '1 1 auto',
+            }}
+          >
+            {label}
+          </span>
+        </Tooltip>
+        {mediaType === 'HDD' ? (
+          <Tag
+            color="gold"
+            style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}
+          >
+            HDD
+          </Tag>
+        ) : mediaType === 'SSD' ? (
+          <Tag
+            color="cyan"
+            style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}
+          >
+            SSD
+          </Tag>
+        ) : null}
+        {serialActive ? (
+          <Tag
+            color="purple"
+            style={{ marginInlineEnd: 0, paddingInline: 4, fontSize: 11, lineHeight: '16px', flexShrink: 0 }}
+          >
+            串行
+          </Tag>
+        ) : null}
+      </div>
+      {mountPoint ? (
+        <Tooltip
+          title={
+            badgeInfo.isStaleMount
+              ? `历史挂载点：${mountPoint}（${badgeInfo.tooltip || '原盘当前不在位'}）`
+              : mountPoint
+          }
         >
-          {badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint}
-        </Typography.Text>
-      </Tooltip>
-    </Space>
+          <span
+            style={{
+              fontSize: 11,
+              color: 'var(--text-secondary)',
+              opacity: badgeInfo.isStaleMount ? 0.72 : 1,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              display: 'block',
+            }}
+          >
+            {badgeInfo.isStaleMount ? `历史 ${mountPoint}` : mountPoint}
+          </span>
+        </Tooltip>
+      ) : null}
+    </div>
   );
 });
 
@@ -478,7 +517,7 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
 
   const renderSummary = React.useCallback(
     () => (
-      <Table.Summary fixed>
+      <Table.Summary>
         <DiskSummaryTableRows
           runId={runId}
           runStatus={runStatus}
@@ -499,7 +538,7 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
       columns={columns}
       dataSource={disks}
       pagination={false}
-      scroll={{ x: 1180 }}
+      scroll={{ x: 1360 }}
       summary={disks.length > 0 ? renderSummary : undefined}
     />
   );

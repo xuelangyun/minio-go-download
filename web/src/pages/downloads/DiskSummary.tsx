@@ -43,6 +43,8 @@ export interface DiskSummaryBucket {
   spaceUsedPct: number;
   /** 是否存在任意低空间预警盘 */
   hasLowSpaceWarn: boolean;
+  /** 组内单盘超出真实可用空间的超配字节总计 */
+  oversubscribedBytes: number;
 }
 
 /** 批次总大小与条数独立对账结果（检查是否存在重复计算或漏算） */
@@ -102,6 +104,7 @@ function createEmptyBucket(): DiskSummaryBucket {
     reserveBytes: 0,
     spaceUsedPct: 0,
     hasLowSpaceWarn: false,
+    oversubscribedBytes: 0,
   };
 }
 
@@ -199,6 +202,13 @@ export function computeDiskMonitorSummary(
     const total = live?.total_bytes ?? 0;
     const reserve = live?.reserve_bytes ?? 0;
     if (free > 0) {
+      if (isLive && live?.runtime_state === 'ONLINE') {
+        const remNeed = Math.max(0, assignedBytes - writtenBytes);
+        const usable = Math.max(0, free - reserve);
+        if (remNeed > usable + 1024 * 1024 * 1024) {
+          bucket.oversubscribedBytes += remNeed - usable;
+        }
+      }
       const mountKey = normalizeMountKey(live?.mount_point ?? disk.mount_point, disk.disk_uuid);
       if (!seenMounts.has(mountKey)) {
         seenMounts.add(mountKey);
@@ -421,6 +431,13 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
               待分配 {summary.unassignedItems.toLocaleString()} 条 · <BytesText bytes={summary.unassignedBytes} />
             </Tag>
           ) : null}
+          {executing.oversubscribedBytes > 0 ? (
+            <Tooltip title="部分在跑盘的待下预估体积超出其当前物理剩余空间（已扣预留），可点顶部「加盘 / 整理超配」无损修剪并分配给新盘">
+              <Tag color="warning" style={{ marginInlineEnd: 0, cursor: 'help' }}>
+                单盘超配约 <BytesText bytes={executing.oversubscribedBytes} />
+              </Tag>
+            </Tooltip>
+          ) : null}
           {summary.runFailedItems > 0 ? (
             <Tag color="error" style={{ marginInlineEnd: 0 }}>
               失败 {summary.runFailedItems.toLocaleString()} 条
@@ -431,91 +448,101 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
       </div>
 
       <div className="disk-summary-grid">
-        {/* 列 1：已经下载 */}
+        {/* 列 1：已完结盘（已下完/满盘/离线保留，与「正在下载」互斥相加等于全批） */}
         <div className="disk-summary-card">
           <div className="disk-summary-card-head">
-            <Tag color="success" style={{ marginInlineEnd: 0 }}>已经下载</Tag>
-            <span className="disk-summary-count">已完结/历史 {settled.diskCount} 块</span>
+            <Tag color="success" style={{ marginInlineEnd: 0 }}>已完结盘</Tag>
+            <span className="disk-summary-count">{settled.diskCount} 块</span>
           </div>
-          <div className="disk-summary-card-main">
-            <span className="disk-summary-primary">
-              <strong>{summary.runCompletedItems.toLocaleString()}</strong> 条
-              <span className="disk-summary-sep">·</span>
-              <strong><BytesText bytes={summary.runDownloadedBytes} /></strong>
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">完成条数</span>
+            <span className="disk-summary-kv-value">
+              {settled.diskCount > 0 ? (
+                <>
+                  <strong>{settled.completedItems.toLocaleString()}</strong> / {settled.assignedItems.toLocaleString()} 条
+                  <span style={{ color: '#52c41a', marginLeft: 4 }}>({settled.pct}%)</span>
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-secondary)' }}>暂无已完结盘</span>
+              )}
             </span>
-            <span className="disk-summary-accent" style={{ color: '#52c41a' }}>
-              {totalPct}%
+          </div>
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">已写 / 分配</span>
+            <span className="disk-summary-kv-value">
+              {settled.diskCount > 0 ? (
+                <>
+                  <strong><BytesText bytes={settled.writtenBytes} /></strong>
+                  <span style={{ color: 'var(--text-secondary)' }}> / <BytesText bytes={settled.assignedBytes} /></span>
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-secondary)' }}>--</span>
+              )}
             </span>
           </div>
           <Progress
-            percent={totalPct}
+            percent={settled.diskCount > 0 ? settled.pct : 0}
             size="small"
             showInfo={false}
             strokeColor="#52c41a"
             style={{ margin: 0 }}
           />
           <div className="disk-summary-card-foot">
-            <Tooltip
-              title={
-                settled.diskCount > 0
-                  ? `已完结/历史盘（${settled.diskCount} 块）：完成 ${settled.completedItems.toLocaleString()}/${settled.assignedItems.toLocaleString()} 条，已写 ${formatBytes(settled.writtenBytes)}，分配预估 ${formatBytes(settled.assignedBytes)}`
-                  : '当前暂无已完结/历史盘，已落盘数据均来自正在下载的磁盘'
-              }
-            >
-              <span className="disk-summary-foot-ellipsis">
-                {settled.diskCount > 0 ? (
-                  <>
-                    完结盘 {settled.completedItems.toLocaleString()} 条 · <BytesText bytes={settled.writtenBytes} />
-                  </>
-                ) : (
-                  '均来自当前在跑盘'
-                )}
-              </span>
-            </Tooltip>
-            <span className="disk-summary-foot-right">
-              {summary.runSkippedEmptyItems > 0 ? (
-                <>空跳过 {summary.runSkippedEmptyItems.toLocaleString()}</>
-              ) : settled.spaceDiskCount > 0 ? (
-                renderSpaceValue('已完结盘在线空间合计', settled)
+            <span className="disk-summary-foot-ellipsis">
+              {settled.spaceDiskCount > 0 ? (
+                <>在线空间 {renderSpaceValue('已完结盘在线空间合计', settled)}</>
+              ) : settled.diskCount > 0 ? (
+                '已离线 / 归档保留'
               ) : (
-                '全批已落盘'
+                '全部任务均在执行盘'
               )}
+            </span>
+            <span className="disk-summary-foot-right">
+              {settled.diskCount > 0 ? `已完成 ${summary.doneCount} 块` : '--'}
             </span>
           </div>
         </div>
 
-        {/* 列 2：正在下载 */}
+        {/* 列 2：正在下载（当前活跃写入中的盘） */}
         <div className="disk-summary-card">
           <div className="disk-summary-card-head">
             <Tag color={executing.diskCount > 0 ? 'processing' : 'default'} style={{ marginInlineEnd: 0 }}>
               正在下载
             </Tag>
             <span className="disk-summary-count">
-              {executing.diskCount} 块{executing.activeFiles > 0 ? ` · ${executing.activeFiles} 路` : ''}
+              {executing.diskCount} 块
+              {executing.diskCount > 0 ? (
+                <strong style={{ color: '#1677ff', marginLeft: 6 }}>
+                  {executing.speedMBps.toFixed(1)} MB/s
+                </strong>
+              ) : null}
             </span>
           </div>
-          <div className="disk-summary-card-main">
-            {executing.diskCount > 0 ? (
-              <>
-                <span className="disk-summary-primary">
-                  <strong>{executing.completedItems.toLocaleString()}</strong>/{executing.assignedItems.toLocaleString()} 条
-                  <span className="disk-summary-sep">·</span>
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">在跑进度</span>
+            <span className="disk-summary-kv-value">
+              {executing.diskCount > 0 ? (
+                <>
+                  <strong>{executing.completedItems.toLocaleString()}</strong> / {executing.assignedItems.toLocaleString()} 条
+                  <span style={{ color: '#1677ff', marginLeft: 4 }}>({executing.pct}%)</span>
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-secondary)' }}>当前无执行中盘</span>
+              )}
+            </span>
+          </div>
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">已写 / 分配</span>
+            <span className="disk-summary-kv-value">
+              {executing.diskCount > 0 ? (
+                <>
                   <strong><BytesText bytes={executing.writtenBytes} /></strong>
-                </span>
-                <span className="disk-summary-accent" style={{ color: '#1677ff' }}>
-                  {executing.speedMBps.toFixed(1)} MB/s
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="disk-summary-primary" style={{ color: 'var(--text-secondary)' }}>
-                  当前无执行中磁盘
-                </span>
-                <span className="disk-summary-accent" style={{ color: 'var(--text-secondary)' }}>
-                  0.0 MB/s
-                </span>
-              </>
-            )}
+                  <span style={{ color: 'var(--text-secondary)' }}> / <BytesText bytes={executing.assignedBytes} /></span>
+                </>
+              ) : (
+                <span style={{ color: 'var(--text-secondary)' }}>--</span>
+              )}
+            </span>
           </div>
           <Progress
             percent={executing.diskCount > 0 ? executing.pct : 0}
@@ -526,7 +553,7 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
           />
           <div className="disk-summary-card-foot">
             <span className="disk-summary-foot-ellipsis">
-              空间 {renderSpaceValue('正在下载盘空间合计', executing)}
+              剩余空间 {renderSpaceValue('正在下载盘空间合计', executing)}
             </span>
             <span className="disk-summary-foot-right">
               {executing.maxEtaSeconds > 0 ? (
@@ -534,8 +561,6 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
                   剩 <DurationText seconds={executing.maxEtaSeconds} />
                   {execFinishClock ? ` (${execFinishClock})` : ''}
                 </>
-              ) : executing.diskCount > 0 ? (
-                <>预估 <BytesText bytes={executing.assignedBytes} /></>
               ) : (
                 'ETA --'
               )}
@@ -543,24 +568,27 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
           </div>
         </div>
 
-        {/* 列 3：全批合计 */}
+        {/* 列 3：全批合计（已完结盘 + 正在下载盘 + 待分配 = 批次总计） */}
         <div className="disk-summary-card">
           <div className="disk-summary-card-head">
             <Tag style={{ marginInlineEnd: 0 }}>全批合计</Tag>
-            <span className="disk-summary-count">共 {all.diskCount} 块盘</span>
+            <span className="disk-summary-count">共 {all.diskCount} 块</span>
           </div>
-          <div className="disk-summary-card-main">
-            <span className="disk-summary-primary">
-              <strong>{totalDoneCombined.toLocaleString()}</strong>/{summary.runTotalItems.toLocaleString()} 条
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">总进度</span>
+            <span className="disk-summary-kv-value">
+              <strong>{totalDoneCombined.toLocaleString()}</strong> / {summary.runTotalItems.toLocaleString()} 条
+              <span style={{ color: 'var(--text-secondary)', marginLeft: 4 }}>({totalPct}%)</span>
             </span>
+          </div>
+          <div className="disk-summary-kv">
+            <span className="disk-summary-kv-label">已写 / 总预估</span>
             <Tooltip
-              title={`全部已写 ${formatBytes(all.writtenBytes)} / 清单预估总大小 ${formatBytes(summary.runExpectedBytes)}（各盘分配预估 ${formatBytes(all.assignedBytes)}${summary.unassignedBytes > 0 ? ` + 待分配 ${formatBytes(summary.unassignedBytes)}` : ''}）`}
+              title={`已写 ${formatBytes(all.writtenBytes)} / 批次总预估 ${formatBytes(summary.runExpectedBytes)}（已分配 ${formatBytes(all.assignedBytes)}${summary.unassignedBytes > 0 ? ` + 待分配 ${formatBytes(summary.unassignedBytes)}` : ''}）`}
             >
-              <span className="disk-summary-accent" style={{ cursor: 'help' }}>
+              <span className="disk-summary-kv-value" style={{ cursor: 'help' }}>
                 <strong><BytesText bytes={all.writtenBytes} /></strong>
-                <span style={{ fontWeight: 400, color: 'var(--text-secondary)' }}>
-                  {' '}/ <BytesText bytes={summary.runExpectedBytes} />
-                </span>
+                <span style={{ color: 'var(--text-secondary)' }}> / <BytesText bytes={summary.runExpectedBytes} /></span>
               </span>
             </Tooltip>
           </div>
@@ -573,7 +601,7 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
           />
           <div className="disk-summary-card-foot">
             <span className="disk-summary-foot-ellipsis">
-              在线空间 {renderSpaceValue('全部在线盘空间合计', all)}
+              在线剩余 {renderSpaceValue('全部在线盘空间合计', all)}
             </span>
             <span
               className="disk-summary-foot-right"
@@ -581,8 +609,10 @@ export const DiskSummaryBar: React.FC<DiskSummaryProps> = React.memo(({
             >
               {summary.unassignedItems > 0 ? (
                 <>待分配 {summary.unassignedItems.toLocaleString()} 条</>
+              ) : summary.runSkippedEmptyItems > 0 ? (
+                <>含空跳过 {summary.runSkippedEmptyItems.toLocaleString()}</>
               ) : (
-                '全部分配完成'
+                '全部分配'
               )}
             </span>
           </div>
@@ -698,8 +728,8 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
               <div className="tabular-nums" style={{ cursor: 'help' }}>
                 <Progress percent={settled.pct} size="small" status="normal" style={{ marginBottom: 0 }} />
                 <div style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                  <strong>{settled.completedItems}</strong>/{settled.assignedItems} 条 ·{' '}
-                  <strong><BytesText bytes={settled.writtenBytes} /></strong> / <BytesText bytes={settled.assignedBytes} />
+                  <strong>{settled.completedItems}</strong>/{settled.assignedItems} 条 · 已写{' '}
+                  <strong><BytesText bytes={settled.writtenBytes} /></strong> / 分配 <BytesText bytes={settled.assignedBytes} />
                 </div>
               </div>
             </Tooltip>
@@ -723,9 +753,17 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
           </Space>
         </Table.Summary.Cell>
         <Table.Summary.Cell index={1}>
-          <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {executing.diskCount > 0 ? '活跃写入盘' : '无执行中盘'}
-          </span>
+          {executing.oversubscribedBytes > 0 ? (
+            <Tooltip title="部分在跑盘的待下预估超出其物理剩余空间，可点顶部「加盘 / 整理超配」整理">
+              <Tag color="warning" style={{ marginInlineEnd: 0, cursor: 'help' }}>
+                超配约 <BytesText bytes={executing.oversubscribedBytes} />
+              </Tag>
+            </Tooltip>
+          ) : (
+            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              {executing.diskCount > 0 ? '活跃写入' : '无执行中盘'}
+            </span>
+          )}
         </Table.Summary.Cell>
         <Table.Summary.Cell index={2}>
           {executing.diskCount > 0 ? (
@@ -747,8 +785,8 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
               <div className="tabular-nums" style={{ cursor: 'help' }}>
                 <Progress percent={executing.pct} size="small" status="active" style={{ marginBottom: 0 }} />
                 <div style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                  <strong>{executing.completedItems}</strong>/{executing.assignedItems} 条 ·{' '}
-                  <strong><BytesText bytes={executing.writtenBytes} /></strong> / <BytesText bytes={executing.assignedBytes} />
+                  <strong>{executing.completedItems}</strong>/{executing.assignedItems} 条 · 已写{' '}
+                  <strong><BytesText bytes={executing.writtenBytes} /></strong> / 分配 <BytesText bytes={executing.assignedBytes} />
                 </div>
               </div>
             </Tooltip>
@@ -812,8 +850,8 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
                 style={{ marginBottom: 0 }}
               />
               <div style={{ fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-                <strong>{totalDoneCombined}</strong>/{summary.runTotalItems} 条 ·{' '}
-                <strong><BytesText bytes={all.writtenBytes} /></strong> /{' '}
+                <strong>{totalDoneCombined}</strong>/{summary.runTotalItems} 条 · 已写{' '}
+                <strong><BytesText bytes={all.writtenBytes} /></strong> / 预估{' '}
                 <strong><BytesText bytes={summary.runExpectedBytes} /></strong>
               </div>
             </div>

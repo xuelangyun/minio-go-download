@@ -107,14 +107,14 @@ func (s *Server) handlePauseRun(c *gin.Context) {
 	writeOK(c, model.EmptyResult{})
 }
 
-// handleResumeRun 恢复批次（支持可选 disk_uuids 指定要追加/重连到本批次的磁盘，避免误拉其他批次在线盘）。
+// handleResumeRun 恢复批次（支持可选 disk_uuids 指定要追加/重连到本批次的磁盘，以及 rebalance_oversubscribed 整理超配队列）。
 func (s *Server) handleResumeRun(c *gin.Context) {
 	var req model.ResumeRunRequest
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeErr(c, http.StatusBadRequest, "恢复批次参数错误: "+err.Error())
 		return
 	}
-	if err := s.dlMgr.ResumeRunWithDisks(c.Request.Context(), c.Param("runId"), req.DiskUUIDs); err != nil {
+	if err := s.dlMgr.ResumeRunWithOptions(c.Request.Context(), c.Param("runId"), req); err != nil {
 		writeErr(c, http.StatusBadRequest, err.Error())
 		return
 	}

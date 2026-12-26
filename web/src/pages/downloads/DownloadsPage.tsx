@@ -21,10 +21,12 @@ import {
   DownOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
+  PlusCircleOutlined,
   ReloadOutlined,
   RightOutlined,
   StopOutlined,
   ThunderboltOutlined,
+  WarningOutlined,
 } from '@ant-design/icons';
 import {
   cancelDownloadRun,
@@ -149,6 +151,44 @@ const RunOverviewStats: React.FC<{ detail: DownloadRunDetail }> = React.memo(({ 
         />
       </Col>
     </Row>
+  );
+});
+
+const OVERSUBSCRIBE_TOLERANCE_BYTES = 1024 * 1024 * 1024; // 1 GiB 容差，避免 PG 预估与 MinIO 实际微小差误报
+
+/** 独立的「加盘 / 整理超配」入口按钮：仅订阅离散布尔超配状态，运行中 0 整页重渲染 */
+const ManageRunDisksButton: React.FC<{
+  runId: string;
+  runStatus: string;
+  onOpen: () => void;
+}> = React.memo(({ runId, runStatus, onOpen }) => {
+  const hasOversubscribed = useTelemetryStore((s) => {
+    const r = runId ? s.runById[runId] : undefined;
+    if (!r) return false;
+    return (r.disks ?? []).some((d) => {
+      if (d.runtime_state !== 'ONLINE' || d.free_bytes <= 0) return false;
+      const remNeed = Math.max(0, (d.assigned_bytes ?? 0) - (d.written_bytes ?? 0));
+      const usable = Math.max(0, d.free_bytes - (d.reserve_bytes ?? 0));
+      return remNeed > usable + OVERSUBSCRIBE_TOLERANCE_BYTES;
+    });
+  });
+
+  if (runStatus !== 'RUNNING' && runStatus !== 'PAUSED') {
+    return null;
+  }
+
+  return (
+    <Button
+      icon={hasOversubscribed ? <WarningOutlined /> : <PlusCircleOutlined />}
+      style={
+        hasOversubscribed
+          ? { borderColor: '#fa8c16', color: '#d46b08' }
+          : undefined
+      }
+      onClick={onOpen}
+    >
+      {hasOversubscribed ? '加盘 / 整理超配' : '加盘 / 分配'}
+    </Button>
   );
 });
 
@@ -455,6 +495,7 @@ export const DownloadsPage: React.FC = () => {
     void loadDetail();
   }, [loadDetail]);
   const handleCloseReassign = React.useCallback(() => setReassignOpen(false), []);
+  const handleOpenReassign = React.useCallback(() => setReassignOpen(true), []);
   const handleCloseRemove = React.useCallback(() => setRemoveTarget(null), []);
   const handleDiskTopologyChanged = React.useCallback(() => {
     void loadDetail();
@@ -472,7 +513,7 @@ export const DownloadsPage: React.FC = () => {
   }, [handleResume]);
 
   return (
-    <Space direction="vertical" size={12} style={{ width: '100%' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%', minWidth: 0 }}>
       <DisconnectAlertBanner
         runId={activeRunId}
         fallbackDetail={detail}
@@ -517,6 +558,11 @@ export const DownloadsPage: React.FC = () => {
                   : '恢复运行'}
               </Button>
             ) : null}
+            <ManageRunDisksButton
+              runId={activeRunId}
+              runStatus={curStatus}
+              onOpen={handleOpenReassign}
+            />
             {curStatus === 'RUNNING' || curStatus === 'PAUSED' || curStatus === 'PAUSED_WAIT_DISK' ? (
               <Popconfirm title="确认取消当前下载批次并清理 .staging 残片？" onConfirm={() => void handleCancel()}>
                 <Button danger icon={<StopOutlined />}>
@@ -706,6 +752,8 @@ export const DownloadsPage: React.FC = () => {
         isRunLive={isRunLive}
         fallbackTotalItems={detail?.run.total_items ?? 0}
         fallbackExpectedBytes={detail?.run.expected_bytes ?? 0}
+        fallbackUnassignedItems={detail?.unassigned_items ?? 0}
+        fallbackUnassignedBytes={detail?.unassigned_bytes ?? 0}
         onClose={handleCloseReassign}
         onReassigned={handleDiskTopologyChanged}
       />
@@ -718,6 +766,6 @@ export const DownloadsPage: React.FC = () => {
         onClose={handleCloseRemove}
         onRemoved={handleDiskTopologyChanged}
       />
-    </Space>
+    </div>
   );
 };

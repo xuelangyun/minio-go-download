@@ -225,25 +225,30 @@ func (m *Manager) PauseRun(ctx context.Context, runID string) error {
 
 // ResumeRun 恢复指定批次（空选盘参数，保持向后兼容）。
 func (m *Manager) ResumeRun(ctx context.Context, runID string) error {
-	return m.ResumeRunWithDisks(ctx, runID, nil)
+	return m.ResumeRunWithOptions(ctx, runID, model.ResumeRunRequest{})
 }
 
-// ResumeRunWithDisks 恢复指定批次或换盘重分配：
-//   - 当批次已在活跃态（如 PAUSED_WAIT_DISK）时，按 diskUUIDs 绑定/重连目标盘并重分配未分配项；
-//     diskUUIDs 非 nil 时严格仅处理所选盘（绝不误拉其他并发批次正在使用的盘）；为 nil 时兼容旧行为自动扫描全部在线启用盘。
-//   - 当批次处于已暂停/重启恢复态时，先仅按原绑定盘启动；若显式传入了 diskUUIDs，再立即追加所选盘并重分配未分配项。
+// ResumeRunWithDisks 恢复指定批次或换盘重分配（兼容既有调用签名）。
 func (m *Manager) ResumeRunWithDisks(ctx context.Context, runID string, diskUUIDs []string) error {
+	return m.ResumeRunWithOptions(ctx, runID, model.ResumeRunRequest{DiskUUIDs: diskUUIDs})
+}
+
+// ResumeRunWithOptions 恢复指定批次、运行中提前加盘或按真实剩余空间整理超配队列：
+//   - 当批次已在活跃态（RUNNING / PAUSED_WAIT_DISK）时，支持直接绑定/启动新选盘、整理超配盘尾部待下队列并重分配未分配项；
+//     req.DiskUUIDs 非 nil 时严格仅处理所选盘（绝不误拉其他并发批次正在使用的盘）；
+//   - 当批次处于已暂停/重启恢复态时，先仅按原绑定盘启动；若显式传入了 req.DiskUUIDs 或 req.RebalanceOversubscribed，再立即追加所选盘/整理超配并重分配。
+func (m *Manager) ResumeRunWithOptions(ctx context.Context, runID string, req model.ResumeRunRequest) error {
 	m.mu.RLock()
 	_, running := m.activeRuns[runID]
 	m.mu.RUnlock()
 	if running {
-		return m.attachNewDisksAndReassign(ctx, runID, diskUUIDs)
+		return m.attachNewDisksAndReassign(ctx, runID, req.DiskUUIDs, req.RebalanceOversubscribed)
 	}
 	if err := m.startRunByID(ctx, runID, false, false, nil); err != nil {
 		return err
 	}
-	if diskUUIDs != nil {
-		return m.attachNewDisksAndReassign(ctx, runID, diskUUIDs)
+	if req.DiskUUIDs != nil || req.RebalanceOversubscribed {
+		return m.attachNewDisksAndReassign(ctx, runID, req.DiskUUIDs, req.RebalanceOversubscribed)
 	}
 	return nil
 }
@@ -860,7 +865,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 		m.mu.Unlock()
 		cancel()
 		if allowAutoAttach {
-			return m.attachNewDisksAndReassign(ctx, runID, nil)
+			return m.attachNewDisksAndReassign(ctx, runID, nil, false)
 		}
 		return nil
 	}
@@ -884,7 +889,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 	if unassignedDBCount > 0 {
 		if allowAutoAttach {
 			_ = m.store.SyncDownloadRunStats(ctx, runID, model.RunStatusRunning, "", false)
-			_ = m.attachNewDisksAndReassign(ctx, runID, nil)
+			_ = m.attachNewDisksAndReassign(ctx, runID, nil, false)
 		} else {
 			// 不自动拉入未选盘，也不对已排满的所选盘强行重分配；保持已选盘正常工作、未分配项挂起等待显式换盘重分配
 			waitMsg := fmt.Sprintf("尚有 %d 条记录未分配挂起，已仅按当前已选在线盘启动；如需接入新盘请点击「恢复并重分配」勾选目标盘", unassignedDBCount)
@@ -971,7 +976,7 @@ func (m *Manager) ApplyDiskLabelUpdate(diskUUID, label string) {
 	}
 }
 
-func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, selectedDiskUUIDs []string) error {
+func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, selectedDiskUUIDs []string, rebalanceOversubscribed bool) error {
 	m.mu.RLock()
 	ar, ok := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -1025,7 +1030,9 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 	}
 
 	ar.mu.Lock()
-	if ar.status != model.RunStatusPausedWaitDisk && ar.unassignedTotalLocked() == 0 {
+	// 仅在非显式加盘且非整理超配且无待分配项时直接返回；允许 RUNNING 状态下提前绑定新盘或整理超配队列
+	if !rebalanceOversubscribed && !(strictSelection && len(candidateViews) > 0) &&
+		ar.status != model.RunStatusPausedWaitDisk && ar.unassignedTotalLocked() == 0 {
 		ar.mu.Unlock()
 		return nil
 	}
@@ -1068,6 +1075,12 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 	hasDBUnassigned := ar.unassignedDBCount > 0
 	ar.unassignedDBCount = 0
 	ar.unassignedDBBytes = 0
+	existingWorkers := make([]*DiskWorker, 0, len(ar.workerOrder))
+	for _, du := range ar.workerOrder {
+		if w := ar.workers[du]; w != nil {
+			existingWorkers = append(existingWorkers, w)
+		}
+	}
 	ar.mu.Unlock()
 
 	// 先同步唤醒已重插/显式选中的原盘，确保后续 reassignItemsFromDisk 立刻将其识别为 ONLINE 参与分盘
@@ -1081,11 +1094,12 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 		ar.startWorker(w)
 	}
 
+	seen := make(map[int64]struct{}, len(pending))
+	for _, it := range pending {
+		seen[it.ID] = struct{}{}
+	}
+
 	if hasDBUnassigned {
-		seen := make(map[int64]struct{}, len(pending))
-		for _, it := range pending {
-			seen[it.ID] = struct{}{}
-		}
 		var cursorID int64
 		for {
 			page, pErr := m.store.FetchUnassignedPendingItemsPage(ctx, runID, cursorID, diskQueuePageSize)
@@ -1108,8 +1122,42 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 		}
 	}
 
+	// 按各在线盘真实剩余空间无损修剪尾部超配的 PENDING 队列，统一汇入待分配池重算（不中断在途下载）
+	if rebalanceOversubscribed {
+		for _, w := range existingWorkers {
+			st, mp, _, _ := w.StateSnapshot()
+			if st != model.DiskStateOnline || strings.TrimSpace(mp) == "" {
+				continue
+			}
+			if err := w.VerifyMountAndIdentity(); err != nil {
+				w.MarkOffline(fmt.Sprintf("挂载校验失败，检测到原盘已卸载或同挂载点已换新盘: %v", err))
+				continue
+			}
+			sp, sErr := disk.GetDiskSpace(mp)
+			if sErr != nil {
+				continue
+			}
+			usable := sp.FreeBytes - w.ReserveBytes()
+			if usable < 0 {
+				usable = 0
+			}
+			trimmed := w.TrimExcessPendingItems(ctx, usable)
+			for _, it := range trimmed {
+				if _, dup := seen[it.ID]; dup {
+					continue
+				}
+				seen[it.ID] = struct{}{}
+				pending = append(pending, it)
+			}
+		}
+	}
+
 	if len(pending) > 0 {
-		ar.reassignItemsFromDisk(ctx, "", pending, "换盘恢复重分配")
+		reassignReason := "换盘恢复重分配"
+		if rebalanceOversubscribed {
+			reassignReason = "整理超配待下队列并重分配"
+		}
+		ar.reassignItemsFromDisk(ctx, "", pending, reassignReason)
 	} else {
 		ar.checkCompletion(ctx)
 	}
@@ -1202,8 +1250,20 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		return res
 	}
 
+	// 统计本次待改派条目若在 DB 中仍归属某盘时的预估字节，避免扣除盘上既有待下队列时重复扣减
+	incomingBytesByDisk := make(map[string]int64)
+	for _, it := range items {
+		if it.AssignedDiskUUID != "" && it.ExpectedBytes > 0 {
+			incomingBytesByDisk[it.AssignedDiskUUID] += it.ExpectedBytes
+		}
+	}
+	var dbPendingStats map[string]sqlite.DiskPendingStats
+	if ar.mgr != nil && ar.mgr.store != nil {
+		dbPendingStats, _ = ar.mgr.store.GetRunActivePendingStatsByDisk(ctx, ar.runID)
+	}
+
 	ar.mu.Lock()
-	// 构建当前所有 ONLINE 盘的实时可用容量快照
+	// 构建当前所有 ONLINE 盘的实时可用容量快照（严格扣除该盘已排队但尚未写入的待下预估字节，防止容量超卖）
 	quotas := make([]scheduler.RuntimeDiskQuota, 0, len(ar.workerOrder))
 	quotaFree := make(map[string]int64)
 	for _, du := range ar.workerOrder {
@@ -1224,7 +1284,14 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		if err != nil {
 			continue
 		}
-		usable := sp.FreeBytes - w.ReserveBytes()
+		reservedPending := dbPendingStats[du].ExpectedBytes - incomingBytesByDisk[du]
+		if reservedPending < 0 {
+			reservedPending = 0
+		}
+		if memPending := w.InMemoryPendingBytes(); memPending > reservedPending {
+			reservedPending = memPending
+		}
+		usable := sp.FreeBytes - w.ReserveBytes() - reservedPending
 		if usable < 0 {
 			usable = 0
 		}

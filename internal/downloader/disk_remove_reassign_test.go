@@ -1092,3 +1092,269 @@ func TestRunSizeReconciliationWithOfflineDiskAndUnassignedBytes(t *testing.T) {
 		t.Fatalf("详情接口期望待分配 2 条 / 9000B，实际 items=%d bytes=%d", detail.UnassignedItems, detail.UnassignedBytes)
 	}
 }
+
+func TestReassignSubtractsPendingExpectedBytesToPreventOversubscription(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirA := filepath.Join(tmpDir, "disk_no_oversell")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 使用 100 MiB 量级避免同盘 SQLite WAL / 身份文件几十 KB 写入造成 FreeBytes 抖动
+	const miB int64 = 1024 * 1024
+	const budgetBytes = 300 * miB
+	const existingSize = 250 * miB
+	const bigSize = 100 * miB
+	const smallSize = 40 * miB
+
+	spCheck, err := disk.GetDiskSpace(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spCheck.FreeBytes < 500*miB {
+		t.Skip("测试临时盘可用空间不足 500 MiB")
+	}
+
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "受限盘A", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_no_oversell", Name: "防超卖重分配测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		// 盘 A 队列里已经排了 250 MiB（剩余真实可用额度仅 50 MiB）
+		{EpisodeID: "ep_existing", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_existing", LocalRelPath: "g1/ep_existing", ExpectedSize: existingSize},
+		// 新来一条 100 MiB 的待分配项（同组亲和 g1），因为 50 MiB < 100 MiB，绝不能再塞给盘 A
+		{EpisodeID: "ep_new_big", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_new_big", LocalRelPath: "g1/ep_new_big", ExpectedSize: bigSize},
+		// 新来一条 40 MiB 的待分配项，40 MiB <= 50 MiB，允许分给盘 A
+		{EpisodeID: "ep_new_small", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g1", FolderName: "ep_new_small", LocalRelPath: "g1/ep_new_small", ExpectedSize: smallSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_no_oversell"
+	runDisk := model.DownloadRunDisk{
+		RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dirA, DataRoot: dA.DataRoot,
+		PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 1, AssignedBytes: existingSize,
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "防超卖测试",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 3, ExpectedBytes: existingSize + bigSize + smallSize, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{runDisk}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/ep_existing", Status: model.ItemStatusPending, ExpectedBytes: existingSize, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: "", LocalRelPath: "g1/ep_new_big", Status: model.ItemStatusPending, ExpectedBytes: bigSize, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[2].ID, AssignedDiskUUID: "", LocalRelPath: "g1/ep_new_small", Status: model.ItemStatusPending, ExpectedBytes: smallSize, TaskGroup: "g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	allItems, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var existingItem model.DownloadRunItemView
+	var incoming []model.DownloadRunItemView
+	for _, it := range allItems.Items {
+		if it.AssignedDiskUUID == dA.DiskUUID {
+			existingItem = it
+		} else {
+			incoming = append(incoming, it)
+		}
+	}
+
+	// 在所有建表/写文件完成后读取实时 FreeBytes，精确控制剩余预算为 300 MiB
+	sp, err := disk.GetDiskSpace(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserveBytes := sp.FreeBytes - budgetBytes
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:           dlMgr,
+		runID:         runID,
+		runName:       "防超卖测试",
+		totalItems:    3,
+		expectedBytes: existingSize + bigSize + smallSize,
+		status:        model.RunStatusPausedWaitDisk,
+		workers:       make(map[string]*DiskWorker),
+		workerOrder:   []string{dA.DiskUUID},
+		runCtx:        runCtx,
+		cancelFunc:    cancel,
+	}
+	wA := NewDiskWorker(ar, runDisk, reserveBytes, 2, []model.DownloadRunItemView{existingItem})
+	ar.workers[dA.DiskUUID] = wA
+	ar.workerCount.Store(1)
+
+	res := ar.reassignItemsFromDisk(ctx, "", incoming, "换盘重分配")
+	if res.ReassignedCount != 1 || res.UnassignedCount != 1 || res.RunStatus != model.RunStatusPausedWaitDisk {
+		t.Fatalf("期望仅分入 40 MiB(1条) 且 100 MiB(1条) 保留待分配并维持 PAUSED_WAIT_DISK，实际=%+v", res)
+	}
+	if gotAssigned := wA.assignedBytes.Load(); gotAssigned != existingSize+smallSize {
+		t.Fatalf("盘 A 分配预估应为 290 MiB（绝不能超卖到 390 MiB），实际=%d", gotAssigned)
+	}
+}
+
+func TestRebalanceOversubscribedRunningRunTrimsExcessToNewDiskOrUnassigned(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirOver := filepath.Join(tmpDir, "disk_over")
+	dirNew := filepath.Join(tmpDir, "disk_fresh")
+	for _, d := range []string{dirOver, dirNew} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const miB int64 = 1024 * 1024
+	const itemSize = 100 * miB
+	const budgetOver = 250 * miB
+	const budgetNew = 150 * miB
+
+	spCheck, err := disk.GetDiskSpace(dirOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spCheck.FreeBytes < 500*miB {
+		t.Skip("临时盘空间不足 500 MiB")
+	}
+
+	dOver, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirOver, Label: "历史超配盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dNew, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirNew, Label: "新备盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	// 5 条各 100 MiB（共 500 MiB）全部压在只有 250 MiB 可用的 dOver 上（模拟历史超卖）
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_rebalance", Name: "运行中整理超配测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "ep_1", LocalRelPath: "g1/ep_1", ExpectedSize: itemSize},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "ep_2", LocalRelPath: "g1/ep_2", ExpectedSize: itemSize},
+		{EpisodeID: "ep_3", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g1", FolderName: "ep_3", LocalRelPath: "g1/ep_3", ExpectedSize: itemSize},
+		{EpisodeID: "ep_4", Bucket: "b", MinioPrefix: "p/4/", TaskGroup: "g1", FolderName: "ep_4", LocalRelPath: "g1/ep_4", ExpectedSize: itemSize},
+		{EpisodeID: "ep_5", Bucket: "b", MinioPrefix: "p/5/", TaskGroup: "g1", FolderName: "ep_5", LocalRelPath: "g1/ep_5", ExpectedSize: itemSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_rebalance_live"
+	runDisk := model.DownloadRunDisk{
+		RunID: runID, DiskUUID: dOver.DiskUUID, Label: dOver.Label, MountPoint: dirOver, DataRoot: dOver.DataRoot,
+		PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 5, AssignedBytes: 5 * itemSize,
+	}
+	runItems := make([]model.DownloadRunItemView, 0, len(manItems.Items))
+	for _, mi := range manItems.Items {
+		runItems = append(runItems, model.DownloadRunItemView{
+			RunID: runID, ManifestItemID: mi.ID, AssignedDiskUUID: dOver.DiskUUID,
+			LocalRelPath: mi.LocalRelPath, Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g1",
+		})
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "整理超配批次",
+		Status: model.RunStatusRunning, TotalItems: 5, ExpectedBytes: 5 * itemSize, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{runDisk}, runItems); err != nil {
+		t.Fatal(err)
+	}
+	itemsPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 所有 DB 写入完成后再读取实时 FreeBytes 并写回两块盘的 ReserveBytes
+	spOver, err := disk.GetDiskSpace(dirOver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserveOver := spOver.FreeBytes - budgetOver
+	reserveNew := spOver.FreeBytes - budgetNew
+	if _, err := diskMgr.UpdateDisk(ctx, dOver.DiskUUID, model.UpdateDiskRequest{
+		Label: dOver.Label, DataSubdir: "minio_data", ReserveBytes: reserveOver, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.UpdateDisk(ctx, dNew.DiskUUID, model.UpdateDiskRequest{
+		Label: dNew.Label, DataSubdir: "minio_data", ReserveBytes: reserveNew, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr:           dlMgr,
+		runID:         runID,
+		runName:       "整理超配批次",
+		totalItems:    5,
+		expectedBytes: 5 * itemSize,
+		status:        model.RunStatusRunning,
+		workers:       make(map[string]*DiskWorker),
+		workerOrder:   []string{dOver.DiskUUID},
+		runCtx:        runCtx,
+		cancelFunc:    cancel,
+	}
+	// ep_1 在途下载中（100 MiB），ep_2~ep_5 在队列中（400 MiB）
+	wOver := NewDiskWorker(ar, runDisk, reserveOver, 2, itemsPage.Items[1:])
+	wOver.mu.Lock()
+	wOver.inFlight[itemsPage.Items[0].ID] = itemsPage.Items[0]
+	wOver.mu.Unlock()
+	ar.workers[dOver.DiskUUID] = wOver
+	ar.workerCount.Store(1)
+	dlMgr.mu.Lock()
+	dlMgr.activeRuns[runID] = ar
+	dlMgr.mu.Unlock()
+	defer func() {
+		_ = dlMgr.PauseRun(context.Background(), runID)
+	}()
+
+	// 在 RUNNING 状态下（unassigned==0）加入新盘 dNew 并整理超配：
+	// dOver 预算 250 MiB：保留在途 ep_1(100 MiB) + ep_2(100 MiB) = 200 MiB，修剪 ep_3~ep_5(300 MiB)；
+	// dNew 预算 150 MiB：承接 1 条(100 MiB)；剩余 2 条(200 MiB) 退回待分配，批次切回 PAUSED_WAIT_DISK 方便继续备盘！
+	if err := dlMgr.ResumeRunWithOptions(ctx, runID, model.ResumeRunRequest{
+		DiskUUIDs:               []string{dNew.DiskUUID},
+		RebalanceOversubscribed: true,
+	}); err != nil {
+		t.Fatalf("ResumeRunWithOptions 整理超配失败: %v", err)
+	}
+
+	ar.mu.Lock()
+	gotStatus := ar.status
+	gotUnassigned := ar.unassignedTotalLocked()
+	gotUnassignedBytes := ar.unassignedBytesTotalLocked()
+	wNew := ar.workers[dNew.DiskUUID]
+	ar.mu.Unlock()
+
+	if gotStatus != model.RunStatusPausedWaitDisk {
+		t.Fatalf("超配整理后仍有 2 条装不下，期望状态 PAUSED_WAIT_DISK，实际=%s", gotStatus)
+	}
+	if gotUnassigned != 2 || gotUnassignedBytes != 2*itemSize {
+		t.Fatalf("期望 2 条 / 200 MiB 退回待分配，实际 items=%d bytes=%d", gotUnassigned, gotUnassignedBytes)
+	}
+	if wOver.assignedItems.Load() != 2 || wOver.assignedBytes.Load() != 2*itemSize {
+		t.Fatalf("原超配盘应保留 2 条 / 200 MiB（含在途 ep_1），实际 items=%d bytes=%d", wOver.assignedItems.Load(), wOver.assignedBytes.Load())
+	}
+	if wNew == nil || wNew.assignedItems.Load() != 1 || wNew.assignedBytes.Load() != itemSize {
+		t.Fatalf("新盘应承接 1 条 / 100 MiB，实际 wNew=%v", wNew)
+	}
+}

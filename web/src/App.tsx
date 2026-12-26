@@ -351,11 +351,17 @@ export const App: React.FC = () => {
   };
 
   return (
-    <Layout style={{ minHeight: '100vh' }}>
+    <Layout style={{ height: '100vh', overflow: 'hidden' }}>
       <a href="#main-content" className="skip-link">
         跳至主内容
       </a>
-      <Sider width={215} theme="dark" collapsible breakpoint="lg">
+      <Sider
+        width={215}
+        theme="dark"
+        collapsible
+        breakpoint="lg"
+        style={{ height: '100vh', overflowY: 'auto' }}
+      >
         <div className="app-sider-brand">
           <img
             src="/favicon.svg"
@@ -376,8 +382,8 @@ export const App: React.FC = () => {
         />
       </Sider>
 
-      <Layout>
-        <Header className="app-header">
+      <Layout style={{ minWidth: 0, height: '100vh', overflow: 'hidden' }}>
+        <Header className="app-header" style={{ flexShrink: 0 }}>
           <h1 className="app-header-title">跨平台多 SSD 核查与 400MB/s 防掉盘下载控制台</h1>
           <Space size={10}>
             <HeaderThroughputTag />

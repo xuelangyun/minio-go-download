@@ -43,6 +43,9 @@ type ResumeRunRequest struct {
 	// DiskUUIDs 显式指定要追加或重新激活参与重分配的磁盘 UUID 列表（有序）。
 	// 为 nil 时沿用旧行为；显式传入时严格仅处理该列表中的盘，绝不自动拉入未勾选的其他在线盘。
 	DiskUUIDs []string `json:"disk_uuids"`
+	// RebalanceOversubscribed 为 true 时，会按各在线盘当前真实剩余空间修剪超配盘尾部的未下载 PENDING 队列，
+	// 将超出容量的待下条目重分配到新盘/空余盘或退回待分配（不影响已完成与正在下载的在途条目）。
+	RebalanceOversubscribed bool `json:"rebalance_oversubscribed,omitempty"`
 }
 
 // RemoveDiskRequest 人工将指定磁盘移出当前批次并改派的请求参数（空请求体向后兼容，默认仅移出未完成项）。
