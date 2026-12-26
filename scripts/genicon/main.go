@@ -14,49 +14,18 @@ import (
 
 // svgTemplate 与下方 SDF 栅格化渲染器采用完全一致的 256x256 几何坐标与色值，
 // 保证浏览器 SVG favicon、ICO、Apple Touch Icon 与 Windows 二进制 .exe 图标视觉完全统一。
-const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MinIO 多盘高速下载系统">
+const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MinIO 数据下载">
   <defs>
-    <linearGradient id="bgGrad" x1="12" y1="12" x2="244" y2="244" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0f294a"/>
-      <stop offset="52%" stop-color="#0b3b75"/>
-      <stop offset="100%" stop-color="#071e3d"/>
-    </linearGradient>
-    <radialGradient id="ambientGlow" cx="128" cy="100" r="112" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="arrowGrad" x1="128" y1="44" x2="128" y2="155" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#bae6fd"/>
-      <stop offset="48%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#0284c7"/>
-    </linearGradient>
-    <linearGradient id="drive1Grad" x1="128" y1="164" x2="128" y2="201" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ffffff"/>
-      <stop offset="100%" stop-color="#dbeafe"/>
-    </linearGradient>
-    <linearGradient id="drive2Grad" x1="56" y1="214" x2="200" y2="214" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#0ea5e9"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
-    </linearGradient>
+    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse"><stop stop-color="#142b45"/><stop offset="1" stop-color="#071827"/></linearGradient>
+    <linearGradient id="mint" x1="128" y1="38" x2="128" y2="145" gradientUnits="userSpaceOnUse"><stop stop-color="#a7f3d0"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+    <linearGradient id="drive" x1="48" y1="154" x2="208" y2="213" gradientUnits="userSpaceOnUse"><stop stop-color="#f8fafc"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
   </defs>
-
-  <!-- 圆角深蓝徽章底板 -->
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)"/>
-  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#ambientGlow)"/>
-  <rect x="13.25" y="13.25" width="229.5" height="229.5" rx="52.75" fill="none" stroke="#7dd3fc" stroke-opacity="0.26" stroke-width="2.5"/>
-
-  <!-- 极速向下传输箭头 -->
-  <rect x="112" y="44" width="32" height="72" rx="12" fill="url(#arrowGrad)"/>
-  <polygon points="82,108 174,108 128,148" fill="url(#arrowGrad)" stroke="url(#arrowGrad)" stroke-width="14" stroke-linejoin="round"/>
-
-  <!-- 多盘 SSD 堆叠底座（副盘） -->
-  <rect x="56" y="207" width="144" height="14" rx="7" fill="url(#drive2Grad)" fill-opacity="0.78"/>
-
-  <!-- 主 SSD 盘体与状态指示灯 -->
-  <rect x="42" y="164" width="172" height="37" rx="12" fill="url(#drive1Grad)"/>
-  <rect x="58" y="176.5" width="76" height="12" rx="6" fill="#0b3366"/>
-  <circle cx="168" cy="182.5" r="6.5" fill="#0ea5e9"/>
-  <circle cx="191" cy="182.5" r="6.5" fill="#10b981"/>
+  <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#bg)"/>
+  <path d="M128 38v76m-36-30 36 36 36-36" fill="none" stroke="url(#mint)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="48" y="151" width="160" height="55" rx="16" fill="url(#drive)"/>
+  <path d="M69 169h67" stroke="#29445a" stroke-width="9" stroke-linecap="round"/>
+  <circle cx="171" cy="179" r="7" fill="#0d9488"/><circle cx="190" cy="179" r="7" fill="#22c55e"/>
+  <path d="M64 218h128" stroke="#2dd4bf" stroke-width="10" stroke-linecap="round" opacity=".9"/>
 </svg>
 `
 
@@ -166,72 +135,24 @@ func sdTriangle(px, py, x0, y0, x1, y1, x2, y2 float64) float64 {
 }
 
 func sampleIcon(x, y float64) rgbaF {
-	// 1. 圆角徽章底板
-	dBg := sdRoundedBox(x, y, 128, 128, 116, 116, 54)
-	if dBg > 0 {
-		return rgbaF{}
-	}
-
-	// 对角线线性渐变 (12,12) -> (244,244)
-	tBg := clamp01(((x - 12) + (y - 12)) / (2.0 * 232.0))
-	var c rgbaF
-	if tBg < 0.52 {
-		c = lerpColor(hexColor(0x0f294a, 1), hexColor(0x0b3b75, 1), tBg/0.52)
-	} else {
-		c = lerpColor(hexColor(0x0b3b75, 1), hexColor(0x071e3d, 1), (tBg-0.52)/0.48)
-	}
-
-	// 顶部径向氛围光晕
-	glowDist := math.Hypot(x-128, y-100) / 112.0
-	if glowDist < 1.0 {
-		c = over(c, hexColor(0x38bdf8, 0.24*(1.0-glowDist)))
-	}
-
-	// 内描边高光 (inset 1.25px, stroke-width 2.5px -> dBg in [-2.5, 0])
-	if dBg >= -2.5 {
-		c = over(c, hexColor(0x7dd3fc, 0.26))
-	}
-
-	// 2. 极速向下传输箭头（箭杆 + 圆角三角形箭头合并）
-	dShaft := sdRoundedBox(x, y, 128, 80, 16, 36, 12)
-	dHead := sdTriangle(x, y, 82, 108, 174, 108, 128, 148) - 7.0
+	dBg := sdRoundedBox(x, y, 128, 128, 116, 116, 58)
+	if dBg > 0 { return rgbaF{} }
+	tBg := clamp01(((x - 12) + (y - 12)) / 464.0)
+	c := lerpColor(hexColor(0x142b45, 1), hexColor(0x071827, 1), tBg)
+	dShaft := sdRoundedBox(x, y, 128, 76, 8.5, 38, 8.5)
+	dHead := sdTriangle(x, y, 92, 84, 164, 84, 128, 120) - 8.5
 	if math.Min(dShaft, dHead) <= 0 {
-		tArr := clamp01((y - 44.0) / (155.0 - 44.0))
-		var ac rgbaF
-		if tArr < 0.48 {
-			ac = lerpColor(hexColor(0xbae6fd, 1), hexColor(0x38bdf8, 1), tArr/0.48)
-		} else {
-			ac = lerpColor(hexColor(0x38bdf8, 1), hexColor(0x0284c7, 1), (tArr-0.48)/0.52)
-		}
-		c = over(c, ac)
+		t := clamp01((y - 38.0) / 107.0)
+		c = over(c, lerpColor(hexColor(0xa7f3d0, 1), hexColor(0x2dd4bf, 1), t))
 	}
-
-	// 3. 副 SSD 托盘（多盘堆叠视觉层次）
-	if sdRoundedBox(x, y, 128, 214, 72, 7, 7) <= 0 {
-		tD2 := clamp01((x - 56.0) / 144.0)
-		d2Col := lerpColor(hexColor(0x0ea5e9, 0.78), hexColor(0x38bdf8, 0.78), tD2)
-		c = over(c, d2Col)
+	if sdRoundedBox(x, y, 128, 178.5, 80, 27.5, 16) <= 0 {
+		t := clamp01((x - 48.0) / 160.0)
+		c = over(c, lerpColor(hexColor(0xf8fafc, 1), hexColor(0xcbd5e1, 1), t))
+		if sdRoundedBox(x, y, 102.5, 169, 33.5, 4.5, 4.5) <= 0 { c = over(c, hexColor(0x29445a, 1)) }
+		if sdCircle(x, y, 171, 179, 7) <= 0 { c = over(c, hexColor(0x0d9488, 1)) }
+		if sdCircle(x, y, 190, 179, 7) <= 0 { c = over(c, hexColor(0x22c55e, 1)) }
 	}
-
-	// 4. 主 SSD 盘体
-	if sdRoundedBox(x, y, 128, 182.5, 86, 18.5, 12) <= 0 {
-		tD1 := clamp01((y - 164.0) / 37.0)
-		c = over(c, lerpColor(hexColor(0xffffff, 1), hexColor(0xdbeafe, 1), tD1))
-
-		// 左侧盘槽镂空条
-		if sdRoundedBox(x, y, 96, 182.5, 38, 6, 6) <= 0 {
-			c = over(c, hexColor(0x0b3366, 1))
-		}
-		// 传输活跃指示灯（天蓝）
-		if sdCircle(x, y, 168, 182.5, 6.5) <= 0 {
-			c = over(c, hexColor(0x0ea5e9, 1))
-		}
-		// 在线健康指示灯（翡翠绿）
-		if sdCircle(x, y, 191, 182.5, 6.5) <= 0 {
-			c = over(c, hexColor(0x10b981, 1))
-		}
-	}
-
+	if sdRoundedBox(x, y, 128, 218, 64, 5, 5) <= 0 { c = over(c, hexColor(0x2dd4bf, 0.95)) }
 	return c
 }
 
