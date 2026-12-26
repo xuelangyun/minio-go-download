@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+echo "==> 0. 生成统一应用图标"
+go run ./scripts/genicon
+
 echo "==> 1. 构建 React + TypeScript 前端产物"
 (cd web && npm install && npx tsc --noEmit && npm run build)
 
