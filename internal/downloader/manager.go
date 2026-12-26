@@ -863,6 +863,12 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 	if err != nil {
 		return err
 	}
+	// 暂停/重启恢复时从 SQLite 一次性预热每块盘已承接的 task_group，确保后续加盘或改派能识别历史同任务亲和
+	if initialDiskGroups == nil {
+		if preheated, gErr := m.store.GetRunTaskGroupsByDisk(ctx, runID); gErr == nil {
+			initialDiskGroups = preheated
+		}
+	}
 
 	// 读取最新磁盘在线视图（支持换盘后新增可用盘）
 	regViews, _ := m.diskMgr.ListRegisteredDisks(ctx)
@@ -1444,37 +1450,104 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		})
 	}
 
+	// 按 task_group 聚合待分配条目（一级策略优先整组落单盘，二级策略组内连续溢出且循环内实时记账亲和，避免多块新盘锯齿打散）
+	type reassignGroup struct {
+		taskGroup  string
+		items      []model.DownloadRunItemView
+		totalBytes int64
+		minID      int64
+		hasAff     bool
+	}
+
+	liveDiskGroups := make(map[string]map[string]bool, len(quotas))
+	for _, q := range quotas {
+		liveDiskGroups[q.DiskUUID] = make(map[string]bool)
+	}
+	diskHasGroup := func(du, tg string) bool {
+		if tg == "" {
+			return false
+		}
+		if liveDiskGroups[du][tg] {
+			return true
+		}
+		if w := ar.workers[du]; w != nil && w.HasTaskGroup(tg) {
+			return true
+		}
+		return false
+	}
+
+	groupMap := make(map[string]*reassignGroup)
+	groups := make([]*reassignGroup, 0)
+	for _, it := range items {
+		g, exists := groupMap[it.TaskGroup]
+		if !exists {
+			g = &reassignGroup{
+				taskGroup: it.TaskGroup,
+				minID:     it.ID,
+			}
+			groupMap[it.TaskGroup] = g
+			groups = append(groups, g)
+		}
+		g.items = append(g.items, it)
+		if it.ExpectedBytes > 0 {
+			g.totalBytes += it.ExpectedBytes
+		}
+		if it.ID < g.minID {
+			g.minID = it.ID
+		}
+	}
+	for _, g := range groups {
+		// 组内按主键升序保持原有顺序
+		sort.SliceStable(g.items, func(i, j int) bool {
+			return g.items[i].ID < g.items[j].ID
+		})
+		for _, q := range quotas {
+			if diskHasGroup(q.DiskUUID, g.taskGroup) {
+				g.hasAff = true
+				break
+			}
+		}
+	}
+	// 优先处理已有在线盘亲和的任务组（避免无亲和的新组抢占原亲和盘余量），同类别按总大小降序（BFD 减少碎片）
+	sort.SliceStable(groups, func(i, j int) bool {
+		if groups[i].hasAff != groups[j].hasAff {
+			return groups[i].hasAff
+		}
+		if groups[i].totalBytes != groups[j].totalBytes {
+			return groups[i].totalBytes > groups[j].totalBytes
+		}
+		return groups[i].minID < groups[j].minID
+	})
+
+	// 按用户选盘优先级对候选盘排序（用于一级整组落盘时按序装满新盘，与初始规划一致）
+	orderedQuotas := make([]int, len(quotas))
+	for i := range quotas {
+		orderedQuotas[i] = i
+	}
+	sort.SliceStable(orderedQuotas, func(i, j int) bool {
+		return quotas[orderedQuotas[i]].PriorityOrder < quotas[orderedQuotas[j]].PriorityOrder
+	})
+
 	var leftover []model.DownloadRunItemView
 	dbUpdates := make([]sqlite.RunItemReassignUpdate, 0, len(items))
 	perTargetItems := make(map[string][]model.DownloadRunItemView)
 
-	for _, it := range items {
-		// 实时同步亲和标记与剩余额度
-		for i := range quotas {
-			quotas[i].UsableBytes = quotaFree[quotas[i].DiskUUID]
-			quotas[i].HasTaskGroup = ar.workers[quotas[i].DiskUUID].HasTaskGroup(it.TaskGroup)
-		}
-		targetUUID, ok := scheduler.PickReassignDisk(quotas, fromDiskUUID, it.ExpectedBytes)
-		if !ok {
-			it.AssignedDiskUUID = ""
-			it.Status = model.ItemStatusPending
-			leftover = append(leftover, it)
-			dbUpdates = append(dbUpdates, sqlite.RunItemReassignUpdate{
-				ItemID:           it.ID,
-				AssignedDiskUUID: "",
-				ReassignCount:    it.ReassignCount,
-				ErrorMsg:         reason,
-			})
-			continue
-		}
-
+	assignOne := func(it model.DownloadRunItemView, targetUUID string) {
 		it.AssignedDiskUUID = targetUUID
 		it.ReassignCount++
 		it.Status = model.ItemStatusPending
-		if quotaFree[targetUUID] >= it.ExpectedBytes {
-			quotaFree[targetUUID] -= it.ExpectedBytes
-		} else {
-			quotaFree[targetUUID] = 0
+		if it.ExpectedBytes > 0 {
+			if quotaFree[targetUUID] >= it.ExpectedBytes {
+				quotaFree[targetUUID] -= it.ExpectedBytes
+			} else {
+				quotaFree[targetUUID] = 0
+			}
+		}
+		if it.TaskGroup != "" {
+			if liveDiskGroups[targetUUID] == nil {
+				liveDiskGroups[targetUUID] = make(map[string]bool)
+			}
+			liveDiskGroups[targetUUID][it.TaskGroup] = true
 		}
 		dbUpdates = append(dbUpdates, sqlite.RunItemReassignUpdate{
 			ItemID:           it.ID,
@@ -1485,6 +1558,63 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		perTargetItems[targetUUID] = append(perTargetItems[targetUUID], it)
 	}
 
+	for _, g := range groups {
+		// 一级策略：寻找能完整容纳整组的在线盘（优先已有同组亲和且空间最大者，其次按选盘优先级首个能装下整组者）
+		var wholeTarget string
+		var bestAffFree int64 = -1
+		for _, idx := range orderedQuotas {
+			du := quotas[idx].DiskUUID
+			free := quotaFree[du]
+			if free < g.totalBytes {
+				continue
+			}
+			if diskHasGroup(du, g.taskGroup) {
+				if free > bestAffFree {
+					bestAffFree = free
+					wholeTarget = du
+				}
+			}
+		}
+		if wholeTarget == "" {
+			for _, idx := range orderedQuotas {
+				du := quotas[idx].DiskUUID
+				if quotaFree[du] >= g.totalBytes {
+					wholeTarget = du
+					break
+				}
+			}
+		}
+		if wholeTarget != "" {
+			for _, it := range g.items {
+				assignOne(it, wholeTarget)
+			}
+			continue
+		}
+
+		// 二级策略：单盘装不下整组时，组内按序逐条溢出分配并实时记账亲和，确保连续聚拢在同一块盘直到装满
+		for _, it := range g.items {
+			for i := range quotas {
+				du := quotas[i].DiskUUID
+				quotas[i].UsableBytes = quotaFree[du]
+				quotas[i].HasTaskGroup = diskHasGroup(du, it.TaskGroup)
+			}
+			targetUUID, ok := scheduler.PickReassignDisk(quotas, fromDiskUUID, it.ExpectedBytes)
+			if !ok {
+				it.AssignedDiskUUID = ""
+				it.Status = model.ItemStatusPending
+				leftover = append(leftover, it)
+				dbUpdates = append(dbUpdates, sqlite.RunItemReassignUpdate{
+					ItemID:           it.ID,
+					AssignedDiskUUID: "",
+					ReassignCount:    it.ReassignCount,
+					ErrorMsg:         reason,
+				})
+				continue
+			}
+			assignOne(it, targetUUID)
+		}
+	}
+
 	// 单事务批量持久化改派结果，避免数万条切盘时逐条写事务阻塞
 	_ = ar.mgr.store.BatchReassignRunItems(ctx, dbUpdates)
 
@@ -1492,6 +1622,14 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 		w := ar.workers[targetUUID]
 		if w == nil || len(list) == 0 {
 			continue
+		}
+		// 同步本轮新落入该盘的全部 task_group 亲和（包含超出内存队列上限走 SQLite 分页续拉的条目）
+		if grpSet := liveDiskGroups[targetUUID]; len(grpSet) > 0 {
+			newGroups := make([]string, 0, len(grpSet))
+			for tg := range grpSet {
+				newGroups = append(newGroups, tg)
+			}
+			w.AddTaskGroups(newGroups...)
 		}
 		// 内存队列尚有余量时直接入队立即可跑，超出分页上限的部分留给 worker 按游标从 SQLite 续拉
 		room := diskQueuePageSize - w.InMemoryQueueLen()

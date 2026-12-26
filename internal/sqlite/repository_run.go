@@ -668,6 +668,95 @@ func (s *Store) UnassignDiskPendingItems(ctx context.Context, runID, diskUUID st
 	return aff, nil
 }
 
+// GetRunTaskGroupsByDisk 返回批次中各绑定磁盘已承接的全部不重复 task_group（用于暂停/重启恢复时预热亲和集合）。
+func (s *Store) GetRunTaskGroupsByDisk(ctx context.Context, runID string) (map[string][]string, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT DISTINCT i.assigned_disk_uuid, mi.task_group
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.assigned_disk_uuid <> '' AND mi.task_group <> ''
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string][]string)
+	for rows.Next() {
+		var du, tg string
+		if err := rows.Scan(&du, &tg); err != nil {
+			return nil, err
+		}
+		res[du] = append(res[du], tg)
+	}
+	return res, rows.Err()
+}
+
+// GetDiskCompletedCountsByTaskGroup 统计指定磁盘在本批次中各 task_group 已落盘（COMPLETED/SKIPPED_EMPTY）的条数，
+// 供超卖整理时优先整组收回未开跑任务、尽量保住已下载进度的任务。
+func (s *Store) GetDiskCompletedCountsByTaskGroup(ctx context.Context, runID, diskUUID string) (map[string]int64, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT mi.task_group, COUNT(1)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.assigned_disk_uuid = ? AND i.status IN ('COMPLETED', 'SKIPPED_EMPTY')
+		GROUP BY mi.task_group
+	`, runID, diskUUID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string]int64)
+	for rows.Next() {
+		var tg string
+		var cnt int64
+		if err := rows.Scan(&tg, &cnt); err != nil {
+			return nil, err
+		}
+		res[tg] = cnt
+	}
+	return res, rows.Err()
+}
+
+// UnassignRunItemsByIDs 在单事务内将指定磁盘上仍处于 PENDING 的目标明细 ID 批量置为未分配（assigned_disk_uuid = ''），
+// 严格过滤 status='PENDING' 且归属当前盘，绝不触碰已进入 DOWNLOADING 或 COMPLETED 的条目。
+func (s *Store) UnassignRunItemsByIDs(ctx context.Context, runID, diskUUID string, itemIDs []int64) (int64, error) {
+	if len(itemIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE download_run_items
+		SET assigned_disk_uuid = '', updated_at = ?
+		WHERE id = ? AND run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ?
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+
+	now := nowRFC3339()
+	var total int64
+	for _, id := range itemIDs {
+		res, execErr := stmt.ExecContext(ctx, now, id, runID, diskUUID)
+		if execErr != nil {
+			return 0, execErr
+		}
+		aff, _ := res.RowsAffected()
+		total += aff
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
 // UnassignDiskPendingItemsAfter 将指定磁盘在 SQLite 中主键大于 afterID 的 PENDING 条目一次性置为未分配（assigned_disk_uuid = ''），
 // 用于超配盘尾部队列无损修剪重平衡，绝不触碰已完成或正在下载的条目。
 func (s *Store) UnassignDiskPendingItemsAfter(ctx context.Context, runID, diskUUID string, afterID int64) (int64, error) {

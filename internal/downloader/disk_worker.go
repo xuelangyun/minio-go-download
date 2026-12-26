@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -770,8 +771,23 @@ func (w *DiskWorker) InMemoryPendingBytes() int64 {
 	return total
 }
 
-// TrimExcessPendingItems 按当前物理可用预算（已扣安全预留）从尾部修剪本盘超配的 PENDING 队列，
-// 保留前缀与全部正在下载的 inFlight 条目不中断，并将被修剪项在 SQLite 置为未分配后交回上层统一重分配。
+// RemoveTaskGroups 从本盘亲和集合中移除已被整组收回且无历史完成项的 task_group。
+func (w *DiskWorker) RemoveTaskGroups(groups ...string) {
+	if len(groups) == 0 {
+		return
+	}
+	w.mu.Lock()
+	for _, g := range groups {
+		delete(w.taskGroupSet, g)
+	}
+	w.mu.Unlock()
+}
+
+// TrimExcessPendingItems 按当前物理可用预算（已扣安全预留）修剪本盘超配的 PENDING 队列：
+//   - 保留全部正在下载的 inFlight 条目不中断；
+//   - 优先整组收回本盘尚未开跑（无已完成且无在途）的 task_group（其中优先收回中途改派进来的组）；
+//   - 若仍超配，再按组完成进度由浅到深收回，仅在最后一个边界组内按尾部倒序裁剪，把拆组控制在最多 1 组；
+//   - 将被收回项在 SQLite 置为未分配后交回上层统一按同任务聚拢重分配。
 func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes int64) []model.DownloadRunItemView {
 	if usableFreeBytes < 0 {
 		usableFreeBytes = 0
@@ -782,12 +798,12 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 		return nil
 	}
 	var inFlightBytes int64
-	var maxInFlightID int64
 	inFlightIDs := make(map[int64]struct{}, len(w.inFlight))
+	inFlightByGroup := make(map[string]int64)
 	for id, it := range w.inFlight {
 		inFlightIDs[id] = struct{}{}
-		if id > maxInFlightID {
-			maxInFlightID = id
+		if it.TaskGroup != "" {
+			inFlightByGroup[it.TaskGroup]++
 		}
 		if it.ExpectedBytes > 0 {
 			inFlightBytes += it.ExpectedBytes
@@ -810,73 +826,153 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 		return nil
 	}
 
-	var totalPendingBytes int64
-	for _, it := range dbItems {
-		if _, active := inFlightIDs[it.ID]; active {
-			continue
-		}
-		if it.ExpectedBytes > 0 {
-			totalPendingBytes += it.ExpectedBytes
-		}
-	}
-	if totalPendingBytes <= pendingBudget {
-		return nil
+	type trimGroup struct {
+		taskGroup       string
+		items           []model.DownloadRunItemView
+		pendingBytes    int64
+		completedCount  int64
+		inFlightCount   int64
+		reassignedCount int64
+		maxID           int64
 	}
 
-	// 严格保留前缀（按 id ASC）使已加载/预取队列不被打乱，仅从尾部修剪超出真实剩余空间的待下条目
-	var keptBytes int64
-	var lastKeptID int64 = maxInFlightID
-	trimming := false
+	var totalPendingBytes int64
+	groupMap := make(map[string]*trimGroup)
+	groups := make([]*trimGroup, 0)
 	for _, it := range dbItems {
 		if _, active := inFlightIDs[it.ID]; active {
-			if it.ID > lastKeptID {
-				lastKeptID = it.ID
-			}
-			continue
-		}
-		if !trimming && it.ID <= maxInFlightID {
-			if it.ExpectedBytes > 0 {
-				keptBytes += it.ExpectedBytes
-			}
 			continue
 		}
 		exp := it.ExpectedBytes
 		if exp < 0 {
 			exp = 0
 		}
-		if !trimming && keptBytes+exp <= pendingBudget {
-			keptBytes += exp
-			if it.ID > lastKeptID {
-				lastKeptID = it.ID
+		totalPendingBytes += exp
+		g, exists := groupMap[it.TaskGroup]
+		if !exists {
+			g = &trimGroup{
+				taskGroup:     it.TaskGroup,
+				inFlightCount: inFlightByGroup[it.TaskGroup],
 			}
-		} else {
-			trimming = true
+			groupMap[it.TaskGroup] = g
+			groups = append(groups, g)
+		}
+		g.items = append(g.items, it)
+		g.pendingBytes += exp
+		if it.ReassignCount > 0 {
+			g.reassignedCount++
+		}
+		if it.ID > g.maxID {
+			g.maxID = it.ID
 		}
 	}
+	if totalPendingBytes <= pendingBudget {
+		return nil
+	}
 
-	// 在锁内二次确认最新 inFlight（防止查询窗口内刚被取走的队头条目被误修剪），并临时暂停分页续拉
+	needToTrim := totalPendingBytes - pendingBudget
+	completedByGroup, _ := w.run.mgr.store.GetDiskCompletedCountsByTaskGroup(context.Background(), w.run.runID, w.diskUUID)
+	for _, g := range groups {
+		g.completedCount = completedByGroup[g.taskGroup]
+	}
+
+	// 收回优先级：
+	// 1. 本盘一条都没下过且无在途的纯未开跑组（其中优先收回中途改派进来的组，再按队尾 maxID 降序）
+	// 2. 已开跑的组：无在途优先于有在途，再按完成进度由浅到深，最后按 maxID 降序
+	sort.SliceStable(groups, func(i, j int) bool {
+		a, b := groups[i], groups[j]
+		aUntouched := a.completedCount == 0 && a.inFlightCount == 0
+		bUntouched := b.completedCount == 0 && b.inFlightCount == 0
+		if aUntouched != bUntouched {
+			return aUntouched
+		}
+		if aUntouched && bUntouched {
+			aReassigned := a.reassignedCount > 0
+			bReassigned := b.reassignedCount > 0
+			if aReassigned != bReassigned {
+				return aReassigned
+			}
+			return a.maxID > b.maxID
+		}
+		aActive := a.inFlightCount > 0
+		bActive := b.inFlightCount > 0
+		if aActive != bActive {
+			return !aActive
+		}
+		aTotal := a.completedCount + a.inFlightCount + int64(len(a.items))
+		bTotal := b.completedCount + b.inFlightCount + int64(len(b.items))
+		aProg := float64(a.completedCount+a.inFlightCount) / float64(aTotal)
+		bProg := float64(b.completedCount+b.inFlightCount) / float64(bTotal)
+		if aProg != bProg {
+			return aProg < bProg
+		}
+		if a.completedCount != b.completedCount {
+			return a.completedCount < b.completedCount
+		}
+		return a.maxID > b.maxID
+	})
+
+	candidateTrimIDs := make(map[int64]struct{})
+	var selectedBytes int64
+	for _, g := range groups {
+		if selectedBytes >= needToTrim {
+			break
+		}
+		if selectedBytes+g.pendingBytes <= needToTrim {
+			for _, it := range g.items {
+				candidateTrimIDs[it.ID] = struct{}{}
+			}
+			selectedBytes += g.pendingBytes
+			continue
+		}
+		// 仅需回收当前边界组的一部分即可满足容量预算：从组内尾部倒序裁剪，把拆组控制在最多 1 组
+		for idx := len(g.items) - 1; idx >= 0 && selectedBytes < needToTrim; idx-- {
+			it := g.items[idx]
+			candidateTrimIDs[it.ID] = struct{}{}
+			if it.ExpectedBytes > 0 {
+				selectedBytes += it.ExpectedBytes
+			}
+		}
+	}
+	if len(candidateTrimIDs) == 0 {
+		return nil
+	}
+
+	// 在锁内二次确认最新 inFlight（防止查询窗口内刚被取走的队头条目被误收回），并临时暂停分页续拉
 	w.mu.Lock()
 	if w.state != model.DiskStateOnline {
 		w.mu.Unlock()
 		return nil
 	}
-	for id := range w.inFlight {
-		if id > lastKeptID {
-			lastKeptID = id
+	liveInFlightByGroup := make(map[string]int64, len(w.inFlight))
+	for id, it := range w.inFlight {
+		delete(candidateTrimIDs, id)
+		if it.TaskGroup != "" {
+			liveInFlightByGroup[it.TaskGroup]++
 		}
 	}
 
-	trimmed := make([]model.DownloadRunItemView, 0)
+	trimmed := make([]model.DownloadRunItemView, 0, len(candidateTrimIDs))
+	trimmedIDs := make([]int64, 0, len(candidateTrimIDs))
+	trimmedGroups := make(map[string]struct{})
+	keptGroupCount := make(map[string]int64)
 	var trimmedBytes int64
 	keptInDBCount := int64(0)
 	for _, it := range dbItems {
-		if it.ID > lastKeptID {
+		if _, cut := candidateTrimIDs[it.ID]; cut {
 			it.AssignedDiskUUID = ""
 			trimmed = append(trimmed, it)
+			trimmedIDs = append(trimmedIDs, it.ID)
+			if it.TaskGroup != "" {
+				trimmedGroups[it.TaskGroup] = struct{}{}
+			}
 			if it.ExpectedBytes > 0 {
 				trimmedBytes += it.ExpectedBytes
 			}
 		} else {
+			if it.TaskGroup != "" {
+				keptGroupCount[it.TaskGroup]++
+			}
 			if _, inQ := w.queuedIDs[it.ID]; !inQ {
 				if _, inF := w.inFlight[it.ID]; !inF && it.ID > w.dbCursorID {
 					keptInDBCount++
@@ -891,21 +987,30 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 
 	keptQueue := w.queue[:0]
 	for _, qit := range w.queue {
-		if qit.ID > lastKeptID {
+		if _, cut := candidateTrimIDs[qit.ID]; cut {
 			delete(w.queuedIDs, qit.ID)
 			continue
 		}
 		keptQueue = append(keptQueue, qit)
 	}
 	w.queue = keptQueue
-	// 临时置为已耗尽，防止 SQLite UPDATE 完成前 refillQueueFromDB 把尾部修剪项重新拉回内存队列
+
+	// 若某未开跑组已被整组清空（无已完成、无在途、无保留待下），同步移除本盘亲和标记，避免重分配时误判原盘仍有该组
+	for tg := range trimmedGroups {
+		if completedByGroup[tg] == 0 && liveInFlightByGroup[tg] == 0 && keptGroupCount[tg] == 0 {
+			delete(w.taskGroupSet, tg)
+		}
+	}
+
+	// 临时置为已耗尽，防止 SQLite UPDATE 完成前 refillQueueFromDB 把刚决定收回的项重新拉回内存队列
 	w.dbExhausted = true
 	w.dbRemainingCount = 0
 	w.mu.Unlock()
 
-	if _, uErr := w.run.mgr.store.UnassignDiskPendingItemsAfter(context.Background(), w.run.runID, w.diskUUID, lastKeptID); uErr != nil {
-		// SQLite 更新失败时保守恢复分页状态，由后续自然拉取兜底
+	if _, uErr := w.run.mgr.store.UnassignRunItemsByIDs(context.Background(), w.run.runID, w.diskUUID, trimmedIDs); uErr != nil {
+		// SQLite 更新失败时保守重置游标由后续自然补拉兜底，不丢失任务
 		w.mu.Lock()
+		w.dbCursorID = 0
 		w.dbRemainingCount = keptInDBCount + int64(len(trimmed))
 		w.dbExhausted = w.dbRemainingCount == 0
 		w.mu.Unlock()

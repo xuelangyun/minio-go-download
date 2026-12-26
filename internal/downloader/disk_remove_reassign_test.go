@@ -1493,3 +1493,311 @@ func TestShutdownWithOptionsDrainStopsDispatchAndRespectsAbort(t *testing.T) {
 		t.Fatalf("安全退出收尾后未完结批次应持久化为 PAUSED，实际=%s", detail.Run.Status)
 	}
 }
+
+func TestReassignGroupsByTaskGroupWithoutZigzagAcrossNewDisks(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dir1 := filepath.Join(tmpDir, "new_disk_1")
+	dir2 := filepath.Join(tmpDir, "new_disk_2")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const miB int64 = 1024 * 1024
+	const itemSize = 100 * miB
+	spCheck, err := disk.GetDiskSpace(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spCheck.FreeBytes < 500*miB {
+		t.Skip("测试临时盘可用空间不足 500 MiB")
+	}
+
+	d1, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dir1, Label: "新盘1", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dir2, Label: "新盘2", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	// 故意将 g_alpha 与 g_beta 条目交错排列（每组 3 条各 100 MiB，共 300 MiB/组）
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_reassign_affinity", Name: "多新盘同任务聚拢测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "a1", Bucket: "b", MinioPrefix: "p/a1/", TaskGroup: "g_alpha", FolderName: "a1", LocalRelPath: "g_alpha/a1", ExpectedSize: itemSize},
+		{EpisodeID: "b1", Bucket: "b", MinioPrefix: "p/b1/", TaskGroup: "g_beta", FolderName: "b1", LocalRelPath: "g_beta/b1", ExpectedSize: itemSize},
+		{EpisodeID: "a2", Bucket: "b", MinioPrefix: "p/a2/", TaskGroup: "g_alpha", FolderName: "a2", LocalRelPath: "g_alpha/a2", ExpectedSize: itemSize},
+		{EpisodeID: "b2", Bucket: "b", MinioPrefix: "p/b2/", TaskGroup: "g_beta", FolderName: "b2", LocalRelPath: "g_beta/b2", ExpectedSize: itemSize},
+		{EpisodeID: "a3", Bucket: "b", MinioPrefix: "p/a3/", TaskGroup: "g_alpha", FolderName: "a3", LocalRelPath: "g_alpha/a3", ExpectedSize: itemSize},
+		{EpisodeID: "b3", Bucket: "b", MinioPrefix: "p/b3/", TaskGroup: "g_beta", FolderName: "b3", LocalRelPath: "g_beta/b3", ExpectedSize: itemSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_reassign_affinity"
+	rd1 := model.DownloadRunDisk{RunID: runID, DiskUUID: d1.DiskUUID, Label: d1.Label, MountPoint: dir1, DataRoot: d1.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline}
+	rd2 := model.DownloadRunDisk{RunID: runID, DiskUUID: d2.DiskUUID, Label: d2.Label, MountPoint: dir2, DataRoot: d2.DataRoot, PriorityOrder: 1, RuntimeState: model.DiskStateOnline}
+	runItems := make([]model.DownloadRunItemView, 0, len(manItems.Items))
+	for _, mi := range manItems.Items {
+		runItems = append(runItems, model.DownloadRunItemView{
+			RunID: runID, ManifestItemID: mi.ID, AssignedDiskUUID: "", LocalRelPath: mi.LocalRelPath,
+			Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: mi.TaskGroup,
+		})
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "同任务聚拢测试",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 6, ExpectedBytes: 6 * itemSize, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{rd1, rd2}, runItems); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 两块新盘均精确控制为 350 MiB 可用，各可完整容纳 1 组 300 MiB
+	spNow, err := disk.GetDiskSpace(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve350 := spNow.FreeBytes - 350*miB
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr: dlMgr, runID: runID, runName: "同任务聚拢测试", totalItems: 6, expectedBytes: 6 * itemSize,
+		status: model.RunStatusPausedWaitDisk, workers: make(map[string]*DiskWorker),
+		workerOrder: []string{d1.DiskUUID, d2.DiskUUID}, runCtx: runCtx, cancelFunc: cancel,
+	}
+	ar.workers[d1.DiskUUID] = NewDiskWorker(ar, rd1, reserve350, 2, nil)
+	ar.workers[d2.DiskUUID] = NewDiskWorker(ar, rd2, reserve350, 2, nil)
+	ar.workerCount.Store(2)
+
+	res := ar.reassignItemsFromDisk(ctx, "", page.Items, "多新盘同任务重分配")
+	if res.ReassignedCount != 6 || res.UnassignedCount != 0 {
+		t.Fatalf("期望 6 条全部分配，实际=%+v", res)
+	}
+
+	afterPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groupDisks := map[string]map[string]int{"g_alpha": {}, "g_beta": {}}
+	for _, it := range afterPage.Items {
+		groupDisks[it.TaskGroup][it.AssignedDiskUUID]++
+	}
+	if len(groupDisks["g_alpha"]) != 1 || len(groupDisks["g_beta"]) != 1 {
+		t.Fatalf("同一 task_group 必须整组落在同一块新盘，不应锯齿打散，实际=%+v", groupDisks)
+	}
+	var alphaDisk, betaDisk string
+	for du := range groupDisks["g_alpha"] {
+		alphaDisk = du
+	}
+	for du := range groupDisks["g_beta"] {
+		betaDisk = du
+	}
+	if alphaDisk == betaDisk {
+		t.Fatalf("两组各 300 MiB 应分别落在两块 350 MiB 新盘，实际同盘=%s", alphaDisk)
+	}
+}
+
+func TestTrimExcessPendingItemsPrefersUntouchedTaskGroupOverInProgress(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirOver := filepath.Join(tmpDir, "disk_trim_group")
+	if err := os.MkdirAll(dirOver, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const miB int64 = 1024 * 1024
+	const itemSize = 100 * miB
+
+	dOver, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirOver, Label: "超配盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	// 故意让未开跑的 g_untouched 主键 ID 小于已开跑 g_started 的剩余待下项，验证按同任务优先级而非简单尾部 ID 裁剪
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_trim_group", Name: "超卖同任务优先收回测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "u1", Bucket: "b", MinioPrefix: "p/u1/", TaskGroup: "g_untouched", FolderName: "u1", LocalRelPath: "g_untouched/u1", ExpectedSize: itemSize},
+		{EpisodeID: "u2", Bucket: "b", MinioPrefix: "p/u2/", TaskGroup: "g_untouched", FolderName: "u2", LocalRelPath: "g_untouched/u2", ExpectedSize: itemSize},
+		{EpisodeID: "s_done1", Bucket: "b", MinioPrefix: "p/s1/", TaskGroup: "g_started", FolderName: "s_done1", LocalRelPath: "g_started/s_done1", ExpectedSize: itemSize},
+		{EpisodeID: "s_done2", Bucket: "b", MinioPrefix: "p/s2/", TaskGroup: "g_started", FolderName: "s_done2", LocalRelPath: "g_started/s_done2", ExpectedSize: itemSize},
+		{EpisodeID: "s_pend1", Bucket: "b", MinioPrefix: "p/s3/", TaskGroup: "g_started", FolderName: "s_pend1", LocalRelPath: "g_started/s_pend1", ExpectedSize: itemSize},
+		{EpisodeID: "s_pend2", Bucket: "b", MinioPrefix: "p/s4/", TaskGroup: "g_started", FolderName: "s_pend2", LocalRelPath: "g_started/s_pend2", ExpectedSize: itemSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_trim_group"
+	runDisk := model.DownloadRunDisk{
+		RunID: runID, DiskUUID: dOver.DiskUUID, Label: dOver.Label, MountPoint: dirOver, DataRoot: dOver.DataRoot,
+		PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 6, CompletedItems: 2,
+		AssignedBytes: 6 * itemSize, WrittenBytes: 2 * itemSize,
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "同任务收回批次",
+		Status: model.RunStatusRunning, TotalItems: 6, CompletedItems: 2, ExpectedBytes: 6 * itemSize, DownloadedBytes: 2 * itemSize,
+		CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{runDisk}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_untouched/u1", Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g_untouched"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_untouched/u2", Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g_untouched"},
+		{RunID: runID, ManifestItemID: manItems.Items[2].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_started/s_done1", Status: model.ItemStatusCompleted, ExpectedBytes: itemSize, ActualBytes: itemSize, TaskGroup: "g_started"},
+		{RunID: runID, ManifestItemID: manItems.Items[3].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_started/s_done2", Status: model.ItemStatusCompleted, ExpectedBytes: itemSize, ActualBytes: itemSize, TaskGroup: "g_started"},
+		{RunID: runID, ManifestItemID: manItems.Items[4].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_started/s_pend1", Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g_started"},
+		{RunID: runID, ManifestItemID: manItems.Items[5].ID, AssignedDiskUUID: dOver.DiskUUID, LocalRelPath: "g_started/s_pend2", Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g_started"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pendingPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Status: model.ItemStatusPending, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr: dlMgr, runID: runID, runName: "同任务收回批次", totalItems: 6, expectedBytes: 6 * itemSize,
+		status: model.RunStatusRunning, workers: make(map[string]*DiskWorker), workerOrder: []string{dOver.DiskUUID},
+		runCtx: runCtx, cancelFunc: cancel,
+	}
+	wOver := NewDiskWorker(ar, runDisk, 0, 2, pendingPage.Items)
+	wOver.AddTaskGroups("g_untouched", "g_started")
+
+	// 总待下 400 MiB，预算仅 250 MiB（需收回 >= 150 MiB）-> 应整组收回未开跑的 g_untouched(200 MiB)，完整保留 g_started
+	trimmed := wOver.TrimExcessPendingItems(ctx, 250*miB)
+	if len(trimmed) != 2 {
+		t.Fatalf("期望整组收回 2 条未开跑项，实际=%d", len(trimmed))
+	}
+	for _, it := range trimmed {
+		if it.TaskGroup != "g_untouched" {
+			t.Fatalf("应优先整组收回未开跑的 g_untouched，而不是已开跑的 %s", it.TaskGroup)
+		}
+	}
+	if wOver.HasTaskGroup("g_untouched") {
+		t.Fatalf("整组清空的未开跑任务组 g_untouched 应从本盘亲和集合中移除")
+	}
+	if !wOver.HasTaskGroup("g_started") {
+		t.Fatalf("已开跑任务组 g_started 应保留在本盘亲和集合中")
+	}
+}
+
+func TestResumeRunPreheatsTaskGroupAffinityFromSQLite(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirAff := filepath.Join(tmpDir, "disk_aff")
+	dirBig := filepath.Join(tmpDir, "disk_bigger")
+	for _, d := range []string{dirAff, dirBig} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const miB int64 = 1024 * 1024
+	const itemSize = 100 * miB
+	spCheck, err := disk.GetDiskSpace(dirAff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spCheck.FreeBytes < 600*miB {
+		t.Skip("测试临时盘可用空间不足 600 MiB")
+	}
+
+	dAff, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirAff, Label: "原亲和盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dBig, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirBig, Label: "更大空间盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_preheat_aff", Name: "重启预热亲和测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "h_done", Bucket: "b", MinioPrefix: "p/h1/", TaskGroup: "g_hot", FolderName: "h_done", LocalRelPath: "g_hot/h_done", ExpectedSize: itemSize},
+		{EpisodeID: "h_unassigned", Bucket: "b", MinioPrefix: "p/h2/", TaskGroup: "g_hot", FolderName: "h_unassigned", LocalRelPath: "g_hot/h_unassigned", ExpectedSize: itemSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_preheat_aff"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "重启预热亲和批次",
+		Status: model.RunStatusPaused, TotalItems: 2, CompletedItems: 1, ExpectedBytes: 2 * itemSize, DownloadedBytes: itemSize,
+		CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dAff.DiskUUID, Label: dAff.Label, MountPoint: dirAff, DataRoot: dAff.DataRoot, PriorityOrder: 1, RuntimeState: model.DiskStateOnline, AssignedItems: 1, CompletedItems: 1, AssignedBytes: itemSize, WrittenBytes: itemSize},
+		{RunID: runID, DiskUUID: dBig.DiskUUID, Label: dBig.Label, MountPoint: dirBig, DataRoot: dBig.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 0, CompletedItems: 0, AssignedBytes: 0, WrittenBytes: 0},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dAff.DiskUUID, LocalRelPath: "g_hot/h_done", Status: model.ItemStatusCompleted, ExpectedBytes: itemSize, ActualBytes: itemSize, TaskGroup: "g_hot"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: "", LocalRelPath: "g_hot/h_unassigned", Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: "g_hot"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 让无亲和的 dBig 优先级更高且剩余空间更大（500 MiB > 300 MiB），验证预热亲和后 h_unassigned 仍优先归拢到 dAff
+	spNow, err := disk.GetDiskSpace(dirAff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.UpdateDisk(ctx, dAff.DiskUUID, model.UpdateDiskRequest{
+		Label: dAff.Label, DataSubdir: "minio_data", ReserveBytes: spNow.FreeBytes - 300*miB, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.UpdateDisk(ctx, dBig.DiskUUID, model.UpdateDiskRequest{
+		Label: dBig.Label, DataSubdir: "minio_data", ReserveBytes: spNow.FreeBytes - 500*miB, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 模拟重启恢复并触发待分配项重分配（空选盘切片表示按现有在线盘重分配）
+	if err := dlMgr.ResumeRunWithOptions(ctx, runID, model.ResumeRunRequest{DiskUUIDs: []string{}}); err != nil {
+		t.Fatalf("ResumeRunWithOptions 失败: %v", err)
+	}
+	defer func() {
+		_ = dlMgr.PauseRun(context.Background(), runID)
+	}()
+
+	page, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range page.Items {
+		if it.EpisodeID == "h_unassigned" && it.AssignedDiskUUID != dAff.DiskUUID {
+			t.Fatalf("重启预热亲和后，h_unassigned 应归拢到已有 g_hot 历史的盘 dAff(%s)，实际=%s", dAff.DiskUUID, it.AssignedDiskUUID)
+		}
+	}
+}
