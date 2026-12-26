@@ -1941,11 +1941,14 @@ func TestReassignOverflowStickyFillsSingleAffinityDiskBeforeSpilling(t *testing.
 		t.Fatal(err)
 	}
 
+	// 单盘设为 340 MiB 可用（预留 40 MiB 抖动余量防止 Linux CI 同分区后台写盘导致瞬时跌破 300 MiB）：
+	// 仍小于 g_big(400 MiB) 必走二级溢出；若无黏性填满 2+2 锯齿平分后两盘各剩 140 MiB < 200 MiB 仍会拆散 g_small；
+	// 启用黏性填满 3+1 后 d2 剩 240 MiB >= 200 MiB 可完整容纳 g_small。
 	spNow, err := disk.GetDiskSpace(dir1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reserve300 := spNow.FreeBytes - 300*miB
+	reserve340 := spNow.FreeBytes - 340*miB
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1954,8 +1957,8 @@ func TestReassignOverflowStickyFillsSingleAffinityDiskBeforeSpilling(t *testing.
 		status: model.RunStatusPausedWaitDisk, workers: make(map[string]*DiskWorker),
 		workerOrder: []string{d1.DiskUUID, d2.DiskUUID}, runCtx: runCtx, cancelFunc: cancel,
 	}
-	w1 := NewDiskWorker(ar, rd1, reserve300, 2, nil)
-	w2 := NewDiskWorker(ar, rd2, reserve300, 2, nil)
+	w1 := NewDiskWorker(ar, rd1, reserve340, 2, nil)
+	w2 := NewDiskWorker(ar, rd2, reserve340, 2, nil)
 	// 两块盘均预先拥有 g_big 亲和且同为 300 MiB 空余：
 	// 若无黏性填满，g_big 会被 2+2 锯齿平分，导致后续 g_small(200 MiB) 被迫拆散；
 	// 启用黏性填满后，g_big 应 3+1 填满 d1，d2 留出 200 MiB 完整容纳 g_small！
