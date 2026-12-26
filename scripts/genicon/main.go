@@ -16,16 +16,16 @@ import (
 // 保证浏览器 SVG favicon、ICO、Apple Touch Icon 与 Windows 二进制 .exe 图标视觉完全统一。
 const svgTemplate = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="MinIO 数据下载">
   <defs>
-    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse"><stop stop-color="#142b45"/><stop offset="1" stop-color="#071827"/></linearGradient>
-    <linearGradient id="mint" x1="128" y1="38" x2="128" y2="145" gradientUnits="userSpaceOnUse"><stop stop-color="#a7f3d0"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+    <linearGradient id="bg" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse"><stop stop-color="#263449"/><stop offset="1" stop-color="#101827"/></linearGradient>
+    <linearGradient id="amber" x1="128" y1="38" x2="128" y2="145" gradientUnits="userSpaceOnUse"><stop stop-color="#ffd08a"/><stop offset="1" stop-color="#f97316"/></linearGradient>
     <linearGradient id="drive" x1="48" y1="154" x2="208" y2="213" gradientUnits="userSpaceOnUse"><stop stop-color="#f8fafc"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
   </defs>
   <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#bg)"/>
-  <path d="M128 38v76m-36-30 36 36 36-36" fill="none" stroke="url(#mint)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M128 38v76m-36-30 36 36 36-36" fill="none" stroke="url(#amber)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
   <rect x="48" y="151" width="160" height="55" rx="16" fill="url(#drive)"/>
   <path d="M69 169h67" stroke="#29445a" stroke-width="9" stroke-linecap="round"/>
-  <circle cx="171" cy="179" r="7" fill="#0d9488"/><circle cx="190" cy="179" r="7" fill="#22c55e"/>
-  <path d="M64 218h128" stroke="#2dd4bf" stroke-width="10" stroke-linecap="round" opacity=".9"/>
+  <circle cx="171" cy="179" r="7" fill="#f97316"/><circle cx="190" cy="179" r="7" fill="#64748b"/>
+  <path d="M64 218h128" stroke="#f97316" stroke-width="10" stroke-linecap="round" opacity=".9"/>
 </svg>
 `
 
@@ -138,21 +138,21 @@ func sampleIcon(x, y float64) rgbaF {
 	dBg := sdRoundedBox(x, y, 128, 128, 116, 116, 58)
 	if dBg > 0 { return rgbaF{} }
 	tBg := clamp01(((x - 12) + (y - 12)) / 464.0)
-	c := lerpColor(hexColor(0x142b45, 1), hexColor(0x071827, 1), tBg)
+	c := lerpColor(hexColor(0x263449, 1), hexColor(0x101827, 1), tBg)
 	dShaft := sdRoundedBox(x, y, 128, 76, 8.5, 38, 8.5)
 	dHead := sdTriangle(x, y, 92, 84, 164, 84, 128, 120) - 8.5
 	if math.Min(dShaft, dHead) <= 0 {
 		t := clamp01((y - 38.0) / 107.0)
-		c = over(c, lerpColor(hexColor(0xa7f3d0, 1), hexColor(0x2dd4bf, 1), t))
+		c = over(c, lerpColor(hexColor(0xffd08a, 1), hexColor(0xf97316, 1), t))
 	}
 	if sdRoundedBox(x, y, 128, 178.5, 80, 27.5, 16) <= 0 {
 		t := clamp01((x - 48.0) / 160.0)
 		c = over(c, lerpColor(hexColor(0xf8fafc, 1), hexColor(0xcbd5e1, 1), t))
 		if sdRoundedBox(x, y, 102.5, 169, 33.5, 4.5, 4.5) <= 0 { c = over(c, hexColor(0x29445a, 1)) }
-		if sdCircle(x, y, 171, 179, 7) <= 0 { c = over(c, hexColor(0x0d9488, 1)) }
-		if sdCircle(x, y, 190, 179, 7) <= 0 { c = over(c, hexColor(0x22c55e, 1)) }
+		if sdCircle(x, y, 171, 179, 7) <= 0 { c = over(c, hexColor(0xf97316, 1)) }
+		if sdCircle(x, y, 190, 179, 7) <= 0 { c = over(c, hexColor(0x64748b, 1)) }
 	}
-	if sdRoundedBox(x, y, 128, 218, 64, 5, 5) <= 0 { c = over(c, hexColor(0x2dd4bf, 0.95)) }
+	if sdRoundedBox(x, y, 128, 218, 64, 5, 5) <= 0 { c = over(c, hexColor(0xf97316, 0.95)) }
 	return c
 }
 
@@ -511,6 +511,11 @@ func main() {
 
 	icoData := buildICO(entries)
 	mustWriteFile(filepath.Join("web", "public", "favicon.ico"), icoData)
+
+	// 3. 生成 Linux / 通用高清 PNG 图标（透明背景，256x256）
+	linuxPNG, err := encodePNG(renderIcon(256))
+	if err != nil { panic(err) }
+	mustWriteFile(filepath.Join("web", "public", "icon-256.png"), linuxPNG)
 
 	// 3. 生成 Apple Touch / 书签高清 PNG (180x180)
 	touchPNG, err := encodePNG(renderIcon(180))
