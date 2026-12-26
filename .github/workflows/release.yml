@@ -40,6 +40,9 @@ jobs:
           cache: true
           cache-dependency-path: "go.sum"
 
+      - name: Generate unified application icons
+        run: go run ./scripts/genicon
+
       - name: Show toolchain versions
         run: |
           go version
