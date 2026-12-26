@@ -63,6 +63,13 @@ func (s *Server) handleGetDownloadRunDetail(c *gin.Context) {
 		writeErr(c, http.StatusNotFound, err.Error())
 		return
 	}
+	if tgByDisk, tgErr := s.store.GetRunDiskTaskGroupStats(ctx, runID); tgErr == nil && len(tgByDisk) > 0 {
+		for i := range detail.Disks {
+			if groups := tgByDisk[detail.Disks[i].DiskUUID]; len(groups) > 0 {
+				detail.Disks[i].TaskGroups = groups
+			}
+		}
+	}
 	isActive := s.dlMgr != nil && s.dlMgr.IsRunActive(runID)
 	if !isActive && s.diskMgr != nil {
 		for i := range detail.Disks {

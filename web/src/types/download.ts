@@ -118,6 +118,16 @@ export interface DownloadRunSummary {
   finished_at: string;
 }
 
+/** 单盘在当前批次中承接的单个 task_group 分布统计 */
+export interface DiskTaskGroupStat {
+  /** 任务分组名 */
+  task_group: string;
+  /** 该盘承接的该组条目数 */
+  item_count: number;
+  /** 该盘承接的该组预估总字节 */
+  expected_bytes: number;
+}
+
 /** 批次绑定磁盘快照 */
 export interface DownloadRunDisk {
   /** 记录 ID */
@@ -148,6 +158,8 @@ export interface DownloadRunDisk {
   disk_online?: boolean;
   /** 实时核验不在位原因（如已换盘/未挂载） */
   disk_offline_reason?: string;
+  /** 本盘承接的 task_group 分布（按预估字节降序，仅详情接口按需填充） */
+  task_groups?: DiskTaskGroupStat[];
 }
 
 /** 单批次详情与绑定磁盘 */

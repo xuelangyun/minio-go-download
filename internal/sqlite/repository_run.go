@@ -668,6 +668,34 @@ func (s *Store) UnassignDiskPendingItems(ctx context.Context, runID, diskUUID st
 	return aff, nil
 }
 
+// GetRunDiskTaskGroupStats 一次性聚合批次中各绑定磁盘承接的 task_group 分布（条数与预估总字节，按体量降序）。
+// 仅由批次详情 HTTP 接口按需调用，不进入 500ms SSE 热路径。
+func (s *Store) GetRunDiskTaskGroupStats(ctx context.Context, runID string) (map[string][]model.DiskTaskGroupStat, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT i.assigned_disk_uuid, mi.task_group, COUNT(1), COALESCE(SUM(i.expected_bytes), 0)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.assigned_disk_uuid <> '' AND mi.task_group <> ''
+		GROUP BY i.assigned_disk_uuid, mi.task_group
+		ORDER BY i.assigned_disk_uuid ASC, SUM(i.expected_bytes) DESC, COUNT(1) DESC, mi.task_group ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	res := make(map[string][]model.DiskTaskGroupStat)
+	for rows.Next() {
+		var du string
+		var st model.DiskTaskGroupStat
+		if err := rows.Scan(&du, &st.TaskGroup, &st.ItemCount, &st.ExpectedBytes); err != nil {
+			return nil, err
+		}
+		res[du] = append(res[du], st)
+	}
+	return res, rows.Err()
+}
+
 // GetRunTaskGroupsByDisk 返回批次中各绑定磁盘已承接的全部不重复 task_group（用于暂停/重启恢复时预热亲和集合）。
 func (s *Store) GetRunTaskGroupsByDisk(ctx context.Context, runID string) (map[string][]string, error) {
 	rows, err := s.readDB.QueryContext(ctx, `

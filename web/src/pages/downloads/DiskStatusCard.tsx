@@ -13,6 +13,7 @@ import { DurationText, formatFinishClockTime } from '../../components/DurationTe
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
 import { isTerminalRunStatus, resolveDiskBadgeDisplay } from './diskDisplayState';
+import { DiskTaskGroupsCell } from './DiskTaskGroupsCell';
 
 /** 单盘状态卡片属性 */
 export interface DiskStatusCardProps {
@@ -467,6 +468,8 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
               </Tooltip>
             </div>
           </div>
+
+          <DiskTaskGroupsCell mode="card" diskLabel={label} groups={fallbackDisk.task_groups} />
 
           {/* 区域 4：底部固定对齐操作栏 */}
           <div className="disk-card-footer">

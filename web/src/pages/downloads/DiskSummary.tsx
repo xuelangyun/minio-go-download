@@ -650,6 +650,15 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
   }
 
   const { all, settled, executing, doneCount, reconcile } = summary;
+  const totalUniqueTaskGroups = React.useMemo(() => {
+    const s = new Set<string>();
+    for (const d of disks) {
+      for (const g of d.task_groups ?? []) {
+        if (g.task_group) s.add(g.task_group);
+      }
+    }
+    return s.size;
+  }, [disks]);
 
   const renderSpaceCell = (title: string, b: DiskSummaryBucket) => {
     if (b.spaceDiskCount === 0) {
@@ -739,7 +748,10 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
             <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>
           </Table.Summary.Cell>
           <Table.Summary.Cell index={6}>{renderSpaceCell('已完结盘在线空间合计', settled)}</Table.Summary.Cell>
-          <Table.Summary.Cell index={7} />
+          <Table.Summary.Cell index={7}>
+            <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>
+          </Table.Summary.Cell>
+          <Table.Summary.Cell index={8} />
         </Table.Summary.Row>
       ) : null}
 
@@ -805,7 +817,10 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
           )}
         </Table.Summary.Cell>
         <Table.Summary.Cell index={6}>{renderSpaceCell('正在下载盘空间合计', executing)}</Table.Summary.Cell>
-        <Table.Summary.Cell index={7} />
+        <Table.Summary.Cell index={7}>
+          <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>
+        </Table.Summary.Cell>
+        <Table.Summary.Cell index={8} />
       </Table.Summary.Row>
 
       <Table.Summary.Row className="disk-table-summary-row disk-table-summary-row-active">
@@ -869,6 +884,11 @@ export const DiskSummaryTableRows: React.FC<DiskSummaryProps> = React.memo(({
         </Table.Summary.Cell>
         <Table.Summary.Cell index={6}>{renderSpaceCell('全部在线盘空间合计', all)}</Table.Summary.Cell>
         <Table.Summary.Cell index={7}>
+          <span className="tabular-nums" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+            {totalUniqueTaskGroups > 0 ? `共 ${totalUniqueTaskGroups} 组` : '--'}
+          </span>
+        </Table.Summary.Cell>
+        <Table.Summary.Cell index={8}>
           <ReconcileBadge reconcile={reconcile} />
         </Table.Summary.Cell>
       </Table.Summary.Row>

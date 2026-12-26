@@ -388,6 +388,23 @@ body,
   white-space: nowrap;
 }
 
+/* 磁盘卡片单行任务组条（固定高度防止多组撑乱同行等高布局） */
+.disk-card-taskgroups {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+  min-width: 0;
+}
+
+.disk-card-taskgroups-label {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 /* 磁盘卡片底部固定操作栏 */
 .disk-card-footer {
   margin-top: auto;

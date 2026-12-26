@@ -15,6 +15,7 @@ import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
 import { resolveDiskBadgeDisplay } from './diskDisplayState';
 import { DiskSummaryTableRows } from './DiskSummary';
+import { DiskTaskGroupsCell } from './DiskTaskGroupsCell';
 
 /** 多盘紧凑表格视图属性 */
 export interface DiskStatusTableProps {
@@ -489,6 +490,14 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
         render: (_, rd) => <DiskSpaceCell runId={runId} disk={rd} />,
       },
       {
+        title: '包含任务',
+        key: 'task_groups',
+        width: 196,
+        render: (_, rd) => (
+          <DiskTaskGroupsCell mode="table" diskLabel={rd.label} groups={rd.task_groups} />
+        ),
+      },
+      {
         title: '操作',
         key: 'actions',
         width: 175,
@@ -543,7 +552,7 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
       columns={columns}
       dataSource={disks}
       pagination={false}
-      scroll={{ x: 1360 }}
+      scroll={{ x: 1556 }}
       summary={disks.length > 0 ? renderSummary : undefined}
     />
   );
