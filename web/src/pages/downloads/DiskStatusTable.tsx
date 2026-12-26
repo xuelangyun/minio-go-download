@@ -14,6 +14,7 @@ import { DurationText, formatFinishClockTime } from '../../components/DurationTe
 import { StatusTag } from '../../components/StatusTag';
 import { analyzeDiskIO } from '../../components/diskIOStatus';
 import { resolveDiskBadgeDisplay } from './diskDisplayState';
+import { DiskSummaryTableRows } from './DiskSummary';
 
 /** 多盘紧凑表格视图属性 */
 export interface DiskStatusTableProps {
@@ -466,6 +467,15 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
     ],
   );
 
+  const renderSummary = React.useCallback(
+    () => (
+      <Table.Summary fixed>
+        <DiskSummaryTableRows runId={runId} runStatus={runStatus} disks={disks} />
+      </Table.Summary>
+    ),
+    [runId, runStatus, disks],
+  );
+
   return (
     <Table
       size="small"
@@ -474,6 +484,7 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
       dataSource={disks}
       pagination={false}
       scroll={{ x: 1180 }}
+      summary={disks.length > 0 ? renderSummary : undefined}
     />
   );
 });

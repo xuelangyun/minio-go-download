@@ -210,6 +210,64 @@ body,
   box-sizing: border-box;
 }
 
+/* 目标磁盘监控双行合计条（卡片视图：含已完成 / 正在执行） */
+.disk-summary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-subtle);
+}
+
+.disk-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.disk-summary-row-active {
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.disk-summary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 146px;
+}
+
+.disk-summary-count {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.disk-summary-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.disk-summary-key {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.disk-table-summary-row > td {
+  background: var(--surface-muted) !important;
+  border-top: 1px solid var(--border-strong);
+}
+
+.disk-table-summary-row-active > td {
+  border-top: 1px dashed var(--border-subtle);
+}
+
 /* 磁盘状态卡片自适应等高网格（大屏 4 列、笔记本 3 列，确保单卡 >= 330px 不挤压标题） */
 .disk-card-grid {
   display: grid;

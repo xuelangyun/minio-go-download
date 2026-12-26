@@ -47,6 +47,7 @@ import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { DisconnectAlertBanner } from './DisconnectAlertBanner';
 import { DiskStatusCard } from './DiskStatusCard';
 import { DiskStatusTable } from './DiskStatusTable';
+import { DiskSummaryBar } from './DiskSummary';
 import { ReassignDisksModal } from './ReassignDisksModal';
 import { RemoveDiskModal } from './RemoveDiskModal';
 import { RunItemsTable } from './RunItemsTable';
@@ -612,21 +613,28 @@ export const DownloadsPage: React.FC = () => {
               />
             </Card>
           ) : (
-            <div className="disk-card-grid">
-              {detail.disks.map((d) => (
-                <DiskStatusCard
-                  key={d.disk_uuid}
-                  runId={detail.run.run_id}
-                  runStatus={curStatus}
-                  fallbackDisk={d}
-                  onForceFailover={handleForceFailover}
-                  onRetryOnline={handleRetryOnline}
-                  onPauseDisk={handlePauseDisk}
-                  onResumeDisk={handleResumeDisk}
-                  onRemoveDisk={handleOpenRemoveDisk}
-                />
-              ))}
-            </div>
+            <>
+              <DiskSummaryBar
+                runId={detail.run.run_id}
+                runStatus={curStatus}
+                disks={detail.disks}
+              />
+              <div className="disk-card-grid">
+                {detail.disks.map((d) => (
+                  <DiskStatusCard
+                    key={d.disk_uuid}
+                    runId={detail.run.run_id}
+                    runStatus={curStatus}
+                    fallbackDisk={d}
+                    onForceFailover={handleForceFailover}
+                    onRetryOnline={handleRetryOnline}
+                    onPauseDisk={handlePauseDisk}
+                    onResumeDisk={handleResumeDisk}
+                    onRemoveDisk={handleOpenRemoveDisk}
+                  />
+                ))}
+              </div>
+            </>
           )}
 
           <Card
