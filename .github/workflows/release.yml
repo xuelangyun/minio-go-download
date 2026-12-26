@@ -116,6 +116,7 @@ jobs:
           files: |
             dist/minio-downloader-windows-amd64.exe
             dist/minio-downloader-linux-amd64
+            web/public/icon-256.png
             dist/SHA256SUMS.txt
 
       - name: Prune old auto releases (keep latest 3)
