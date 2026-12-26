@@ -1801,3 +1801,186 @@ func TestResumeRunPreheatsTaskGroupAffinityFromSQLite(t *testing.T) {
 		}
 	}
 }
+
+func TestUnassignRunItemsByIDsOnlyReturnsActuallyPendingItems(t *testing.T) {
+	ctx, store, diskMgr, _ := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dirA := filepath.Join(tmpDir, "disk_race_guard")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "防竞态盘", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_unassign_guard", Name: "防并发完成误重分配测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "r_done", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g1", FolderName: "r_done", LocalRelPath: "g1/r_done", ExpectedSize: 1000},
+		{EpisodeID: "r_dl", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g1", FolderName: "r_dl", LocalRelPath: "g1/r_dl", ExpectedSize: 1000},
+		{EpisodeID: "r_pend", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g1", FolderName: "r_pend", LocalRelPath: "g1/r_pend", ExpectedSize: 1000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := "run_unassign_guard"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "防竞态测试",
+		Status: model.RunStatusRunning, TotalItems: 3, CompletedItems: 1, ExpectedBytes: 3000, DownloadedBytes: 1000,
+		CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dirA, DataRoot: dA.DataRoot, RuntimeState: model.DiskStateOnline, AssignedItems: 3, CompletedItems: 1, AssignedBytes: 3000, WrittenBytes: 1000},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/r_done", Status: model.ItemStatusCompleted, ExpectedBytes: 1000, ActualBytes: 1000, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/r_dl", Status: model.ItemStatusDownloading, ExpectedBytes: 1000, TaskGroup: "g1"},
+		{RunID: runID, ManifestItemID: manItems.Items[2].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "g1/r_pend", Status: model.ItemStatusPending, ExpectedBytes: 1000, TaskGroup: "g1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allIDs []int64
+	var pendID int64
+	for _, it := range page.Items {
+		allIDs = append(allIDs, it.ID)
+		if it.EpisodeID == "r_pend" {
+			pendID = it.ID
+		}
+	}
+
+	gotIDs, err := store.UnassignRunItemsByIDs(ctx, runID, dA.DiskUUID, allIDs)
+	if err != nil {
+		t.Fatalf("UnassignRunItemsByIDs 失败: %v", err)
+	}
+	if len(gotIDs) != 1 || gotIDs[0] != pendID {
+		t.Fatalf("期望仅返回真正处于 PENDING 的 1 条 ID(%d)，实际=%v", pendID, gotIDs)
+	}
+}
+
+func TestReassignOverflowStickyFillsSingleAffinityDiskBeforeSpilling(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmpDir := t.TempDir()
+	dir1 := filepath.Join(tmpDir, "aff_disk_1")
+	dir2 := filepath.Join(tmpDir, "aff_disk_2")
+	for _, d := range []string{dir1, dir2} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const miB int64 = 1024 * 1024
+	const itemSize = 100 * miB
+	spCheck, err := disk.GetDiskSpace(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spCheck.FreeBytes < 600*miB {
+		t.Skip("测试临时盘空间不足 600 MiB")
+	}
+
+	d1, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dir1, Label: "亲和盘1", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dir2, Label: "亲和盘2", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	// 大组 g_big 共 400 MiB（4 条），大于任一单盘 300 MiB 预算，触发二级溢出；另有一组 g_small(200 MiB) 可整组落盘
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_sticky_overflow", Name: "多亲和盘黏性溢出测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "big1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "g_big", FolderName: "big1", LocalRelPath: "g_big/big1", ExpectedSize: itemSize},
+		{EpisodeID: "big2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "g_big", FolderName: "big2", LocalRelPath: "g_big/big2", ExpectedSize: itemSize},
+		{EpisodeID: "big3", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "g_big", FolderName: "big3", LocalRelPath: "g_big/big3", ExpectedSize: itemSize},
+		{EpisodeID: "big4", Bucket: "b", MinioPrefix: "p/4/", TaskGroup: "g_big", FolderName: "big4", LocalRelPath: "g_big/big4", ExpectedSize: itemSize},
+		{EpisodeID: "sm1", Bucket: "b", MinioPrefix: "p/5/", TaskGroup: "g_small", FolderName: "sm1", LocalRelPath: "g_small/sm1", ExpectedSize: itemSize},
+		{EpisodeID: "sm2", Bucket: "b", MinioPrefix: "p/6/", TaskGroup: "g_small", FolderName: "sm2", LocalRelPath: "g_small/sm2", ExpectedSize: itemSize},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runID := "run_sticky_overflow"
+	rd1 := model.DownloadRunDisk{RunID: runID, DiskUUID: d1.DiskUUID, Label: d1.Label, MountPoint: dir1, DataRoot: d1.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline}
+	rd2 := model.DownloadRunDisk{RunID: runID, DiskUUID: d2.DiskUUID, Label: d2.Label, MountPoint: dir2, DataRoot: d2.DataRoot, PriorityOrder: 1, RuntimeState: model.DiskStateOnline}
+	runItems := make([]model.DownloadRunItemView, 0, len(manItems.Items))
+	for _, mi := range manItems.Items {
+		runItems = append(runItems, model.DownloadRunItemView{
+			RunID: runID, ManifestItemID: mi.ID, AssignedDiskUUID: "", LocalRelPath: mi.LocalRelPath,
+			Status: model.ItemStatusPending, ExpectedBytes: itemSize, TaskGroup: mi.TaskGroup,
+		})
+	}
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "黏性溢出批次",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 6, ExpectedBytes: 6 * itemSize, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{rd1, rd2}, runItems); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spNow, err := disk.GetDiskSpace(dir1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve300 := spNow.FreeBytes - 300*miB
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ar := &activeRun{
+		mgr: dlMgr, runID: runID, runName: "黏性溢出批次", totalItems: 6, expectedBytes: 6 * itemSize,
+		status: model.RunStatusPausedWaitDisk, workers: make(map[string]*DiskWorker),
+		workerOrder: []string{d1.DiskUUID, d2.DiskUUID}, runCtx: runCtx, cancelFunc: cancel,
+	}
+	w1 := NewDiskWorker(ar, rd1, reserve300, 2, nil)
+	w2 := NewDiskWorker(ar, rd2, reserve300, 2, nil)
+	// 两块盘均预先拥有 g_big 亲和且同为 300 MiB 空余：
+	// 若无黏性填满，g_big 会被 2+2 锯齿平分，导致后续 g_small(200 MiB) 被迫拆散；
+	// 启用黏性填满后，g_big 应 3+1 填满 d1，d2 留出 200 MiB 完整容纳 g_small！
+	w1.AddTaskGroups("g_big")
+	w2.AddTaskGroups("g_big")
+	ar.workers[d1.DiskUUID] = w1
+	ar.workers[d2.DiskUUID] = w2
+	ar.workerCount.Store(2)
+
+	res := ar.reassignItemsFromDisk(ctx, "", page.Items, "黏性溢出重分配")
+	if res.ReassignedCount != 6 || res.UnassignedCount != 0 {
+		t.Fatalf("期望 6 条全部分配，实际=%+v", res)
+	}
+
+	afterPage, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallDisks := make(map[string]int)
+	for _, it := range afterPage.Items {
+		if it.TaskGroup == "g_small" {
+			smallDisks[it.AssignedDiskUUID]++
+		}
+	}
+	if len(smallDisks) != 1 {
+		t.Fatalf("黏性填满后 d2 应留出 200 MiB 整组容纳 g_small，不应被拆散，实际=%+v", smallDisks)
+	}
+}

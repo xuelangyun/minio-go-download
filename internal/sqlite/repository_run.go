@@ -720,14 +720,15 @@ func (s *Store) GetDiskCompletedCountsByTaskGroup(ctx context.Context, runID, di
 }
 
 // UnassignRunItemsByIDs 在单事务内将指定磁盘上仍处于 PENDING 的目标明细 ID 批量置为未分配（assigned_disk_uuid = ''），
-// 严格过滤 status='PENDING' 且归属当前盘，绝不触碰已进入 DOWNLOADING 或 COMPLETED 的条目。
-func (s *Store) UnassignRunItemsByIDs(ctx context.Context, runID, diskUUID string, itemIDs []int64) (int64, error) {
+// 严格过滤 status='PENDING' 且归属当前盘，绝不触碰已进入 DOWNLOADING 或 COMPLETED 的条目；
+// 返回 SQLite 实际成功退回的明细 ID 列表，防止高并发窗口内刚完成的条目被误重分配覆盖。
+func (s *Store) UnassignRunItemsByIDs(ctx context.Context, runID, diskUUID string, itemIDs []int64) ([]int64, error) {
 	if len(itemIDs) == 0 {
-		return 0, nil
+		return nil, nil
 	}
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -737,24 +738,25 @@ func (s *Store) UnassignRunItemsByIDs(ctx context.Context, runID, diskUUID strin
 		WHERE id = ? AND run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ?
 	`)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer stmt.Close()
 
 	now := nowRFC3339()
-	var total int64
+	unassigned := make([]int64, 0, len(itemIDs))
 	for _, id := range itemIDs {
 		res, execErr := stmt.ExecContext(ctx, now, id, runID, diskUUID)
 		if execErr != nil {
-			return 0, execErr
+			return nil, execErr
 		}
-		aff, _ := res.RowsAffected()
-		total += aff
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			unassigned = append(unassigned, id)
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return total, nil
+	return unassigned, nil
 }
 
 // UnassignDiskPendingItemsAfter 将指定磁盘在 SQLite 中主键大于 afterID 的 PENDING 条目一次性置为未分配（assigned_disk_uuid = ''），

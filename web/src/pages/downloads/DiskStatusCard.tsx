@@ -96,10 +96,11 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   const showMountInHeader = shouldShowMountBadge(label, mountPoint);
   const badgeInfo = resolveDiskBadgeDisplay(runStatus, state, isRunActive, fallbackDisk, lastError);
 
-  const progressStatus =
-    state === 'OFFLINE' || (!isRunTerminal && badgeInfo.isInactiveAbsent)
+  const progressStatus = isDiskDone
+    ? 'success'
+    : state === 'OFFLINE' || (!isRunTerminal && badgeInfo.isInactiveAbsent)
       ? 'exception'
-      : state === 'ONLINE' && isRunActive && !isDiskDone
+      : state === 'ONLINE' && isRunActive
         ? 'active'
         : 'normal';
 
@@ -130,6 +131,9 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
       };
     }
     if (!isRunActive && badgeInfo.isInactiveAbsent) {
+      if (isDiskDone) {
+        return { text: '已完成（原盘已离线归档）', color: '#52c41a' };
+      }
       return {
         text: fallbackDisk.disk_offline_reason || '原盘离线/已换盘，请插回或移出',
         color: '#cf1322',
@@ -137,7 +141,10 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
     }
     if (state === 'PAUSED') return { text: '已暂停，队列保留', color: 'var(--text-secondary)' };
     if (state === 'WAITING_RECONNECT') return { text: '掉线等待原盘重连', color: '#d46b08' };
-    if (state === 'OFFLINE') return { text: lastError || '已离线，可探测或移出', color: '#cf1322' };
+    if (state === 'OFFLINE') {
+      if (isDiskDone) return { text: '已完成（原盘已离线归档）', color: '#52c41a' };
+      return { text: lastError || '已离线，可探测或移出', color: '#cf1322' };
+    }
     if (state === 'FULL') return { text: '触及预留水位已停写', color: '#d46b08' };
     if (isDiskDone) return { text: '交付就绪', color: '#52c41a' };
     if (!isRunActive) return { text: '批次未运行（待恢复）', color: 'var(--text-secondary)' };

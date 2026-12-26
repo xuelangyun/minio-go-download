@@ -956,7 +956,6 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 	trimmedIDs := make([]int64, 0, len(candidateTrimIDs))
 	trimmedGroups := make(map[string]struct{})
 	keptGroupCount := make(map[string]int64)
-	var trimmedBytes int64
 	keptInDBCount := int64(0)
 	for _, it := range dbItems {
 		if _, cut := candidateTrimIDs[it.ID]; cut {
@@ -965,9 +964,6 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 			trimmedIDs = append(trimmedIDs, it.ID)
 			if it.TaskGroup != "" {
 				trimmedGroups[it.TaskGroup] = struct{}{}
-			}
-			if it.ExpectedBytes > 0 {
-				trimmedBytes += it.ExpectedBytes
 			}
 		} else {
 			if it.TaskGroup != "" {
@@ -995,19 +991,13 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 	}
 	w.queue = keptQueue
 
-	// 若某未开跑组已被整组清空（无已完成、无在途、无保留待下），同步移除本盘亲和标记，避免重分配时误判原盘仍有该组
-	for tg := range trimmedGroups {
-		if completedByGroup[tg] == 0 && liveInFlightByGroup[tg] == 0 && keptGroupCount[tg] == 0 {
-			delete(w.taskGroupSet, tg)
-		}
-	}
-
 	// 临时置为已耗尽，防止 SQLite UPDATE 完成前 refillQueueFromDB 把刚决定收回的项重新拉回内存队列
 	w.dbExhausted = true
 	w.dbRemainingCount = 0
 	w.mu.Unlock()
 
-	if _, uErr := w.run.mgr.store.UnassignRunItemsByIDs(context.Background(), w.run.runID, w.diskUUID, trimmedIDs); uErr != nil {
+	actualUnassignedIDs, uErr := w.run.mgr.store.UnassignRunItemsByIDs(context.Background(), w.run.runID, w.diskUUID, trimmedIDs)
+	if uErr != nil {
 		// SQLite 更新失败时保守重置游标由后续自然补拉兜底，不丢失任务
 		w.mu.Lock()
 		w.dbCursorID = 0
@@ -1018,19 +1008,50 @@ func (w *DiskWorker) TrimExcessPendingItems(ctx context.Context, usableFreeBytes
 		return nil
 	}
 
-	addClampedAtomic(&w.assignedItems, -int64(len(trimmed)))
-	if trimmedBytes > 0 {
-		addClampedAtomic(&w.assignedBytes, -trimmedBytes)
+	// 仅保留 SQLite 原子确认仍为 PENDING 且成功退回的条目，杜绝查询窗口内刚完成的条目被误重分配覆盖
+	unassignedSet := make(map[int64]struct{}, len(actualUnassignedIDs))
+	for _, id := range actualUnassignedIDs {
+		unassignedSet[id] = struct{}{}
+	}
+	confirmedTrimmed := make([]model.DownloadRunItemView, 0, len(actualUnassignedIDs))
+	skippedGroups := make(map[string]struct{})
+	var confirmedBytes int64
+	for _, it := range trimmed {
+		if _, ok := unassignedSet[it.ID]; ok {
+			confirmedTrimmed = append(confirmedTrimmed, it)
+			if it.ExpectedBytes > 0 {
+				confirmedBytes += it.ExpectedBytes
+			}
+		} else if it.TaskGroup != "" {
+			// 该条目在查询窗口内已进入 DOWNLOADING/COMPLETED，本盘仍保有其任务组亲和
+			skippedGroups[it.TaskGroup] = struct{}{}
+		}
+	}
+
+	if len(confirmedTrimmed) > 0 {
+		addClampedAtomic(&w.assignedItems, -int64(len(confirmedTrimmed)))
+		if confirmedBytes > 0 {
+			addClampedAtomic(&w.assignedBytes, -confirmedBytes)
+		}
 	}
 
 	w.mu.Lock()
+	// 若某未开跑组已被整组清空（无已完成、无在途、无保留待下、无窗口内并发落盘项），同步移除本盘亲和标记
+	for tg := range trimmedGroups {
+		if _, raced := skippedGroups[tg]; raced {
+			continue
+		}
+		if completedByGroup[tg] == 0 && liveInFlightByGroup[tg] == 0 && keptGroupCount[tg] == 0 {
+			delete(w.taskGroupSet, tg)
+		}
+	}
 	if w.state == model.DiskStateOnline {
 		w.dbRemainingCount = keptInDBCount
 		w.dbExhausted = keptInDBCount == 0
 	}
 	w.mu.Unlock()
 	w.signalNotify()
-	return trimmed
+	return confirmedTrimmed
 }
 
 // HasPendingWork 判断本盘是否仍有待处理任务（含尚未确认耗尽的 SQLite 分页）。

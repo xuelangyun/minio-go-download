@@ -203,8 +203,13 @@ const DiskProgressCell: React.FC<DiskCellProps> = React.memo(({ runId, runStatus
   const pct = assigned > 0 ? Math.min(100, Math.round((completed / assigned) * 100)) : 0;
   const isLive = (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(live);
   const isDone = assigned > 0 && completed >= assigned && (!isLive || (live?.eta_seconds ?? -1) === 0);
-  const status =
-    state === 'OFFLINE' ? 'exception' : state === 'ONLINE' && isLive && !isDone ? 'active' : 'normal';
+  const status = isDone
+    ? 'success'
+    : state === 'OFFLINE'
+      ? 'exception'
+      : state === 'ONLINE' && isLive
+        ? 'active'
+        : 'normal';
 
   return (
     <div className="tabular-nums">

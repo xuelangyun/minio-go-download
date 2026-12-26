@@ -89,6 +89,13 @@ type activeRun struct {
 	workerCount       atomic.Int32
 }
 
+func maxInt64Zero(v int64) int64 {
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
 func (ar *activeRun) unassignedTotalLocked() int64 {
 	return int64(len(ar.unassignedQueue)) + ar.unassignedDBCount
 }
@@ -1591,8 +1598,14 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 			continue
 		}
 
-		// 二级策略：单盘装不下整组时，组内按序逐条溢出分配并实时记账亲和，确保连续聚拢在同一块盘直到装满
+		// 二级策略：单盘装不下整组时，组内按序逐条溢出分配并黏性优先填满当前目标盘，
+		// 避免同一大组在多块已有亲和盘之间来回锯齿分摊，为后续整组保留更大块连续空余空间。
+		var stickyDisk string
 		for _, it := range g.items {
+			if stickyDisk != "" && stickyDisk != fromDiskUUID && quotaFree[stickyDisk] >= maxInt64Zero(it.ExpectedBytes) {
+				assignOne(it, stickyDisk)
+				continue
+			}
 			for i := range quotas {
 				du := quotas[i].DiskUUID
 				quotas[i].UsableBytes = quotaFree[du]
@@ -1611,6 +1624,7 @@ func (ar *activeRun) reassignItemsFromDisk(ctx context.Context, fromDiskUUID str
 				})
 				continue
 			}
+			stickyDisk = targetUUID
 			assignOne(it, targetUUID)
 		}
 	}
