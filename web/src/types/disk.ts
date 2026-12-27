@@ -60,6 +60,30 @@ export interface DiskIOStats {
   in_flight: number;
 }
 
+/** 磁盘挂载参数与内核块队列自动调优结果（Linux 在线生效） */
+export interface DiskWriteTuning {
+  /** 当前平台是否支持挂载与块层自动调优 */
+  supported: boolean;
+  /** 是否已实际修改任意挂载或块队列参数 */
+  applied: boolean;
+  /** 识别到的底层物理块设备名 */
+  device_name?: string;
+  /** 识别到的介质类型（HDD/SSD） */
+  media_type?: string;
+  /** 识别到的总线类型（USB/NVMe/SAS-SATA） */
+  bus_type?: string;
+  /** 识别到的文件系统类型 */
+  file_system?: string;
+  /** 是否执行了在线 remount 补齐 noatime,nodiratime */
+  remounted: boolean;
+  /** 调优后的关键挂载选项摘要 */
+  mount_opts?: string;
+  /** 本次实际应用的参数变更项列表 */
+  applied_list?: string[];
+  /** 跳过调优的原因说明 */
+  skipped_note?: string;
+}
+
 /** 已注册磁盘实时在线视图 */
 export interface RegisteredDiskView {
   /** 磁盘 UUID */
@@ -102,6 +126,8 @@ export interface RegisteredDiskView {
   offline_reason: string;
   /** 操作系统块设备实时 IO（Linux 可用） */
   io?: DiskIOStats;
+  /** 最近一次自动写入参数调优状态（Linux 可用） */
+  write_tuning?: DiskWriteTuning;
 }
 
 /** 注册磁盘或手动目录请求 */

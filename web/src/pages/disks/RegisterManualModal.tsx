@@ -61,7 +61,7 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
     setSubmitting(true);
     try {
       const mountPoint = (vals.mount_point ?? '').trim();
-      await registerDisk({
+      const registered = await registerDisk({
         mount_point: mountPoint,
         label: (vals.label ?? '').trim() || mountPoint,
         data_subdir: (vals.data_subdir ?? '').trim() || 'minio_data',
@@ -70,7 +70,12 @@ export const RegisterManualModal: React.FC<RegisterManualModalProps> = ({
         enabled: Boolean(vals.enabled),
         force_overwrite_identity: false,
       });
-      message.success('手动目录已注册并写入身份文件');
+      const appliedItems = registered.write_tuning?.applied_list ?? [];
+      const tuneSuffix =
+        registered.write_tuning?.applied && appliedItems.length > 0
+          ? `，已自动调优: ${appliedItems.join(', ')}`
+          : '';
+      message.success(`手动目录已注册并写入身份文件${tuneSuffix}`, 5);
       onRegistered();
       onClose();
     } catch (err) {

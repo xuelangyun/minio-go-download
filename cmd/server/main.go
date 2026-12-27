@@ -94,6 +94,10 @@ func main() {
 	querySvc := query.NewService(pgClient, minioClient, store)
 	manifestSvc := manifest.NewService(store)
 	diskMgr := disk.NewManager(store)
+	diskMgr.SetTuningProvider(func() model.DownloadTuningConfig {
+		return runtimeCfg.Get().DownloadTuning
+	})
+	diskMgr.OptimizeOnlineDisks(rootCtx)
 	dlMgr := downloader.NewManager(store, manifestSvc, diskMgr, minioClient, runtimeCfg)
 	checkerEng := checker.NewEngine(pgClient, minioClient, store)
 

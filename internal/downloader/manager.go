@@ -970,6 +970,11 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, allowAutoAttac
 			}
 		}
 
+		if online && m.diskMgr != nil {
+			// 启动工作器前双重兜底幂等确保目标盘挂载与块层写入参数已优化
+			m.diskMgr.EnsureMountWriteOptimized(d.MountPoint)
+		}
+
 		w := NewDiskWorker(ar, d, reserve, conc, nil)
 		w.SetBenchmarkSpeed(benchSpeed)
 		w.SetInitialDBPending(diskPending)
@@ -1200,6 +1205,9 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 			RuntimeState:  model.DiskStateOnline,
 		}
 		_ = m.store.UpsertDownloadRunDisk(ctx, newDisk)
+		if m.diskMgr != nil {
+			m.diskMgr.EnsureMountWriteOptimized(newDisk.MountPoint)
+		}
 		w := NewDiskWorker(ar, newDisk, rv.ReserveBytes, rv.MaxConcurrency, nil)
 		w.SetBenchmarkSpeed(rv.LastSpeedMBps)
 		ar.workers[rv.DiskUUID] = w

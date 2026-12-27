@@ -51,19 +51,34 @@ type DiskIOStats struct {
 	InFlight     int64   `json:"in_flight"`      // 当前进行中的块设备 IO 队列深度
 }
 
+// DiskWriteTuning 磁盘挂载参数与内核块队列自动调优结果（Linux 在线生效，其他平台返回不支持）。
+type DiskWriteTuning struct {
+	Supported   bool     `json:"supported"`              // 当前平台是否支持挂载与块层自动调优
+	Applied     bool     `json:"applied"`                // 是否已实际修改任意挂载或块队列参数
+	DeviceName  string   `json:"device_name,omitempty"`  // 识别到的底层物理块设备名（如 sdag / nvme0n1）
+	MediaType   string   `json:"media_type,omitempty"`   // 识别到的介质类型（HDD / SSD）
+	BusType     string   `json:"bus_type,omitempty"`     // 识别到的总线类型（USB / NVMe / SAS-SATA）
+	FileSystem  string   `json:"file_system,omitempty"`  // 识别到的文件系统类型（如 xfs / ext4 / ntfs3 / fuseblk）
+	Remounted   bool     `json:"remounted"`              // 是否已执行在线 remount 补齐 noatime,nodiratime
+	MountOpts   string   `json:"mount_opts,omitempty"`   // 调优后的关键挂载选项摘要
+	AppliedList []string `json:"applied_list,omitempty"` // 本次实际应用的参数变更项列表
+	SkippedNote string   `json:"skipped_note,omitempty"` // 跳过调优的原因说明（如非 root、系统盘或伪文件系统）
+}
+
 // RegisteredDiskView 附带实时在线状态、空间水位与实时 IO 的磁盘视图。
 type RegisteredDiskView struct {
 	RegisteredDisk
-	DataRoot      string       `json:"data_root"`      // 实际数据根目录 <mount>/<data_subdir>
-	MediaType     string       `json:"media_type"`     // 实时识别的存储介质类型（SSD/HDD，未知为空）
-	Online        bool         `json:"online"`         // 当前是否在线可写
-	TotalBytes    int64        `json:"total_bytes"`    // 实时总容量字节
-	FreeBytes     int64        `json:"free_bytes"`     // 实时可用容量字节
-	UsableBytes   int64        `json:"usable_bytes"`   // 扣除预留空间后的可调度字节
-	IsSystemDisk  bool         `json:"is_system_disk"` // 是否命中系统盘保护规则
-	IdentityValid bool         `json:"identity_valid"` // 根身份文件是否与台账 UUID 一致
-	OfflineReason string       `json:"offline_reason"` // 离线或异常原因说明
-	IO            *DiskIOStats `json:"io,omitempty"`   // 实时块设备 IO 指标（Linux 可用）
+	DataRoot      string           `json:"data_root"`              // 实际数据根目录 <mount>/<data_subdir>
+	MediaType     string           `json:"media_type"`             // 实时识别的存储介质类型（SSD/HDD，未知为空）
+	Online        bool             `json:"online"`                 // 当前是否在线可写
+	TotalBytes    int64            `json:"total_bytes"`            // 实时总容量字节
+	FreeBytes     int64            `json:"free_bytes"`             // 实时可用容量字节
+	UsableBytes   int64            `json:"usable_bytes"`           // 扣除预留空间后的可调度字节
+	IsSystemDisk  bool             `json:"is_system_disk"`         // 是否命中系统盘保护规则
+	IdentityValid bool             `json:"identity_valid"`         // 根身份文件是否与台账 UUID 一致
+	OfflineReason string           `json:"offline_reason"`         // 离线或异常原因说明
+	IO            *DiskIOStats     `json:"io,omitempty"`           // 实时块设备 IO 指标（Linux 可用）
+	WriteTuning   *DiskWriteTuning `json:"write_tuning,omitempty"` // 最近一次自动写入参数调优状态（Linux 可用）
 }
 
 // RegisterDiskRequest 注册挂载盘或手动目录请求参数。

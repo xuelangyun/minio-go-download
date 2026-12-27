@@ -3,6 +3,7 @@ package disk
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,20 +16,124 @@ import (
 	"minio-downloader/internal/sqlite"
 )
 
+// cachedWriteTuning 按挂载点路径与 st_dev 设备号缓存自动调优结果，避免 2 秒轮询重复系统调用。
+type cachedWriteTuning struct {
+	devID  uint64
+	result model.DiskWriteTuning
+}
+
 // Manager 跨平台磁盘探测、身份绑定、健康检查、实时 IO 采样与顺序写测速管理器。
 type Manager struct {
 	store *sqlite.Store
 	ioMon *IOMonitor
 
-	hookMu        sync.RWMutex
-	onLabelSynced func(diskUUID, newLabel string)
+	hookMu         sync.RWMutex
+	onLabelSynced  func(diskUUID, newLabel string)
+	tuningProvider func() model.DownloadTuningConfig
+
+	tuneMu     sync.RWMutex
+	tunedCache map[string]cachedWriteTuning
 }
 
 // NewManager 创建跨平台磁盘管理器。
 func NewManager(store *sqlite.Store) *Manager {
 	return &Manager{
-		store: store,
-		ioMon: NewIOMonitor(),
+		store:      store,
+		ioMon:      NewIOMonitor(),
+		tunedCache: make(map[string]cachedWriteTuning),
+	}
+}
+
+// SetTuningProvider 注册全局下载调优配置读取函数，用于新盘注册时动态匹配最优默认并发。
+func (m *Manager) SetTuningProvider(fn func() model.DownloadTuningConfig) {
+	m.hookMu.Lock()
+	m.tuningProvider = fn
+	m.hookMu.Unlock()
+}
+
+func (m *Manager) currentTuning() model.DownloadTuningConfig {
+	m.hookMu.RLock()
+	fn := m.tuningProvider
+	m.hookMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	return model.DownloadTuningConfig{
+		DefaultDiskConcurrency: 4,
+		SerialWriteMode:        model.SerialWriteModeAuto,
+	}
+}
+
+// OptimizeMountWriteParams 立即执行指定挂载点的挂载参数与块层队列调优并刷新内存缓存。
+func (m *Manager) OptimizeMountWriteParams(mountPoint string) model.DiskWriteTuning {
+	cleanMP := filepath.Clean(strings.TrimSpace(mountPoint))
+	wt := OptimizeDiskWriteParams(cleanMP)
+	devID, _ := GetMountDeviceID(cleanMP)
+	m.tuneMu.Lock()
+	if m.tunedCache == nil {
+		m.tunedCache = make(map[string]cachedWriteTuning)
+	}
+	m.tunedCache[cleanMP] = cachedWriteTuning{
+		devID:  devID,
+		result: wt,
+	}
+	m.tuneMu.Unlock()
+	if wt.Applied {
+		log.Printf("磁盘写入参数自动优化 [%s]: dev=%s media=%s bus=%s fs=%s opts=%s applied=%v",
+			cleanMP, wt.DeviceName, wt.MediaType, wt.BusType, wt.FileSystem, wt.MountOpts, wt.AppliedList)
+	}
+	return wt
+}
+
+// EnsureMountWriteOptimized 按 (挂载点, st_dev) 幂等确保目标盘已完成写入参数自动调优，命中缓存零重复开销。
+func (m *Manager) EnsureMountWriteOptimized(mountPoint string) model.DiskWriteTuning {
+	cleanMP := filepath.Clean(strings.TrimSpace(mountPoint))
+	if cleanMP == "" {
+		return model.DiskWriteTuning{}
+	}
+	devID, _ := GetMountDeviceID(cleanMP)
+	m.tuneMu.RLock()
+	cached, ok := m.tunedCache[cleanMP]
+	m.tuneMu.RUnlock()
+	if ok && cached.devID == devID {
+		return cached.result
+	}
+	return m.OptimizeMountWriteParams(cleanMP)
+}
+
+func (m *Manager) lookupCachedWriteTuning(mountPoint string) *model.DiskWriteTuning {
+	cleanMP := filepath.Clean(strings.TrimSpace(mountPoint))
+	devID, _ := GetMountDeviceID(cleanMP)
+	m.tuneMu.RLock()
+	cached, ok := m.tunedCache[cleanMP]
+	m.tuneMu.RUnlock()
+	if !ok || cached.devID != devID {
+		return nil
+	}
+	cp := cached.result
+	if len(cached.result.AppliedList) > 0 {
+		cp.AppliedList = append([]string(nil), cached.result.AppliedList...)
+	}
+	return &cp
+}
+
+// OptimizeOnlineDisks 在服务启动时扫描全部已注册且启用的在线磁盘，幂等补齐最优写入参数。
+func (m *Manager) OptimizeOnlineDisks(ctx context.Context) {
+	disks, err := m.store.ListRegisteredDisks(ctx)
+	if err != nil {
+		return
+	}
+	for _, d := range disks {
+		if !d.Enabled {
+			continue
+		}
+		if isSys, _ := IsProtectedSystemPath(d.MountPoint); isSys {
+			continue
+		}
+		if _, sErr := GetDiskSpace(d.MountPoint); sErr != nil {
+			continue
+		}
+		m.EnsureMountWriteOptimized(d.MountPoint)
 	}
 }
 
@@ -95,6 +200,10 @@ func (m *Manager) reconcileScannedVolumes(ctx context.Context, vols []model.Dete
 					_ = WriteIdentityFile(v.MountPoint, *id)
 					m.notifyLabelSynced(reg.DiskUUID, nextLabel)
 				}
+			}
+			// 已启用的在线盘在盘符漂移或重挂载后自动补齐最优写入参数
+			if reg.Enabled {
+				m.EnsureMountWriteOptimized(v.MountPoint)
 			}
 		}
 	}
@@ -284,6 +393,9 @@ func (m *Manager) LocateDiskByUUID(ctx context.Context, diskUUID string) (mountP
 					m.notifyLabelSynced(diskUUID, nextLabel)
 				}
 			}
+			if reg.Enabled {
+				m.EnsureMountWriteOptimized(v.MountPoint)
+			}
 			return v.MountPoint, BuildDataRoot(v.MountPoint, reg.DataSubdir), true
 		}
 	}
@@ -322,11 +434,7 @@ func (m *Manager) RegisterDisk(ctx context.Context, req model.RegisterDiskReques
 	}
 	maxConc := req.MaxConcurrency
 	if maxConc < 1 {
-		if DetectMediaType(mp) == MediaTypeHDD {
-			maxConc = 1
-		} else {
-			maxConc = 4
-		}
+		maxConc = RecommendedDiskConcurrency(DetectMediaType(mp), m.currentTuning())
 	} else if maxConc > 16 {
 		maxConc = 16
 	}
@@ -382,6 +490,8 @@ func (m *Manager) RegisterDisk(ctx context.Context, req model.RegisterDiskReques
 	if err := m.store.UpsertRegisteredDisk(ctx, diskRec); err != nil {
 		return model.RegisteredDiskView{}, err
 	}
+	// 注册磁盘后立即识别介质/总线/文件系统并在线调优挂载参数与内核块队列（非致命）
+	m.OptimizeMountWriteParams(mp)
 	return m.inspectRegisteredDisk(diskRec), nil
 }
 
@@ -427,6 +537,11 @@ func (m *Manager) UpdateDisk(ctx context.Context, diskUUID string, req model.Upd
 				CreatedAt:    cur.CreatedAt,
 				AppSignature: AppSignature,
 			})
+		}
+	}
+	if cur.Enabled {
+		if _, sErr := GetDiskSpace(cur.MountPoint); sErr == nil {
+			m.EnsureMountWriteOptimized(cur.MountPoint)
 		}
 	}
 	return m.inspectRegisteredDisk(cur), nil
@@ -489,5 +604,11 @@ func (m *Manager) inspectRegisteredDisk(d model.RegisteredDisk) model.Registered
 	}
 	view.IdentityValid = true
 	view.Online = true
+	if d.Enabled {
+		wt := m.EnsureMountWriteOptimized(d.MountPoint)
+		view.WriteTuning = &wt
+	} else if cached := m.lookupCachedWriteTuning(d.MountPoint); cached != nil {
+		view.WriteTuning = cached
+	}
 	return view
 }

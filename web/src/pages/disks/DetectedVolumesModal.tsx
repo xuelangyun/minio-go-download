@@ -49,6 +49,7 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
   const [submittingMount, setSubmittingMount] = React.useState('');
   const [defaultReserveBytes, setDefaultReserveBytes] = React.useState(DEFAULT_RESERVE);
   const [defaultConc, setDefaultConc] = React.useState(4);
+  const [serialWriteMode, setSerialWriteMode] = React.useState('auto');
 
   const doScan = React.useCallback(async () => {
     setLoading(true);
@@ -74,6 +75,7 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
         .then((s) => {
           setDefaultReserveBytes(s.download_tuning.default_reserve_bytes ?? DEFAULT_RESERVE);
           setDefaultConc(s.download_tuning.default_disk_concurrency ?? 4);
+          setSerialWriteMode(s.download_tuning.serial_write_mode || 'auto');
         })
         .catch(() => {
           // 读取失败时沿用内置默认值
@@ -86,18 +88,23 @@ export const DetectedVolumesModal: React.FC<DetectedVolumesModalProps> = ({
     try {
       const isHDD = vol.media_type === 'HDD';
       const label = buildDefaultDiskLabel(vol);
-      await registerDisk({
+      // 仅在显式关闭串行写缓冲时机械盘才退回单流，避免大内存缓冲池饿死断流
+      const recommendedConc = isHDD && serialWriteMode === 'off' ? 1 : defaultConc;
+      const registered = await registerDisk({
         mount_point: vol.mount_point,
         label,
         data_subdir: vol.identity?.data_subdir || 'minio_data',
         reserve_bytes: defaultReserveBytes,
-        max_concurrency: isHDD ? 1 : defaultConc,
+        max_concurrency: recommendedConc,
         enabled: true,
         force_overwrite_identity: false,
       });
-      message.success(
-        `已注册磁盘 ${vol.mount_point}（${isHDD ? '机械盘默认 1 路顺序写' : `默认 ${defaultConc} 路并发`}）`,
-      );
+      const appliedItems = registered.write_tuning?.applied_list ?? [];
+      const tuneSuffix =
+        registered.write_tuning?.applied && appliedItems.length > 0
+          ? ` · 已自动调优: ${appliedItems.join(', ')}`
+          : '';
+      message.success(`已注册磁盘 ${vol.mount_point}（${registered.max_concurrency} 路并发${tuneSuffix}）`, 5);
       onRegistered();
       await doScan();
     } catch (err) {

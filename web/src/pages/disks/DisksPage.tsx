@@ -179,12 +179,34 @@ export const DisksPage: React.FC = () => {
         title: '挂载路径',
         key: 'path',
         width: 190,
-        render: (_, d) => (
-          <div>
-            <Tag style={{ marginInlineEnd: 0 }}>{d.mount_point}</Tag>
-            <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2 }}>{d.data_root}</div>
-          </div>
-        ),
+        render: (_, d) => {
+          const wt = d.write_tuning;
+          const tuneTip = wt
+            ? [
+                wt.device_name ? `设备：${wt.device_name}` : '',
+                wt.media_type || wt.bus_type ? `介质/总线：${[wt.media_type, wt.bus_type].filter(Boolean).join(' / ')}` : '',
+                wt.file_system ? `文件系统：${wt.file_system}${wt.mount_opts ? ` (${wt.mount_opts})` : ''}` : '',
+                wt.applied_list && wt.applied_list.length > 0 ? `已应用：${wt.applied_list.join('，')}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            : '';
+          return (
+            <div>
+              <Space size={4} wrap>
+                <Tag style={{ marginInlineEnd: 0 }}>{d.mount_point}</Tag>
+                {d.online && wt?.applied ? (
+                  <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tuneTip}</span>}>
+                    <Tag color="geekblue" style={{ marginInlineEnd: 0, cursor: 'help' }}>
+                      写参数已优
+                    </Tag>
+                  </Tooltip>
+                ) : null}
+              </Space>
+              <div style={{ fontSize: 11, color: '#8c8c8c', marginTop: 2 }}>{d.data_root}</div>
+            </div>
+          );
+        },
       },
       {
         title: '状态',
