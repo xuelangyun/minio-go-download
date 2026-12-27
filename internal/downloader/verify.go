@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"minio-downloader/internal/disk"
@@ -45,15 +44,42 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 	}
 
 	scopeDisk := strings.TrimSpace(req.DiskUUID)
-	locations := m.resolveRunDiskLocations(ctx, detail.Run.RunID, detail.Disks)
+	// 先按优先级整理绑定盘标签映射，单盘核对时无需探测其他盘即可展示友好的目标盘名称
+	orderedDisks := make([]model.DownloadRunDisk, len(detail.Disks))
+	copy(orderedDisks, detail.Disks)
+	sort.SliceStable(orderedDisks, func(i, j int) bool {
+		return orderedDisks[i].PriorityOrder < orderedDisks[j].PriorityOrder
+	})
+	labelByUUID := make(map[string]string, len(orderedDisks))
+	var scopedRunDisks []model.DownloadRunDisk
+	var otherRunDisks []model.DownloadRunDisk
+	for _, d := range orderedDisks {
+		lbl := d.Label
+		if lbl == "" {
+			lbl = d.DiskUUID
+		}
+		labelByUUID[d.DiskUUID] = lbl
+		if scopeDisk != "" {
+			if d.DiskUUID == scopeDisk {
+				scopedRunDisks = append(scopedRunDisks, d)
+			} else {
+				otherRunDisks = append(otherRunDisks, d)
+			}
+		}
+	}
+	if scopeDisk != "" && len(scopedRunDisks) == 0 {
+		return model.RunVerificationReport{}, fmt.Errorf("批次未绑定该磁盘: %s", scopeDisk)
+	}
+
+	// 指定单盘时仅探测该盘在位状态；全批次核对时按优先级顺序逐盘探测
+	targetRunDisks := orderedDisks
+	if scopeDisk != "" {
+		targetRunDisks = scopedRunDisks
+	}
+	locations := m.resolveRunDiskLocations(ctx, detail.Run.RunID, targetRunDisks)
 	locByUUID := make(map[string]verifiedDiskLocation, len(locations))
 	for _, loc := range locations {
 		locByUUID[loc.diskUUID] = loc
-	}
-	if scopeDisk != "" {
-		if _, exists := locByUUID[scopeDisk]; !exists {
-			return model.RunVerificationReport{}, fmt.Errorf("批次未绑定该磁盘: %s", scopeDisk)
-		}
 	}
 
 	// 读取归类移动汇总流量与待核查的移出源盘记录
@@ -133,50 +159,115 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 		return model.RunVerificationReport{}, err
 	}
 
-	// 收集所有其他在线绑定盘，用于缺失目录的跨盘偏移探测
-	onlineOtherDisks := make([]verifiedDiskLocation, 0, len(locations))
-	for _, loc := range locations {
-		if loc.online && loc.dataRoot != "" {
-			onlineOtherDisks = append(onlineOtherDisks, loc)
+	// 其他在线绑定盘列表用于缺失目录的跨盘偏移探测（单盘模式仅在真实出现缺失目录时按需懒加载）
+	otherDisksLoaded := scopeDisk == ""
+	var onlineOtherDisks []verifiedDiskLocation
+	if otherDisksLoaded {
+		onlineOtherDisks = make([]verifiedDiskLocation, 0, len(locations))
+		for _, loc := range locations {
+			if loc.online && loc.dataRoot != "" {
+				onlineOtherDisks = append(onlineOtherDisks, loc)
+			}
 		}
 	}
+	getOnlineOtherDisks := func() []verifiedDiskLocation {
+		if !otherDisksLoaded {
+			otherDisksLoaded = true
+			if len(otherRunDisks) > 0 {
+				resolvedOthers := m.resolveRunDiskLocations(ctx, detail.Run.RunID, otherRunDisks)
+				for _, loc := range resolvedOthers {
+					if loc.online && loc.dataRoot != "" {
+						onlineOtherDisks = append(onlineOtherDisks, loc)
+					}
+				}
+			}
+		}
+		return onlineOtherDisks
+	}
 
-	var issueMu sync.Mutex
 	issues := make([]model.VerifyIssueSample, 0, 32)
 	hasMoreIssues := false
 	addIssue := func(sample model.VerifyIssueSample) {
-		issueMu.Lock()
 		if len(issues) < maxVerifyIssueSamples {
 			issues = append(issues, sample)
 		} else {
 			hasMoreIssues = true
 		}
-		issueMu.Unlock()
 	}
 
-	// 按物理盘并行核验，每盘内部严格顺序单流 stat，避免机械盘随机寻道
-	var wg sync.WaitGroup
-	for diskUUID, rows := range completedByDisk {
-		if len(rows) == 0 {
+	// 严格按优先级逐盘串行核验，每盘内部顺序单流 stat，避免同时扫描多块物理盘造成 I/O 争抢
+	for _, dLoc := range locations {
+		if ctx.Err() != nil {
+			break
+		}
+		items := completedByDisk[dLoc.diskUUID]
+		if len(items) == 0 {
 			continue
 		}
-		loc := locByUUID[diskUUID]
-		ds := summaryByDisk[diskUUID]
-		wg.Add(1)
-		go func(dLoc verifiedDiskLocation, dSum *model.DiskVerificationSummary, items []sqlite.RunVerifyItemRow) {
-			defer wg.Done()
-			for _, it := range items {
-				if ctx.Err() != nil {
-					return
+		dSum := summaryByDisk[dLoc.diskUUID]
+		for _, it := range items {
+			if ctx.Err() != nil {
+				break
+			}
+			effBytes := it.ActualBytes
+			if effBytes <= 0 {
+				effBytes = it.ExpectedBytes
+			}
+			targetDir, pErr := resolveSafeEpisodeDir(dLoc.dataRoot, it.LocalRelPath)
+			if pErr != nil {
+				dSum.MissingItems++
+				dSum.MissingBytes += effBytes
+				addIssue(model.VerifyIssueSample{
+					IssueType:     model.VerifyIssueMissing,
+					ItemID:        it.ItemID,
+					EpisodeID:     it.EpisodeID,
+					TaskGroup:     it.TaskGroup,
+					DiskUUID:      dLoc.diskUUID,
+					DiskLabel:     dLoc.label,
+					LocalRelPath:  it.LocalRelPath,
+					FullPath:      filepath.Join(dLoc.dataRoot, filepath.FromSlash(it.LocalRelPath)),
+					ExpectedBytes: effBytes,
+					Message:       fmt.Sprintf("路径非法: %v", pErr),
+				})
+				continue
+			}
+			st, stErr := os.Stat(disk.ToOSSafePath(targetDir))
+			if stErr != nil || !st.IsDir() {
+				// 缺失时顺带检查是否偏移落在了其他在线绑定盘上
+				var foundLoc *verifiedDiskLocation
+				candidates := getOnlineOtherDisks()
+				for i := range candidates {
+					other := &candidates[i]
+					if other.diskUUID == dLoc.diskUUID {
+						continue
+					}
+					candDir, cErr := resolveSafeEpisodeDir(other.dataRoot, it.LocalRelPath)
+					if cErr != nil {
+						continue
+					}
+					if ost, oErr := os.Stat(disk.ToOSSafePath(candDir)); oErr == nil && ost.IsDir() {
+						foundLoc = other
+						break
+					}
 				}
-				effBytes := it.ActualBytes
-				if effBytes <= 0 {
-					effBytes = it.ExpectedBytes
-				}
-				targetDir, pErr := resolveSafeEpisodeDir(dLoc.dataRoot, it.LocalRelPath)
-				if pErr != nil {
-					dSum.MissingItems++
-					dSum.MissingBytes += effBytes
+				dSum.MissingItems++
+				dSum.MissingBytes += effBytes
+				if foundLoc != nil {
+					dSum.MisplacedItems++
+					addIssue(model.VerifyIssueSample{
+						IssueType:        model.VerifyIssueMisplaced,
+						ItemID:           it.ItemID,
+						EpisodeID:        it.EpisodeID,
+						TaskGroup:        it.TaskGroup,
+						DiskUUID:         dLoc.diskUUID,
+						DiskLabel:        dLoc.label,
+						LocalRelPath:     it.LocalRelPath,
+						FullPath:         targetDir,
+						ExpectedBytes:    effBytes,
+						FoundOnDiskLabel: foundLoc.label,
+						Message:          fmt.Sprintf("台账记录在「%s」，实际目录位于「%s」", dLoc.label, foundLoc.label),
+					})
+				} else {
 					addIssue(model.VerifyIssueSample{
 						IssueType:     model.VerifyIssueMissing,
 						ItemID:        it.ItemID,
@@ -185,110 +276,58 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 						DiskUUID:      dLoc.diskUUID,
 						DiskLabel:     dLoc.label,
 						LocalRelPath:  it.LocalRelPath,
-						FullPath:      filepath.Join(dLoc.dataRoot, filepath.FromSlash(it.LocalRelPath)),
+						FullPath:      targetDir,
 						ExpectedBytes: effBytes,
-						Message:       fmt.Sprintf("路径非法: %v", pErr),
+						Message:       "实盘未检测到该数据文件夹",
+					})
+				}
+				continue
+			}
+
+			if req.DeepCheckSize {
+				diskBytes, wErr := measureDirTotalBytes(ctx, targetDir)
+				if wErr != nil {
+					dSum.SizeMismatchItems++
+					addIssue(model.VerifyIssueSample{
+						IssueType:       model.VerifyIssueSizeMismatch,
+						ItemID:          it.ItemID,
+						EpisodeID:       it.EpisodeID,
+						TaskGroup:       it.TaskGroup,
+						DiskUUID:        dLoc.diskUUID,
+						DiskLabel:       dLoc.label,
+						LocalRelPath:    it.LocalRelPath,
+						FullPath:        targetDir,
+						ExpectedBytes:   effBytes,
+						ActualDiskBytes: diskBytes,
+						Message:         fmt.Sprintf("遍历目录大小失败: %v", wErr),
 					})
 					continue
 				}
-				st, stErr := os.Stat(disk.ToOSSafePath(targetDir))
-				if stErr != nil || !st.IsDir() {
-					// 缺失时顺带检查是否偏移落在了其他在线绑定盘上
-					var foundLoc *verifiedDiskLocation
-					for i := range onlineOtherDisks {
-						other := &onlineOtherDisks[i]
-						if other.diskUUID == dLoc.diskUUID {
-							continue
-						}
-						candDir, cErr := resolveSafeEpisodeDir(other.dataRoot, it.LocalRelPath)
-						if cErr != nil {
-							continue
-						}
-						if ost, oErr := os.Stat(disk.ToOSSafePath(candDir)); oErr == nil && ost.IsDir() {
-							foundLoc = other
-							break
-						}
-					}
-					dSum.MissingItems++
-					dSum.MissingBytes += effBytes
-					if foundLoc != nil {
-						dSum.MisplacedItems++
-						addIssue(model.VerifyIssueSample{
-							IssueType:        model.VerifyIssueMisplaced,
-							ItemID:           it.ItemID,
-							EpisodeID:        it.EpisodeID,
-							TaskGroup:        it.TaskGroup,
-							DiskUUID:         dLoc.diskUUID,
-							DiskLabel:        dLoc.label,
-							LocalRelPath:     it.LocalRelPath,
-							FullPath:         targetDir,
-							ExpectedBytes:    effBytes,
-							FoundOnDiskLabel: foundLoc.label,
-							Message:          fmt.Sprintf("台账记录在「%s」，实际目录位于「%s」", dLoc.label, foundLoc.label),
-						})
-					} else {
-						addIssue(model.VerifyIssueSample{
-							IssueType:     model.VerifyIssueMissing,
-							ItemID:        it.ItemID,
-							EpisodeID:     it.EpisodeID,
-							TaskGroup:     it.TaskGroup,
-							DiskUUID:      dLoc.diskUUID,
-							DiskLabel:     dLoc.label,
-							LocalRelPath:  it.LocalRelPath,
-							FullPath:      targetDir,
-							ExpectedBytes: effBytes,
-							Message:       "实盘未检测到该数据文件夹",
-						})
-					}
-					continue
-				}
-
-				if req.DeepCheckSize {
-					diskBytes, wErr := measureDirTotalBytes(ctx, targetDir)
-					if wErr != nil {
-						dSum.SizeMismatchItems++
-						addIssue(model.VerifyIssueSample{
-							IssueType:       model.VerifyIssueSizeMismatch,
-							ItemID:          it.ItemID,
-							EpisodeID:       it.EpisodeID,
-							TaskGroup:       it.TaskGroup,
-							DiskUUID:        dLoc.diskUUID,
-							DiskLabel:       dLoc.label,
-							LocalRelPath:    it.LocalRelPath,
-							FullPath:        targetDir,
-							ExpectedBytes:   effBytes,
-							ActualDiskBytes: diskBytes,
-							Message:         fmt.Sprintf("遍历目录大小失败: %v", wErr),
-						})
-						continue
-					}
-					dSum.VerifiedItems++
-					dSum.VerifiedBytes += diskBytes
-					if it.ActualBytes > 0 && diskBytes != it.ActualBytes {
-						dSum.SizeMismatchItems++
-						addIssue(model.VerifyIssueSample{
-							IssueType:       model.VerifyIssueSizeMismatch,
-							ItemID:          it.ItemID,
-							EpisodeID:       it.EpisodeID,
-							TaskGroup:       it.TaskGroup,
-							DiskUUID:        dLoc.diskUUID,
-							DiskLabel:       dLoc.label,
-							LocalRelPath:    it.LocalRelPath,
-							FullPath:        targetDir,
-							ExpectedBytes:   it.ActualBytes,
-							ActualDiskBytes: diskBytes,
-							Message:         fmt.Sprintf("目录实测大小与台账不一致（台账 %d B，实测 %d B）", it.ActualBytes, diskBytes),
-						})
-					}
-					continue
-				}
-
 				dSum.VerifiedItems++
-				dSum.VerifiedBytes += effBytes
+				dSum.VerifiedBytes += diskBytes
+				if it.ActualBytes > 0 && diskBytes != it.ActualBytes {
+					dSum.SizeMismatchItems++
+					addIssue(model.VerifyIssueSample{
+						IssueType:       model.VerifyIssueSizeMismatch,
+						ItemID:          it.ItemID,
+						EpisodeID:       it.EpisodeID,
+						TaskGroup:       it.TaskGroup,
+						DiskUUID:        dLoc.diskUUID,
+						DiskLabel:       dLoc.label,
+						LocalRelPath:    it.LocalRelPath,
+						FullPath:        targetDir,
+						ExpectedBytes:   it.ActualBytes,
+						ActualDiskBytes: diskBytes,
+						Message:         fmt.Sprintf("目录实测大小与台账不一致（台账 %d B，实测 %d B）", it.ActualBytes, diskBytes),
+					})
+				}
+				continue
 			}
-		}(loc, ds, rows)
+
+			dSum.VerifiedItems++
+			dSum.VerifiedBytes += effBytes
+		}
 	}
-	wg.Wait()
 
 	// 反向检测已完成归类移出的源盘是否仍残留重复目录（自动排除同盘其他未取消批次共享引用的目录）
 	movedOutRows, _ := m.store.ListMovedOutRelPaths(ctx, runID)
@@ -324,6 +363,8 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 				dstLabel := mv.DstDiskUUID
 				if dl, dOk := locByUUID[mv.DstDiskUUID]; dOk {
 					dstLabel = dl.label
+				} else if lbl, lOk := labelByUUID[mv.DstDiskUUID]; lOk {
+					dstLabel = lbl
 				}
 				addIssue(model.VerifyIssueSample{
 					IssueType:        model.VerifyIssueDuplicateResidual,
