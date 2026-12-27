@@ -68,6 +68,41 @@ func ListEpisodeRemoteObjects(ctx context.Context, cli *minio.Client, bucket, pr
 	return objs, nil
 }
 
+// listEpisodeRemoteObjectsWithRetry 在未命中预列举时带退避重试列举对象前缀，避免高负载源盘偶发 45s 超时直接判整条失败。
+func listEpisodeRemoteObjectsWithRetry(ctx context.Context, cli *minio.Client, bucket, prefix string, maxRetries int) ([]RemoteObjectInfo, error) {
+	retries := maxRetries
+	if retries < 0 {
+		retries = 2
+	} else if retries > 3 {
+		// 列举单次超时已达 45s，封顶重试 3 次避免异常前缀长期占住并发槽位
+		retries = 3
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			backoff := time.Duration(attempt) * 800 * time.Millisecond
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		objs, err := ListEpisodeRemoteObjects(ctx, cli, bucket, prefix)
+		if err == nil {
+			return objs, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
 // openMinioObjectStream 使用 minio.Core.GetObject 直连读取原生 HTTP 响应体，避免 Client.GetObject 的中转协程与每次 Read 互斥锁。
 func openMinioObjectStream(ctx context.Context, cli *minio.Client, bucket, key string, getOpts minio.GetObjectOptions) (io.ReadCloser, error) {
 	core := minio.Core{Client: cli}
@@ -126,7 +161,7 @@ func TransferEpisodeAtomic(
 		copy(objs, opts.PrefetchedObjects)
 	} else {
 		var listErr error
-		objs, listErr = ListEpisodeRemoteObjects(ctx, opts.MinioClient, item.Bucket, item.MinioPrefix)
+		objs, listErr = listEpisodeRemoteObjectsWithRetry(ctx, opts.MinioClient, item.Bucket, item.MinioPrefix, opts.effectiveTuning().MaxRetries)
 		if listErr != nil {
 			return EpisodeTransferResult{}, listErr
 		}

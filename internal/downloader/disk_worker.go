@@ -249,26 +249,59 @@ func (w *DiskWorker) shouldUseSerialWrite(t model.DownloadTuningConfig) bool {
 	}
 }
 
+// isActiveBufferConsumer 判断本盘当前是否仍处于在线且持有任务或串行写缓冲的状态，供内存红线分母折算。
+func (w *DiskWorker) isActiveBufferConsumer() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state != model.DiskStateOnline {
+		return false
+	}
+	return len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted || w.serialWriter != nil
+}
+
 // acquireSerialWriter 按当前热更新配置返回单盘串行写引擎（需要时惰性创建，关闭时返回 nil）。
 func (w *DiskWorker) acquireSerialWriter(t model.DownloadTuningConfig) *SerialDiskWriter {
 	if !w.shouldUseSerialWrite(t) {
 		return nil
 	}
 	w.mu.Lock()
+	if w.serialWriter != nil {
+		sw := w.serialWriter
+		w.mu.Unlock()
+		return sw
+	}
+	runRef := w.run
+	diskUUID := w.diskUUID
+	w.mu.Unlock()
+
+	// 先在 w.mu 外统计真实活跃消费盘数，杜绝与 ar.mu 形成锁序反转死锁
+	diskCount := 1
+	if runRef != nil {
+		diskCount = runRef.activeBufferDiskCount(diskUUID)
+	}
+	budgetBytes := clampDiskBufferBytes(t.DiskMemBufferMB, diskCount)
+
+	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.serialWriter != nil {
 		return w.serialWriter
 	}
-	diskCount := 1
-	if w.run != nil {
-		// 使用原子计数读取当前批次磁盘数以约束整机 40% 内存安全红线，避免竞态与锁序冲突
-		if cnt := int(w.run.workerCount.Load()); cnt > 0 {
-			diskCount = cnt
-		}
-	}
-	budgetBytes := clampDiskBufferBytes(t.DiskMemBufferMB, diskCount)
 	w.serialWriter = NewSerialDiskWriter(NewDiskMemPool(budgetBytes))
 	return w.serialWriter
+}
+
+// releaseSerialWriterIfIdle 在本盘队列与在途任务全部清空时释放空闲复用 Slab，避免写完盘长期空占内存。
+func (w *DiskWorker) releaseSerialWriterIfIdle() bool {
+	w.mu.Lock()
+	if len(w.queue) > 0 || len(w.inFlight) > 0 || w.dbRemainingCount > 0 || !w.dbExhausted || w.serialWriter == nil {
+		w.mu.Unlock()
+		return false
+	}
+	sw := w.serialWriter
+	w.serialWriter = nil
+	w.mu.Unlock()
+	sw.Close()
+	return true
 }
 
 // stopSerialWriter 停止并释放当前盘的串行写引擎及缓存 Slab（仅在所有在途 Episode 收拢后调用）。
@@ -1561,7 +1594,8 @@ func (w *DiskWorker) Run(ctx context.Context) {
 
 		if !w.hasQueuedItem() {
 			if !w.HasPendingWork() {
-				// 本盘队列已全部落盘完成：从 SQLite 一次性原子导出随盘交付清单（无增量变更时自动跳过）
+				// 本盘队列已全部落盘完成：立即释放空闲写缓冲复用池，并一次性原子导出随盘交付清单
+				w.releaseSerialWriterIfIdle()
 				_ = w.ExportManifestCSV(context.Background(), false)
 				w.run.checkCompletion(ctx)
 			}
@@ -1637,7 +1671,7 @@ func (w *DiskWorker) peekPrefetchTargets(limit int) []episodePrefetchTarget {
 	return targets
 }
 
-// prefetchWorkerCount 按磁盘介质返回后台异步预列举并发数（SSD 4 路，其余 2 路）。
+// prefetchWorkerCount 按磁盘介质返回后台异步预列举并发数（SSD 4 路，HDD 收敛至 1 路以降低源盘目录寻道压力）。
 func (w *DiskWorker) prefetchWorkerCount() int {
 	w.mu.Lock()
 	mt := w.mediaType
@@ -1645,19 +1679,30 @@ func (w *DiskWorker) prefetchWorkerCount() int {
 	if mt == disk.MediaTypeSSD {
 		return 4
 	}
-	return 2
+	return 1
 }
 
-// feedPrefetcher 按当前 Episode 并发度的 2 倍（范围 8~24）补充预列举前瞻窗口。
+// feedPrefetcher 按当前介质与 Episode 并发度补充预列举前瞻窗口（HDD 收敛为 4~12，SSD 保持 8~24）。
 func (w *DiskWorker) feedPrefetcher(p *episodePrefetcher) {
 	if p == nil {
 		return
 	}
+	w.mu.Lock()
+	mt := w.mediaType
+	w.mu.Unlock()
 	lookahead := w.episodeSem.Limit() * 2
-	if lookahead < 8 {
-		lookahead = 8
-	} else if lookahead > 24 {
-		lookahead = 24
+	if mt == disk.MediaTypeSSD {
+		if lookahead < 8 {
+			lookahead = 8
+		} else if lookahead > 24 {
+			lookahead = 24
+		}
+	} else {
+		if lookahead < 4 {
+			lookahead = 4
+		} else if lookahead > 12 {
+			lookahead = 12
+		}
 	}
 	p.Submit(w.peekPrefetchTargets(lookahead))
 }

@@ -371,3 +371,99 @@ func TestTransferEpisodeSmallFilesNotBlockedByLargeSem(t *testing.T) {
 		t.Fatalf("双通道派发统计异常: %+v", res)
 	}
 }
+
+func TestListObjectsRetryAndHDDPrefetchWorkerCount(t *testing.T) {
+	payload := []byte("retry-ok")
+	var listAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") == "2" {
+			if listAttempts.Add(1) <= 2 {
+				// 使用不可被 minio-go SDK 内部重试的 403 错误，精确验证外层 listEpisodeRemoteObjectsWithRetry 退避重试
+				w.Header().Set("Content-Type", "application/xml")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = fmt.Fprintf(w, `<Error><Code>AccessDenied</Code><Message>transient list error</Message></Error>`)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = fmt.Fprintf(w, `<ListBucketResult><Name>testb</Name><Prefix>ep3/</Prefix><IsTruncated>false</IsTruncated><Contents><Key>ep3/ok.txt</Key><Size>%d</Size><ETag>"%s"</ETag></Contents></ListBucketResult>`, len(payload), testMD5Hex(payload))
+			return
+		}
+		w.Header().Set("ETag", `"`+testMD5Hex(payload)+`"`)
+		w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	cli := newMockS3Client(t, srv.URL)
+	mountDir := t.TempDir()
+	dataRoot := filepath.Join(mountDir, "data")
+	devID, _ := disk.GetMountDeviceID(mountDir)
+
+	res, err := TransferEpisodeAtomic(context.Background(), model.DownloadRunItemView{
+		ID:           9,
+		EpisodeID:    "ep3",
+		Bucket:       "testb",
+		MinioPrefix:  "ep3/",
+		FolderName:   "ep3",
+		LocalRelPath: "grp/ep3",
+	}, EpisodeTransferOptions{
+		MinioClient:      cli,
+		RunID:            "run_list_retry",
+		MountPoint:       mountDir,
+		DataRoot:         dataRoot,
+		ExpectedDev:      devID,
+		LargeFileSem:     newDynamicSemaphore(2),
+		SmallFileSem:     newDynamicSemaphore(2),
+		PrefetchedListed: false,
+		Tuning: model.DownloadTuningConfig{
+			SmallFileThresholdBytes: 4 * 1024 * 1024,
+			WriteBufferBytes:        1024 * 1024,
+			MaxRetries:              3,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ListObjects 前两次瞬时失败应退避重试成功，实际错误: %v", err)
+	}
+	if listAttempts.Load() != 3 || res.FileCount != 1 || res.ActualBytes != int64(len(payload)) {
+		t.Fatalf("重试统计异常: attempts=%d res=%+v", listAttempts.Load(), res)
+	}
+
+	// MaxRetries=0（收尾模式）时不应额外重试，立即返回错误
+	var zeroAttempts atomic.Int32
+	srvFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zeroAttempts.Add(1)
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintf(w, `<Error><Code>AccessDenied</Code><Message>fail</Message></Error>`)
+	}))
+	defer srvFail.Close()
+	if _, err := listEpisodeRemoteObjectsWithRetry(context.Background(), newMockS3Client(t, srvFail.URL), "testb", "ep/", 0); err == nil {
+		t.Fatalf("MaxRetries=0 时期望立即返回错误")
+	}
+	if zeroAttempts.Load() != 1 {
+		t.Fatalf("MaxRetries=0 时不应重试，实际请求=%d", zeroAttempts.Load())
+	}
+
+	// 验证 HDD 预列举并发收敛为 1、SSD 保持 4
+	ar := &activeRun{runID: "run_pf_cnt"}
+	w := NewDiskWorker(ar, model.DownloadRunDisk{
+		DiskUUID:     "d1",
+		MountPoint:   mountDir,
+		DataRoot:     dataRoot,
+		RuntimeState: model.DiskStateOnline,
+	}, 0, 4, nil)
+	w.mu.Lock()
+	w.mediaType = disk.MediaTypeHDD
+	w.mu.Unlock()
+	if got := w.prefetchWorkerCount(); got != 1 {
+		t.Fatalf("HDD 预列举并发期望为 1，实际=%d", got)
+	}
+	w.mu.Lock()
+	w.mediaType = disk.MediaTypeSSD
+	w.mu.Unlock()
+	if got := w.prefetchWorkerCount(); got != 4 {
+		t.Fatalf("SSD 预列举并发期望为 4，实际=%d", got)
+	}
+}

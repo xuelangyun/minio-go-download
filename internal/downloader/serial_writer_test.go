@@ -448,3 +448,74 @@ func TestSerialAffinityGroupAndStickyEpisodeScheduling(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseSerialWriterIfIdleAndActiveBufferDiskCount(t *testing.T) {
+	ar := &activeRun{
+		runID:   "run_buf_count",
+		workers: make(map[string]*DiskWorker),
+	}
+	newStub := func(uuid, state string) *DiskWorker {
+		w := NewDiskWorker(ar, model.DownloadRunDisk{
+			DiskUUID:     uuid,
+			Label:        uuid,
+			MountPoint:   t.TempDir(),
+			DataRoot:     t.TempDir(),
+			RuntimeState: state,
+		}, 0, 4, nil)
+		w.mu.Lock()
+		w.mediaType = disk.MediaTypeHDD
+		w.mu.Unlock()
+		ar.workers[uuid] = w
+		return w
+	}
+
+	wActive := newStub("d_active", model.DiskStateOnline)
+	wActive.mu.Lock()
+	wActive.queue = append(wActive.queue, model.DownloadRunItemView{ID: 1})
+	wActive.mu.Unlock()
+
+	wIdle := newStub("d_idle", model.DiskStateOnline)
+	wOffline := newStub("d_off", model.DiskStateOffline)
+	wFull := newStub("d_full", model.DiskStateFull)
+	_ = wOffline
+	_ = wFull
+
+	tuning := model.DownloadTuningConfig{
+		SerialWriteMode:    model.SerialWriteModeAuto,
+		DiskMemBufferMB:    256,
+		SerialFlushChunkMB: 32,
+	}
+
+	// 仅活跃盘与当前申请盘计入分母，OFFLINE/FULL/空闲无任务盘不稀释配额
+	if got := ar.activeBufferDiskCount("d_active"); got != 1 {
+		t.Fatalf("期望仅计入 1 块活跃盘，实际=%d", got)
+	}
+	if got := ar.activeBufferDiskCount("d_idle"); got != 2 {
+		t.Fatalf("d_idle 申请缓冲时期望分母为 2，实际=%d", got)
+	}
+
+	// 空闲 ONLINE 盘获取缓冲后无任务时必须自动释放，且可按需再次重建
+	if sw := wIdle.acquireSerialWriter(tuning); sw == nil {
+		t.Fatalf("wIdle acquireSerialWriter 不应返回 nil")
+	}
+	if !wIdle.releaseSerialWriterIfIdle() {
+		t.Fatalf("空闲无任务盘应释放 serialWriter")
+	}
+	telAfter := wIdle.SampleTelemetry(time.Now())
+	if telAfter.SerialWriteActive || telAfter.BufferCapBytes != 0 {
+		t.Fatalf("释放后遥测应清空缓冲状态: %+v", telAfter)
+	}
+	if sw := wIdle.acquireSerialWriter(tuning); sw == nil {
+		t.Fatalf("释放后再次申请应能按需重建 serialWriter")
+	}
+	defer wIdle.stopSerialWriter()
+
+	// 有队列的活跃盘绝不能误释放正在使用的 serialWriter
+	if sw := wActive.acquireSerialWriter(tuning); sw == nil {
+		t.Fatalf("wActive acquireSerialWriter 不应返回 nil")
+	}
+	defer wActive.stopSerialWriter()
+	if wActive.releaseSerialWriterIfIdle() {
+		t.Fatalf("仍有待下队列的活跃盘不应释放 serialWriter")
+	}
+}

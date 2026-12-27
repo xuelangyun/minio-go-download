@@ -96,6 +96,39 @@ func maxInt64Zero(v int64) int64 {
 	return v
 }
 
+// activeBufferDiskCount 统计当前批次中实际占用或即将占用串行写缓冲池的活跃在线盘数（排除历史 OFFLINE/FULL/空闲盘）。
+func (ar *activeRun) activeBufferDiskCount(includingDiskUUID string) int {
+	if ar == nil {
+		return 1
+	}
+	ar.mu.Lock()
+	workers := make([]*DiskWorker, 0, len(ar.workers))
+	for _, wk := range ar.workers {
+		if wk != nil {
+			workers = append(workers, wk)
+		}
+	}
+	ar.mu.Unlock()
+
+	if len(workers) == 0 {
+		if cnt := int(ar.workerCount.Load()); cnt > 0 {
+			return cnt
+		}
+		return 1
+	}
+
+	active := 0
+	for _, wk := range workers {
+		if wk.diskUUID == includingDiskUUID || wk.isActiveBufferConsumer() {
+			active++
+		}
+	}
+	if active < 1 {
+		return 1
+	}
+	return active
+}
+
 func (ar *activeRun) unassignedTotalLocked() int64 {
 	return int64(len(ar.unassignedQueue)) + ar.unassignedDBCount
 }
