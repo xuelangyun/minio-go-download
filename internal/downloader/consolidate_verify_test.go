@@ -707,3 +707,65 @@ func TestVerifyRunDataCancelGuardConsolidationLockEmptyDirAndUnassignedCount(t *
 		t.Fatalf("深核应检出 0 字节空目录为 SizeMismatch 且 AllPassed=false，实际=%+v", report)
 	}
 }
+
+func TestConsolidation3GiBBudgetAndQuotaReservation(t *testing.T) {
+	if consolidateMaxMemBudget != 3*1024*1024*1024 {
+		t.Fatalf("期望归类内存上限为 3 GiB，实际=%d", consolidateMaxMemBudget)
+	}
+	defBudget := defaultConsolidateMemBudget()
+	if defBudget < consolidateMinMemBudget || defBudget > consolidateMaxMemBudget {
+		t.Fatalf("默认归类内存预算 %d 超出 [%d, %d] 范围", defBudget, consolidateMinMemBudget, consolidateMaxMemBudget)
+	}
+
+	tmp := t.TempDir()
+	srcRoot := filepath.Join(tmp, "src_budget")
+	const miB = 1024 * 1024
+	// 5 MiB（大于 6 MiB 预算的一半但小于等于 6 MiB）应走内存缓冲；7 MiB 应降级流式
+	writeEpisodePayload(t, srcRoot, "task_m/ep_5m", "a.bin", 5*miB, 1)
+	writeEpisodePayload(t, srcRoot, "task_m/ep_7m", "b.bin", 7*miB, 2)
+
+	job := &consolidateJob{
+		memBudget: 6 * miB,
+		disks: map[string]*consolidateDiskRuntime{
+			"src_u": {info: consolidateDiskInfo{diskUUID: "src_u", dataRoot: srcRoot}},
+		},
+	}
+	job.memCond = sync.NewCond(&job.memMu)
+
+	p5, err := job.readEpisodeToMemory(context.Background(), &consolidatePlannedItem{srcDiskUUID: "src_u"}, filepath.Join(srcRoot, "task_m", "ep_5m"))
+	if err != nil {
+		t.Fatalf("读取 5 MiB Episode 失败: %v", err)
+	}
+	if p5.streamMode {
+		t.Fatalf("5 MiB Episode 未超出 6 MiB 预算上限，应走内存缓冲而非降级流式")
+	}
+
+	// 验证并发第 2 个 5 MiB 预留会被严格阻塞，直到 p5 释放
+	secondAcquired := make(chan struct{})
+	go func() {
+		if err := job.reserveMemQuota(context.Background(), 5*miB); err == nil {
+			close(secondAcquired)
+		}
+	}()
+	select {
+	case <-secondAcquired:
+		t.Fatalf("在 p5(5 MiB) 未释放前，第 2 个 5 MiB 配额不应绕过 6 MiB 预算上限")
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	job.releasePayloadMemory(&p5)
+	select {
+	case <-secondAcquired:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("p5 释放后第 2 个预留请求应在 1s 内唤醒")
+	}
+	job.releasePayloadMemory(&bufferedEpisodePayload{reservedBytes: 5 * miB})
+
+	p7, err := job.readEpisodeToMemory(context.Background(), &consolidatePlannedItem{srcDiskUUID: "src_u"}, filepath.Join(srcRoot, "task_m", "ep_7m"))
+	if err != nil {
+		t.Fatalf("读取 7 MiB Episode 失败: %v", err)
+	}
+	if !p7.streamMode {
+		t.Fatalf("7 MiB Episode 超出 6 MiB 预算上限，应自动降级流式模式")
+	}
+}

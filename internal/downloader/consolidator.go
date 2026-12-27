@@ -24,7 +24,7 @@ const (
 	consolidateStageDirName = ".consolidate_staging"
 	consolidateStreamBufSz  = 4 * 1024 * 1024 // 单块读/写缓冲尺寸 4 MiB
 	consolidateMinMemBudget = 256 * 1024 * 1024
-	consolidateMaxMemBudget = 1024 * 1024 * 1024
+	consolidateMaxMemBudget = 3 * 1024 * 1024 * 1024 // 归类内存缓冲上限 3 GiB
 )
 
 // consolidateChunkPool 复用 4 MiB 归类读写分块切片，减少高频大对象 GC 抖动。
@@ -104,12 +104,13 @@ type bufferedEpisodeFile struct {
 
 // bufferedEpisodePayload 供源盘读协程传递给目标盘写协程的单条 Episode 载荷。
 type bufferedEpisodePayload struct {
-	item        *consolidatePlannedItem // 对应计划项
-	srcDir      string                  // 源盘 Episode 完整目录
-	files       []bufferedEpisodeFile   // 已读入内存的文件列表
-	totalBytes  int64                   // 本条实际字节总量
-	streamMode  bool                    // 超出半数内存预算时降级为大块流式读写
-	streamFiles []string                // 流式模式相对路径列表
+	item          *consolidatePlannedItem // 对应计划项
+	srcDir        string                  // 源盘 Episode 完整目录
+	files         []bufferedEpisodeFile   // 已读入内存的文件列表
+	totalBytes    int64                   // 本条实际字节总量
+	reservedBytes int64                   // 已在全局内存配额中预留的字节数
+	streamMode    bool                    // 超出归类内存预算上限时降级为大块流式读写
+	streamFiles   []string                // 流式模式相对路径列表
 }
 
 // consolidateDiskRuntime 单盘归类执行期间实时状态。
@@ -152,6 +153,7 @@ type consolidateJob struct {
 	parallelPairs int
 	memBudget     int64
 	memUsed       atomic.Int64
+	memReserved   int64
 	memMu         sync.Mutex
 	memCond       *sync.Cond
 	startedAt     time.Time
@@ -326,7 +328,7 @@ func (m *Manager) shutdownConsolidation() {
 	}
 }
 
-// defaultConsolidateMemBudget 根据宿主物理内存计算归类缓冲内存预算（256 MiB ~ 1 GiB）。
+// defaultConsolidateMemBudget 根据宿主物理内存计算归类缓冲内存预算（256 MiB ~ 3 GiB）。
 func defaultConsolidateMemBudget() int64 {
 	totalRAM := totalSystemMemoryBytes()
 	if totalRAM <= 0 {
@@ -1572,8 +1574,9 @@ func (w *consolidateStreamProgressWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// waitMemQuota 在全局归类内存预算紧张时阻塞等待写端释放缓冲，并响应 batchCtx 取消即刻唤醒。
-func (j *consolidateJob) waitMemQuota(ctx context.Context, needBytes int64) error {
+// reserveMemQuota 在全局归类内存预算内原子预留配额；紧张时阻塞等待写端释放缓冲，并响应 batchCtx 取消即刻唤醒。
+// 通过 memReserved 在锁内串行化记账，杜绝 2 路并发读协程同时通过检查而突破预算上限。
+func (j *consolidateJob) reserveMemQuota(ctx context.Context, needBytes int64) error {
 	if needBytes <= 0 || j.memBudget <= 0 || j.memCond == nil {
 		return ctx.Err()
 	}
@@ -1586,10 +1589,14 @@ func (j *consolidateJob) waitMemQuota(ctx context.Context, needBytes int64) erro
 
 	j.memMu.Lock()
 	defer j.memMu.Unlock()
-	for j.memUsed.Load() > 0 && j.memUsed.Load()+needBytes > j.memBudget && ctx.Err() == nil {
+	for j.memReserved > 0 && j.memReserved+needBytes > j.memBudget && ctx.Err() == nil {
 		j.memCond.Wait()
 	}
-	return ctx.Err()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	j.memReserved += needBytes
+	return nil
 }
 
 // executePairBatch 对单对不相交的 (源盘 -> 目标盘) 执行「突发读入内存 -> 顺序暂存落盘 -> 原子重命名提交 -> 串行删源」。
@@ -1864,10 +1871,10 @@ func (j *consolidateJob) readEpisodeToMemory(
 	}
 	payload.totalBytes = totalBytes
 
-	// 当单条 Episode 超过可用内存预算的一半时，降级为大块流式读写模式以杜绝内存溢出
-	memLimit := j.memBudget / 2
+	// 单条 Episode 不超过归类内存预算上限时进入内存缓冲，超出上限自动降级为大块流式读写以防 OOM
+	memLimit := j.memBudget
 	if memLimit <= 0 {
-		memLimit = consolidateMinMemBudget / 2
+		memLimit = consolidateMinMemBudget
 	}
 	if totalBytes > memLimit {
 		payload.streamMode = true
@@ -1878,11 +1885,12 @@ func (j *consolidateJob) readEpisodeToMemory(
 		return payload, nil
 	}
 
-	// 全局有界内存背压等待，避免多对并发与通道缓冲叠加突破预算上限
+	// 全局有界内存背压预留，避免多对并发与通道缓冲叠加突破预算上限
 	if totalBytes > 0 {
-		if wErr := j.waitMemQuota(ctx, totalBytes); wErr != nil {
+		if wErr := j.reserveMemQuota(ctx, totalBytes); wErr != nil {
 			return payload, wErr
 		}
+		payload.reservedBytes = totalBytes
 	}
 
 	payload.files = make([]bufferedEpisodeFile, 0, len(entries))
@@ -1981,11 +1989,20 @@ func (j *consolidateJob) releasePayloadMemory(payload *bufferedEpisodePayload) {
 	payload.files = nil
 	if freed > 0 {
 		addClampedAtomic(&j.memUsed, -freed)
-		if j.memCond != nil {
-			j.memMu.Lock()
-			j.memCond.Broadcast()
-			j.memMu.Unlock()
+	}
+	if payload.reservedBytes > 0 || freed > 0 {
+		j.memMu.Lock()
+		if payload.reservedBytes > 0 {
+			j.memReserved -= payload.reservedBytes
+			if j.memReserved < 0 {
+				j.memReserved = 0
+			}
+			payload.reservedBytes = 0
 		}
+		if j.memCond != nil {
+			j.memCond.Broadcast()
+		}
+		j.memMu.Unlock()
 	}
 }
 
