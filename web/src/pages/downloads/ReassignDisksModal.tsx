@@ -19,8 +19,43 @@ import type { DownloadRunDisk } from '../../types/download';
 import type { ActiveRunTelemetry } from '../../types/telemetry';
 import { BytesText } from '../../components/BytesText';
 
-const EMPTY_ACTIVE_RUNS: ActiveRunTelemetry[] = [];
 const OVERSUBSCRIBE_TOLERANCE_BYTES = 1024 * 1024 * 1024; // 1 GiB
+
+/** 仅提取其他活跃批次拓扑变化签名，隔离 500ms 速率跳动避免弹窗选盘时高频重渲染 */
+function selectOtherRunsDiskSignature(runs: ActiveRunTelemetry[], currentRunId: string): string {
+  const parts: string[] = [];
+  for (const r of runs) {
+    if (r.run_id === currentRunId) continue;
+    const busyDisks: string[] = [];
+    for (const d of r.disks ?? []) {
+      if (d.runtime_state === 'ONLINE' || d.runtime_state === 'WAITING_RECONNECT') {
+        busyDisks.push(d.disk_uuid);
+      }
+    }
+    if (busyDisks.length > 0) {
+      parts.push(`${r.run_id}\t${r.run_name}\t${busyDisks.join(',')}`);
+    }
+  }
+  return parts.join('\n');
+}
+
+/** 仅提取当前批次单盘状态与待分配/超配离散签名，避免纯速率跳动干扰弹窗交互 */
+function selectCurrentRunModalSignature(runs: ActiveRunTelemetry[], currentRunId: string): string {
+  const cur = runs.find((r) => r.run_id === currentRunId);
+  if (!cur) return '';
+  const diskParts = (cur.disks ?? []).map((d) => {
+    const remNeed = Math.max(0, (d.assigned_bytes ?? 0) - (d.written_bytes ?? 0));
+    const usable = d.free_bytes > 0 ? Math.max(0, d.free_bytes - (d.reserve_bytes ?? 0)) : 0;
+    const overBytes =
+      d.runtime_state === 'ONLINE' && d.free_bytes > 0 && remNeed > usable + OVERSUBSCRIBE_TOLERANCE_BYTES
+        ? remNeed - usable
+        : 0;
+    return `${d.disk_uuid}\t${d.label}\t${d.runtime_state}\t${overBytes}`;
+  });
+  const unassignedItems = typeof cur.unassigned_items === 'number' ? Math.max(0, cur.unassigned_items) : -1;
+  const unassignedBytes = typeof cur.unassigned_bytes === 'number' ? Math.max(0, cur.unassigned_bytes) : -1;
+  return `${unassignedItems}\t${unassignedBytes}\n${diskParts.join('\n')}`;
+}
 
 /** 恢复并重分配选盘弹窗属性 */
 export interface ReassignDisksModalProps {
@@ -68,10 +103,15 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = React.memo(
   const [loading, setLoading] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
 
-  // 仅弹窗打开时订阅活跃批次遥测，避免关闭状态下随 500ms SSE 产生多余重渲染
-  const activeRuns = useTelemetryStore((s) => (open ? s.activeRuns : EMPTY_ACTIVE_RUNS));
+  // 仅在弹窗打开时订阅稳定拓扑签名，关闭态 0 重渲染且打开选盘期间不被 500ms 速率跳动打断
+  const otherRunsSig = useTelemetryStore((s) =>
+    open ? selectOtherRunsDiskSignature(s.activeRuns, runId) : '',
+  );
+  const currentRunSig = useTelemetryStore((s) =>
+    open ? selectCurrentRunModalSignature(s.activeRuns, runId) : '',
+  );
 
-  // 统计哪些磁盘正被其他运行中的批次使用（用于标黄防误选），以及当前批次的实时单盘状态、待分配与超配统计
+  // 基于离散拓扑签名统计其他批次占用盘、当前批次单盘状态、待分配与超配统计
   const {
     busyByOtherRuns,
     liveBoundStateMap,
@@ -81,47 +121,52 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = React.memo(
     oversubscribedBytes,
   } = React.useMemo(() => {
     const busy: Record<string, string[]> = {};
-    const liveBound: Record<string, string> = {};
-    let curLiveRun: ActiveRunTelemetry | null = null;
-    for (const r of activeRuns) {
-      if (r.run_id === runId) {
-        curLiveRun = r;
-        for (const d of r.disks ?? []) {
-          liveBound[d.disk_uuid] = d.runtime_state;
-        }
-        continue;
-      }
-      for (const d of r.disks ?? []) {
-        if (d.runtime_state === 'ONLINE' || d.runtime_state === 'WAITING_RECONNECT') {
-          if (!busy[d.disk_uuid]) {
-            busy[d.disk_uuid] = [];
+    if (otherRunsSig) {
+      for (const line of otherRunsSig.split('\n')) {
+        const [, rName, uuidList] = line.split('\t');
+        if (!uuidList) continue;
+        for (const du of uuidList.split(',')) {
+          if (!du) continue;
+          if (!busy[du]) {
+            busy[du] = [];
           }
-          busy[d.disk_uuid].push(r.run_name);
+          busy[du].push(rName);
         }
       }
     }
-    const diskList = curLiveRun?.disks ?? boundDisks;
-    const totalItems = curLiveRun?.total_items ?? fallbackTotalItems;
-    const expectedBytes = curLiveRun?.expected_bytes ?? fallbackExpectedBytes;
-    const assignedItemsSum = diskList.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
-    const assignedBytesSum = diskList.reduce((acc, d) => acc + (d.assigned_bytes ?? 0), 0);
-    const liveUnassignedItems =
-      curLiveRun && typeof curLiveRun.unassigned_items === 'number' ? curLiveRun.unassigned_items : null;
-    const liveUnassignedBytes =
-      curLiveRun && typeof curLiveRun.unassigned_bytes === 'number' ? curLiveRun.unassigned_bytes : null;
 
+    const liveBound: Record<string, string> = {};
     const overList: Array<{ label: string; overflowBytes: number }> = [];
     let overBytes = 0;
-    for (const d of curLiveRun?.disks ?? []) {
-      if (d.runtime_state !== 'ONLINE' || d.free_bytes <= 0) continue;
-      const remNeed = Math.max(0, (d.assigned_bytes ?? 0) - (d.written_bytes ?? 0));
-      const usable = Math.max(0, d.free_bytes - (d.reserve_bytes ?? 0));
-      if (remNeed > usable + OVERSUBSCRIBE_TOLERANCE_BYTES) {
-        const diff = remNeed - usable;
-        overList.push({ label: d.label, overflowBytes: diff });
-        overBytes += diff;
+    let liveUnassignedItems: number | null = null;
+    let liveUnassignedBytes: number | null = null;
+
+    if (currentRunSig) {
+      const lines = currentRunSig.split('\n');
+      const [uItemsStr, uBytesStr] = (lines[0] ?? '').split('\t');
+      const parsedItems = Number(uItemsStr);
+      const parsedBytes = Number(uBytesStr);
+      if (!Number.isNaN(parsedItems) && parsedItems >= 0) {
+        liveUnassignedItems = parsedItems;
+      }
+      if (!Number.isNaN(parsedBytes) && parsedBytes >= 0) {
+        liveUnassignedBytes = parsedBytes;
+      }
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line) continue;
+        const [du, lbl, st, overStr] = line.split('\t');
+        liveBound[du] = st;
+        const diff = Number(overStr);
+        if (!Number.isNaN(diff) && diff > 0) {
+          overList.push({ label: lbl, overflowBytes: diff });
+          overBytes += diff;
+        }
       }
     }
+
+    const assignedItemsSum = boundDisks.reduce((acc, d) => acc + (d.assigned_items ?? 0), 0);
+    const assignedBytesSum = boundDisks.reduce((acc, d) => acc + (d.assigned_bytes ?? 0), 0);
 
     return {
       busyByOtherRuns: busy,
@@ -131,19 +176,19 @@ export const ReassignDisksModal: React.FC<ReassignDisksModalProps> = React.memo(
           ? Math.max(0, liveUnassignedItems)
           : typeof fallbackUnassignedItems === 'number'
             ? Math.max(0, fallbackUnassignedItems)
-            : Math.max(0, totalItems - assignedItemsSum),
+            : Math.max(0, fallbackTotalItems - assignedItemsSum),
       unassignedBytes:
         liveUnassignedBytes !== null
           ? Math.max(0, liveUnassignedBytes)
           : typeof fallbackUnassignedBytes === 'number'
             ? Math.max(0, fallbackUnassignedBytes)
-            : Math.max(0, expectedBytes - assignedBytesSum),
+            : Math.max(0, fallbackExpectedBytes - assignedBytesSum),
       oversubscribedDisks: overList,
       oversubscribedBytes: overBytes,
     };
   }, [
-    activeRuns,
-    runId,
+    otherRunsSig,
+    currentRunSig,
     boundDisks,
     fallbackTotalItems,
     fallbackExpectedBytes,

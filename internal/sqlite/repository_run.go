@@ -1121,45 +1121,136 @@ type diskAggregateRow struct {
 	writtenBytes   int64
 }
 
-// queryAndSyncRunDisksTx 在事务内以单次 GROUP BY 扫描完成批次总计与各盘统计，避免多盘 4N 次相关子查询全扫。
-func queryAndSyncRunDisksTx(ctx context.Context, tx *sql.Tx, runID string) (runAggregateStats, error) {
-	rows, err := tx.QueryContext(ctx, `
+// runStatsSnapshot 单次覆盖索引扫描得到的批次及各绑定盘聚合统计快照。
+type runStatsSnapshot struct {
+	agg     runAggregateStats           // 全批次汇总计数与已落盘字节
+	perDisk map[string]diskAggregateRow // 各已分配磁盘汇总计数与字节
+}
+
+// queryRunStatsSnapshot 使用覆盖索引单次 GROUP BY 计算批次与各盘统计，避免事务内长时间持有写锁。
+func queryRunStatsSnapshot(ctx context.Context, db *sql.DB, runID string) (runStatsSnapshot, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT
 			assigned_disk_uuid,
+			status,
 			COUNT(1),
-			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(expected_bytes), 0),
 			COALESCE(SUM(actual_bytes), 0)
 		FROM download_run_items
 		WHERE run_id = ?
-		GROUP BY assigned_disk_uuid
+		GROUP BY assigned_disk_uuid, status
+	`, runID)
+	if err != nil {
+		return runStatsSnapshot{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	snap := runStatsSnapshot{
+		perDisk: make(map[string]diskAggregateRow),
+	}
+	for rows.Next() {
+		var du, status string
+		var cnt, expBytes, actBytes int64
+		if err := rows.Scan(&du, &status, &cnt, &expBytes, &actBytes); err != nil {
+			return runStatsSnapshot{}, err
+		}
+		var comp, skip, fail int64
+		switch status {
+		case model.ItemStatusCompleted:
+			comp = cnt
+		case model.ItemStatusSkippedEmpty:
+			skip = cnt
+		case model.ItemStatusFailed:
+			fail = cnt
+		}
+		snap.agg.completed += comp
+		snap.agg.skipped += skip
+		snap.agg.failed += fail
+		snap.agg.downloadedBytes += actBytes
+		if du != "" {
+			cur := snap.perDisk[du]
+			cur.assignedItems += cnt
+			cur.completedItems += comp + skip
+			cur.assignedBytes += expBytes
+			cur.writtenBytes += actBytes
+			snap.perDisk[du] = cur
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return runStatsSnapshot{}, err
+	}
+	return snap, nil
+}
+
+// applyRunDiskStatsTx 将已聚合的各盘统计写回 download_run_disks（事务内仅更新少量盘记录）。
+func applyRunDiskStatsTx(ctx context.Context, tx *sql.Tx, runID string, snap runStatsSnapshot) error {
+	// 先清零未命中任何明细的绑定盘统计，再逐盘更新有效计数
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_disks
+		SET assigned_items = 0, completed_items = 0, assigned_bytes = 0, written_bytes = 0
+		WHERE run_id = ?
+	`, runID); err != nil {
+		return err
+	}
+	for du, ds := range snap.perDisk {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE download_run_disks
+			SET assigned_items = ?, completed_items = ?, assigned_bytes = ?, written_bytes = ?
+			WHERE run_id = ? AND disk_uuid = ?
+		`, ds.assignedItems, ds.completedItems, ds.assignedBytes, ds.writtenBytes, runID, du); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// queryAndSyncRunDisksTx 在事务内以覆盖索引单次 GROUP BY 扫描完成批次总计与各盘统计，避免多盘 4N 次相关子查询全扫。
+func queryAndSyncRunDisksTx(ctx context.Context, tx *sql.Tx, runID string) (runAggregateStats, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT
+			assigned_disk_uuid,
+			status,
+			COUNT(1),
+			COALESCE(SUM(expected_bytes), 0),
+			COALESCE(SUM(actual_bytes), 0)
+		FROM download_run_items
+		WHERE run_id = ?
+		GROUP BY assigned_disk_uuid, status
 	`, runID)
 	if err != nil {
 		return runAggregateStats{}, err
 	}
 
-	var agg runAggregateStats
-	perDisk := make(map[string]diskAggregateRow)
+	snap := runStatsSnapshot{
+		perDisk: make(map[string]diskAggregateRow),
+	}
 	for rows.Next() {
-		var du string
-		var cnt, comp, skip, fail, expBytes, actBytes int64
-		if err := rows.Scan(&du, &cnt, &comp, &skip, &fail, &expBytes, &actBytes); err != nil {
+		var du, status string
+		var cnt, expBytes, actBytes int64
+		if err := rows.Scan(&du, &status, &cnt, &expBytes, &actBytes); err != nil {
 			_ = rows.Close()
 			return runAggregateStats{}, err
 		}
-		agg.completed += comp
-		agg.skipped += skip
-		agg.failed += fail
-		agg.downloadedBytes += actBytes
+		var comp, skip, fail int64
+		switch status {
+		case model.ItemStatusCompleted:
+			comp = cnt
+		case model.ItemStatusSkippedEmpty:
+			skip = cnt
+		case model.ItemStatusFailed:
+			fail = cnt
+		}
+		snap.agg.completed += comp
+		snap.agg.skipped += skip
+		snap.agg.failed += fail
+		snap.agg.downloadedBytes += actBytes
 		if du != "" {
-			perDisk[du] = diskAggregateRow{
-				assignedItems:  cnt,
-				completedItems: comp + skip,
-				assignedBytes:  expBytes,
-				writtenBytes:   actBytes,
-			}
+			cur := snap.perDisk[du]
+			cur.assignedItems += cnt
+			cur.completedItems += comp + skip
+			cur.assignedBytes += expBytes
+			cur.writtenBytes += actBytes
+			snap.perDisk[du] = cur
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -1168,37 +1259,30 @@ func queryAndSyncRunDisksTx(ctx context.Context, tx *sql.Tx, runID string) (runA
 	if err := rows.Err(); err != nil {
 		return runAggregateStats{}, err
 	}
-
-	// 先清零未命中任何明细的绑定盘统计，再逐盘更新有效计数
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE download_run_disks
-		SET assigned_items = 0, completed_items = 0, assigned_bytes = 0, written_bytes = 0
-		WHERE run_id = ?
-	`, runID); err != nil {
+	if err := applyRunDiskStatsTx(ctx, tx, runID, snap); err != nil {
 		return runAggregateStats{}, err
 	}
-	for du, ds := range perDisk {
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE download_run_disks
-			SET assigned_items = ?, completed_items = ?, assigned_bytes = ?, written_bytes = ?
-			WHERE run_id = ? AND disk_uuid = ?
-		`, ds.assignedItems, ds.completedItems, ds.assignedBytes, ds.writtenBytes, runID, du); err != nil {
-			return runAggregateStats{}, err
-		}
-	}
-	return agg, nil
+	return snap.agg, nil
 }
 
-// SyncDownloadRunStats 根据明细表聚合刷新批次与各绑定盘计数。
+// SyncDownloadRunStats 根据明细表覆盖索引在只读连接聚合后，以极短写事务刷新批次与各绑定盘计数。
 func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastError string, finished bool) error {
+	queryDB := s.readDB
+	if queryDB == nil {
+		queryDB = s.writeDB
+	}
+	snap, err := queryRunStatsSnapshot(ctx, queryDB, runID)
+	if err != nil {
+		return err
+	}
+
 	tx, err := s.writeDB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	agg, err := queryAndSyncRunDisksTx(ctx, tx, runID)
-	if err != nil {
+	if err := applyRunDiskStatsTx(ctx, tx, runID, snap); err != nil {
 		return err
 	}
 
@@ -1213,7 +1297,7 @@ func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastErr
 			downloaded_bytes = ?, last_error = ?,
 			finished_at = CASE WHEN ? != '' THEN ? ELSE finished_at END
 		WHERE run_id = ?
-	`, status, agg.completed, agg.skipped, agg.failed, agg.downloadedBytes, lastError, finishedAt, finishedAt, runID)
+	`, status, snap.agg.completed, snap.agg.skipped, snap.agg.failed, snap.agg.downloadedBytes, lastError, finishedAt, finishedAt, runID)
 	if err != nil {
 		return err
 	}

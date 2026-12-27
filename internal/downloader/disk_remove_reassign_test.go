@@ -987,8 +987,14 @@ func TestIdleOnlineWorkerSampleTelemetryDetectsSwappedDiskAndMarksOffline(t *tes
 		t.Fatal(err)
 	}
 
-	// 3. 推进超过 3 秒空闲复核窗口后采样：应自动转 OFFLINE，且不再错显新盘空间与 IO
-	telAfter := w.SampleTelemetry(t0.Add(idleMountVerifyInterval + time.Second))
+	// 3. 推进超过 3 秒空闲复核窗口后触发异步挂载身份校验，轮询等待其完成且不阻塞当前采样帧
+	verifyAt := t0.Add(idleMountVerifyInterval + time.Second)
+	telAfter := w.SampleTelemetry(verifyAt)
+	deadline := time.Now().Add(2 * time.Second)
+	for telAfter.RuntimeState != model.DiskStateOffline && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		telAfter = w.SampleTelemetry(verifyAt.Add(time.Second))
+	}
 	if telAfter.RuntimeState != model.DiskStateOffline {
 		t.Fatalf("同挂载点换盘后空闲盘应自动转为 OFFLINE，实际=%+v", telAfter)
 	}

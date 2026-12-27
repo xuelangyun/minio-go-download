@@ -58,16 +58,17 @@ const SSE_STALE_FRAME_TIMEOUT_MS = 10000;
 /** 前台看门狗巡检周期（毫秒） */
 const SSE_WATCHDOG_INTERVAL_MS = 3000;
 
-/** 独立的顶部实时总吞吐标签：隔离 500ms 速率变化，避免触发顶层 App 与全页重渲染 */
+/** 独立的顶部实时总吞吐标签：量化到 0.1 MB/s，速率稳定时零重渲染且不穿透 App */
 const HeaderThroughputTag: React.FC = React.memo(() => {
   const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
-  const totalSpeed = useTelemetryStore((s) =>
-    s.activeRuns.reduce((acc, r) => acc + r.total_speed_mbps, 0),
-  );
+  const totalSpeedRounded = useTelemetryStore((s) => {
+    const sum = s.activeRuns.reduce((acc, r) => acc + r.total_speed_mbps, 0);
+    return Math.round(sum * 10) / 10;
+  });
   if (activeRunsCount === 0) return null;
   return (
     <Tag color="blue" className="tabular-nums">
-      实时总吞吐：{totalSpeed.toFixed(1)} MB/s
+      实时总吞吐：{totalSpeedRounded.toFixed(1)} MB/s
     </Tag>
   );
 });

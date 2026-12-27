@@ -23,6 +23,8 @@ const (
 	diskQueueRefillLowWater = 200
 	// idleMountVerifyInterval 运行中已下完队列的空闲 ONLINE 盘低频复核挂载与身份的周期，防止直接同挂载点换盘后错显新盘指标。
 	idleMountVerifyInterval = 3 * time.Second
+	// diskSpaceCacheTTL 遥测空间水位缓存有效期（仅影响监控展示，写盘防满盘检查仍实时执行）。
+	diskSpaceCacheTTL = 2 * time.Second
 )
 
 // diskEvictRequest 人工热移出单盘并改派其未完成项的同步请求。
@@ -65,6 +67,10 @@ type DiskWorker struct {
 	activeStartBytes      int64     // 本盘最近一次进入 ONLINE 时的累计已写字节基线
 	lastIdleVerifyAt      time.Time // 空闲 ONLINE / FULL / PAUSED 盘最近一次低频复核挂载完整性与身份的时刻
 	lastIdleVerifyFailed  bool      // 最近一次低频复核是否失败（用于 PAUSED 盘在复核间隔内持续抑制误采新盘空间/IO）
+	cachedTotalBytes      int64     // 遥测缓存的磁盘总容量字节
+	cachedFreeBytes       int64     // 遥测缓存的磁盘剩余空间字节
+	spaceSampledAt        time.Time // 最近一次采样空间水位的时间
+	idleVerifyRunning     atomic.Bool // 空闲盘异步挂载校验防重标志
 	queue                 []model.DownloadRunItemView
 	inFlight              map[int64]model.DownloadRunItemView
 	queuedIDs             map[int64]struct{}
@@ -448,6 +454,7 @@ func (w *DiskWorker) Resume() error {
 		w.activeStartedAt = time.Now()
 		w.activeStartBytes = w.writtenBytes.Load()
 		w.lastIdleVerifyFailed = false
+		w.spaceSampledAt = time.Time{}
 		w.lastError = ""
 		w.mu.Unlock()
 
@@ -569,6 +576,7 @@ func (w *DiskWorker) EvictPending(ctx context.Context, reason string, skipCSVExp
 		}
 		pending := w.drainPendingItems(true)
 		w.exportAndCleanupOnEvict(mp, dr, devID, skipCSVExport)
+		w.stopSerialWriter()
 		return pending, nil
 	}
 
@@ -613,6 +621,7 @@ func (w *DiskWorker) exportAndCleanupOnEvict(mp, dr string, devID uint64, skipCS
 		}
 	}
 	cleanupRunStagingDir(dr, w.run.runID)
+	w.stopSerialWriter()
 }
 
 // Enqueue 追加改派或重试的 episode 到本盘队列并唤醒工作协程。
@@ -1207,6 +1216,7 @@ func (w *DiskWorker) CleanupRunStagingDir() {
 		}
 	}
 	cleanupRunStagingDir(dr, w.run.runID)
+	w.stopSerialWriter()
 }
 
 // StateSnapshot 返回当前单盘状态、挂载路径与错误。
@@ -1336,30 +1346,30 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 			remainSec = rem
 		}
 	}
+	// 遥测空间水位缓存 2s，且空闲盘挂载身份复核改为异步执行，避免单个慢盘/休眠 USB 盘拖死全局 500ms SSE 推送
+	cachedTotal := w.cachedTotalBytes
+	cachedFree := w.cachedFreeBytes
+	needSpaceRefresh := w.spaceSampledAt.IsZero() || now.Sub(w.spaceSampledAt) >= diskSpaceCacheTTL
 	w.mu.Unlock()
 
-	// 运行中批次里空闲/已满/暂停盘低频复核设备号与盘根身份，防止同挂载点换新盘后错显新盘空间与 IO：
-	// - ONLINE 空闲盘与 FULL 满盘（队列均已空）检测到换盘直接转 OFFLINE；
-	// - PAUSED 盘保留队列状态，但持续抑制 GetDiskSpace / IO 采样避免误显新盘容量。
-	if needIdleVerify {
-		if vErr := w.VerifyMountAndIdentity(); vErr != nil {
-			mountIdentityValid = false
-			w.mu.Lock()
-			w.lastIdleVerifyFailed = true
-			w.mu.Unlock()
-			if state == model.DiskStateOnline || state == model.DiskStateFull {
-				offlineReason := fmt.Sprintf("检测到原盘已卸载或同挂载点已换新盘: %v", vErr)
-				if w.markIdleOrFullOffline(offlineReason) {
-					state = model.DiskStateOffline
-					lastErr = offlineReason
+	if needIdleVerify && w.idleVerifyRunning.CompareAndSwap(false, true) {
+		verifyState := state
+		go func() {
+			defer w.idleVerifyRunning.Store(false)
+			if vErr := w.VerifyMountAndIdentity(); vErr != nil {
+				w.mu.Lock()
+				w.lastIdleVerifyFailed = true
+				w.mu.Unlock()
+				if verifyState == model.DiskStateOnline || verifyState == model.DiskStateFull {
+					offlineReason := fmt.Sprintf("检测到原盘已卸载或同挂载点已换新盘: %v", vErr)
+					w.markIdleOrFullOffline(offlineReason)
 				}
+				return
 			}
-		} else {
-			mountIdentityValid = true
 			w.mu.Lock()
 			w.lastIdleVerifyFailed = false
 			w.mu.Unlock()
-		}
+		}()
 	}
 
 	var bufUsed, bufCap, serialPending int64
@@ -1387,10 +1397,19 @@ func (w *DiskWorker) SampleTelemetry(now time.Time) model.DiskTelemetry {
 	var totalBytes, freeBytes int64
 	var ioStats *model.DiskIOStats
 	if mountIdentityValid && (state == model.DiskStateOnline || state == model.DiskStatePaused || state == model.DiskStateFull) {
-		if sp, err := disk.GetDiskSpace(mp); err == nil {
-			totalBytes = sp.TotalBytes
-			freeBytes = sp.FreeBytes
+		if needSpaceRefresh {
+			if sp, err := disk.GetDiskSpace(mp); err == nil {
+				cachedTotal = sp.TotalBytes
+				cachedFree = sp.FreeBytes
+				w.mu.Lock()
+				w.cachedTotalBytes = sp.TotalBytes
+				w.cachedFreeBytes = sp.FreeBytes
+				w.spaceSampledAt = now
+				w.mu.Unlock()
+			}
 		}
+		totalBytes = cachedTotal
+		freeBytes = cachedFree
 		if w.ioMon != nil {
 			ioStats = w.ioMon.Sample("worker:"+w.diskUUID, mp, now)
 		}
@@ -2065,6 +2084,7 @@ func (w *DiskWorker) tryReconnectOnce(ctx context.Context) bool {
 	w.state = model.DiskStateOnline
 	w.activeStartedAt = time.Now()
 	w.activeStartBytes = w.writtenBytes.Load()
+	w.spaceSampledAt = time.Time{}
 	w.lastError = ""
 	// 将刚才中断的 inFlight 项放回队列头部优先续写，保住任务同盘亲和性
 	restored := make([]model.DownloadRunItemView, 0, len(w.inFlight))

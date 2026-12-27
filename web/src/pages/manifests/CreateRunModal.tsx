@@ -137,6 +137,15 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
     return m;
   }, [disks]);
 
+  // 实时汇总已勾选磁盘总可用额度，提前暴露与清单预估大小的容量缺口
+  const selectedUsableBytes = React.useMemo(
+    () => selectedUuids.reduce((acc, id) => acc + (diskMap[id]?.usable_bytes ?? 0), 0),
+    [selectedUuids, diskMap],
+  );
+  const manifestExpectedBytes = manifest?.total_expected_size ?? 0;
+  const capacityShortfallBytes = Math.max(0, manifestExpectedBytes - selectedUsableBytes);
+  const startBlockedByUnassigned = Boolean(preview && preview.unassigned_items > 0 && !allowPartial);
+
   const previewColumns: ColumnsType<DiskPlanSummary> = [
     { title: 'SSD', dataIndex: 'label', key: 'label', width: 140 },
     { title: '挂载点', dataIndex: 'mount_point', key: 'mount_point', width: 120 },
@@ -199,7 +208,7 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
           type="primary"
           icon={<RocketOutlined />}
           loading={starting}
-          disabled={selectedUuids.length === 0}
+          disabled={selectedUuids.length === 0 || startBlockedByUnassigned}
           onClick={() => void handleStart()}
         >
           创建并立即启动
@@ -248,13 +257,27 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
         <Divider style={{ margin: '6px 0' }} />
 
         <div>
-          <Typography.Text strong>选择参与本次下载的在线 SSD（按从上到下优先级分配）：</Typography.Text>
+          <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
+            <Typography.Text strong>选择参与本次下载的在线磁盘（按从上到下优先级分配）：</Typography.Text>
+            {selectedUuids.length > 0 && manifestExpectedBytes > 0 ? (
+              <Space size={6} className="tabular-nums">
+                <Tag color={capacityShortfallBytes > 0 ? 'warning' : 'success'} style={{ marginInlineEnd: 0 }}>
+                  已选可用 <BytesText bytes={selectedUsableBytes} /> / 清单预估 <BytesText bytes={manifestExpectedBytes} />
+                </Tag>
+                {capacityShortfallBytes > 0 ? (
+                  <Tag color="error" style={{ marginInlineEnd: 0 }}>
+                    预计缺口 <BytesText bytes={capacityShortfallBytes} />
+                  </Tag>
+                ) : null}
+              </Space>
+            ) : null}
+          </Space>
           {disks.length === 0 ? (
             <Alert
               style={{ marginTop: 8 }}
               type="warning"
               showIcon
-              message="尚未注册任何 SSD，请先前往「磁盘管理」扫描并注册可用 SSD。"
+              message="尚未注册任何磁盘，请先前往「磁盘管理」扫描并注册可用磁盘。"
             />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
@@ -370,7 +393,7 @@ export const CreateRunModal: React.FC<CreateRunModalProps> = ({ manifest, onClos
                 type="success"
                 showIcon
                 style={{ marginBottom: 8 }}
-                message="所选 SSD 可用空间充足，全部 episode 已完成原子级分盘规划（单条 episode 绝不拆盘）。"
+                message="所选磁盘可用空间充足，全部 episode 已完成原子级分盘规划（单条 episode 绝不拆盘）。"
               />
             )}
 

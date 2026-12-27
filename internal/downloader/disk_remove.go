@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"minio-downloader/internal/disk"
@@ -268,7 +269,11 @@ func (m *Manager) deleteDiskCompletedDataAndCollectReset(
 		return out, fmt.Errorf("检查同盘其他批次引用目录失败: %w", err)
 	}
 	var cursorID int64
+	parentDirs := make(map[string]struct{})
 	for {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		page, err := m.store.FetchDiskNonPendingItemsPage(ctx, runID, diskUUID, cursorID, diskQueuePageSize)
 		if err != nil {
 			return out, fmt.Errorf("读取该盘历史条目失败: %w", err)
@@ -277,6 +282,9 @@ func (m *Manager) deleteDiskCompletedDataAndCollectReset(
 			break
 		}
 		for _, it := range page {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
 			if it.ID > cursorID {
 				cursorID = it.ID
 			}
@@ -292,7 +300,7 @@ func (m *Manager) deleteDiskCompletedDataAndCollectReset(
 						out.deleteErrors = append(out.deleteErrors, fmt.Sprintf("%s: %v", it.EpisodeID, rmErr))
 						continue
 					}
-					cleanupEmptyParentsUpToRoot(filepath.Dir(targetDir), dataRoot)
+					parentDirs[filepath.Dir(targetDir)] = struct{}{}
 					out.deletedCompletedItems++
 					out.deletedCompletedBytes += it.ActualBytes
 				}
@@ -318,6 +326,20 @@ func (m *Manager) deleteDiskCompletedDataAndCollectReset(
 		}
 		if len(page) < diskQueuePageSize {
 			break
+		}
+	}
+
+	// 按路径长度降序去重清理空父目录，避免同任务组数千条记录重复触发必然失败的 rmdir 系统调用
+	if len(parentDirs) > 0 {
+		dirs := make([]string, 0, len(parentDirs))
+		for d := range parentDirs {
+			dirs = append(dirs, d)
+		}
+		sort.Slice(dirs, func(i, j int) bool {
+			return len(dirs[i]) > len(dirs[j])
+		})
+		for _, d := range dirs {
+			cleanupEmptyParentsUpToRoot(d, dataRoot)
 		}
 	}
 

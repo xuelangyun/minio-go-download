@@ -80,13 +80,80 @@ function readDiskViewModePref(): DiskViewMode {
   }
 }
 
-/** 独立的 500ms SSE 状态徽章，避免 lastTimestampMs 跳动引发整页与明细表重渲染 */
+const SSE_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
+  hour12: false,
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+/** 比较单盘持久化详情与 task_groups 是否实质一致，未变化时复用旧对象引用保护 React.memo */
+function isRunDiskEqual(prev: DownloadRunDisk, next: DownloadRunDisk): boolean {
+  if (
+    prev.disk_uuid !== next.disk_uuid ||
+    prev.label !== next.label ||
+    prev.mount_point !== next.mount_point ||
+    prev.data_root !== next.data_root ||
+    prev.priority_order !== next.priority_order ||
+    prev.runtime_state !== next.runtime_state ||
+    prev.assigned_items !== next.assigned_items ||
+    prev.completed_items !== next.completed_items ||
+    prev.assigned_bytes !== next.assigned_bytes ||
+    prev.written_bytes !== next.written_bytes ||
+    prev.disk_online !== next.disk_online ||
+    prev.disk_offline_reason !== next.disk_offline_reason
+  ) {
+    return false;
+  }
+  const pg = prev.task_groups ?? [];
+  const ng = next.task_groups ?? [];
+  if (pg.length !== ng.length) return false;
+  for (let i = 0; i < pg.length; i++) {
+    if (
+      pg[i].task_group !== ng[i].task_group ||
+      pg[i].item_count !== ng[i].item_count ||
+      pg[i].expected_bytes !== ng[i].expected_bytes
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 合并新详情并按盘复用未变更对象引用，避免单盘操作击穿其余磁盘卡片 memo */
+function mergeStableRunDetail(prev: DownloadRunDetail | null, next: DownloadRunDetail): DownloadRunDetail {
+  if (!prev || prev.run.run_id !== next.run.run_id) {
+    return next;
+  }
+  const prevByUuid = new Map<string, DownloadRunDisk>();
+  for (const d of prev.disks) {
+    prevByUuid.set(d.disk_uuid, d);
+  }
+  let anyChanged = prev.disks.length !== next.disks.length;
+  const mergedDisks = next.disks.map((nd, idx) => {
+    const pd = prevByUuid.get(nd.disk_uuid);
+    if (pd && isRunDiskEqual(pd, nd)) {
+      if (prev.disks[idx]?.disk_uuid !== nd.disk_uuid) {
+        anyChanged = true;
+      }
+      return pd;
+    }
+    anyChanged = true;
+    return nd;
+  });
+  return {
+    ...next,
+    disks: anyChanged ? mergedDisks : prev.disks,
+  };
+}
+
+/** 独立的 SSE 状态徽章（按秒量化订阅并复用格式器，降低无意义重渲染） */
 const SseRefreshBadge: React.FC = React.memo(() => {
   const sseConnected = useTelemetryStore((s) => s.connected);
-  const lastTelemetryMs = useTelemetryStore((s) => s.lastTimestampMs);
-  const timeText = lastTelemetryMs
-    ? new Date(lastTelemetryMs).toLocaleTimeString('zh-CN', { hour12: false })
-    : '';
+  const lastTelemetrySec = useTelemetryStore((s) =>
+    s.lastTimestampMs > 0 ? Math.floor(s.lastTimestampMs / 1000) : 0,
+  );
+  const timeText = lastTelemetrySec > 0 ? SSE_TIME_FORMATTER.format(new Date(lastTelemetrySec * 1000)) : '';
   return (
     <Tag color={sseConnected ? 'success' : 'warning'} className="tabular-nums" style={{ marginInlineEnd: 0 }}>
       {sseConnected ? `0.5s 实时${timeText ? ` · ${timeText}` : ''}` : '重连中...'}
@@ -288,7 +355,7 @@ export const DownloadsPage: React.FC = () => {
     }
     try {
       const d = await fetchDownloadRunDetail(activeRunId);
-      setDetail(d);
+      setDetail((prev) => mergeStableRunDetail(prev, d));
     } catch {
       // 忽略瞬时刷新错误
     }

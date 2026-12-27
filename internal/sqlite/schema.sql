@@ -155,5 +155,7 @@ CREATE TABLE IF NOT EXISTS download_run_items (
 );
 CREATE INDEX IF NOT EXISTS idx_run_items_dispatch
   ON download_run_items (run_id, status, assigned_disk_uuid, id);
+CREATE INDEX IF NOT EXISTS idx_run_items_disk_stats
+  ON download_run_items (run_id, assigned_disk_uuid, status, expected_bytes, actual_bytes);
 CREATE INDEX IF NOT EXISTS idx_run_items_manifest_item
   ON download_run_items (manifest_item_id);

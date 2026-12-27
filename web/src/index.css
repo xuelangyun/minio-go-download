@@ -222,6 +222,7 @@ body,
   border-radius: 8px;
   background: var(--surface-elevated);
   border: 1px solid var(--border-subtle);
+  contain: layout style paint;
 }
 
 .disk-summary-header {
@@ -266,6 +267,7 @@ body,
   border-radius: 6px;
   background: var(--surface-muted);
   border: 1px solid var(--border-subtle);
+  contain: layout style paint;
 }
 
 .disk-summary-card-head,
@@ -341,6 +343,7 @@ body,
   height: 100%;
   display: flex;
   flex-direction: column;
+  contain: layout style paint;
 }
 
 .disk-card-article > .ant-card {
