@@ -126,6 +126,7 @@ type DiskTaskGroupReportRow struct {
 type ConsolidatePlanRequest struct {
 	RunID          string   `json:"run_id"`                     // 目标下载批次 ID
 	ExtraDiskUUIDs []string `json:"extra_disk_uuids,omitempty"` // 额外加入承接归类数据的已注册在线磁盘 UUID
+	SelectedGroups []string `json:"selected_groups,omitempty"`  // 限定参与重算规划的任务组列表（空表示全部跨盘拆分组）
 	ParallelPairs  int      `json:"parallel_pairs,omitempty"`   // 不相交磁盘对并发链路数（1~2，默认 1）
 }
 
@@ -139,36 +140,40 @@ type ConsolidateGroupSourceSlice struct {
 
 // ConsolidateGroupPlan 单个任务组的跨盘归类移动计划（按搬移字节量升序排列）。
 type ConsolidateGroupPlan struct {
-	TaskGroup      string                        `json:"task_group"`      // 任务分组名
-	TotalItems     int64                         `json:"total_items"`     // 在线盘合计已完成条数
-	TotalBytes     int64                         `json:"total_bytes"`     // 在线盘合计已完成字节数
-	OriginalDisks  int                           `json:"original_disks"`  // 归类前分布的在线盘数
-	TargetDiskUUID string                        `json:"target_disk_uuid"`// 目标聚拢盘 UUID
-	TargetLabel    string                        `json:"target_label"`    // 目标聚拢盘备注名
-	MoveItems      int64                         `json:"move_items"`      // 需搬移条数
-	MoveBytes      int64                         `json:"move_bytes"`      // 需搬移字节数
-	FullyMerged    bool                          `json:"fully_merged"`    // 是否达成 100% 单盘聚拢
-	Sources        []ConsolidateGroupSourceSlice `json:"sources"`         // 各源盘待移出碎片列表
+	TaskGroup            string                        `json:"task_group"`                       // 任务分组名
+	TotalItems           int64                         `json:"total_items"`                      // 在线盘合计已完成条数
+	TotalBytes           int64                         `json:"total_bytes"`                      // 在线盘合计已完成字节数
+	OriginalDisks        int                           `json:"original_disks"`                   // 归类前分布的在线盘数
+	TargetDiskUUID       string                        `json:"target_disk_uuid"`                 // 目标聚拢盘 UUID
+	TargetLabel          string                        `json:"target_label"`                     // 目标聚拢盘备注名
+	MoveItems            int64                         `json:"move_items"`                       // 需搬移条数
+	MoveBytes            int64                         `json:"move_bytes"`                       // 需搬移字节数
+	FullyMerged          bool                          `json:"fully_merged"`                     // 是否达成 100% 单盘聚拢
+	ReassignPendingItems int64                         `json:"reassign_pending_items,omitempty"` // 可随同改派至目标盘的同组未下载条数
+	ReassignPendingBytes int64                         `json:"reassign_pending_bytes,omitempty"` // 可随同改派的未下载预估字节
+	Sources              []ConsolidateGroupSourceSlice `json:"sources"`                          // 各源盘待移出碎片列表
 }
 
 // ConsolidateDiskPlanSummary 归类计划中的单盘空间与任务数前后对比摘要。
 type ConsolidateDiskPlanSummary struct {
-	DiskUUID       string `json:"disk_uuid"`        // 磁盘 UUID
-	Label          string `json:"label"`            // 磁盘备注名
-	MountPoint     string `json:"mount_point"`      // 挂载点
-	DataRoot       string `json:"data_root"`        // 数据根目录
-	MediaType      string `json:"media_type"`       // 介质类型（SSD/HDD）
-	IsExtraDisk    bool   `json:"is_extra_disk"`    // 是否为本次额外接入的空闲盘
-	FreeBytes      int64  `json:"free_bytes"`       // 当前物理剩余字节
-	ReserveBytes   int64  `json:"reserve_bytes"`    // 安全预留字节
-	UsableBytes    int64  `json:"usable_bytes"`     // 当前可写入预算字节
-	MoveInItems    int64  `json:"move_in_items"`    // 计划移入条数
-	MoveInBytes    int64  `json:"move_in_bytes"`    // 计划移入字节数
-	MoveOutItems   int64  `json:"move_out_items"`   // 计划移出条数
-	MoveOutBytes   int64  `json:"move_out_bytes"`   // 计划移出字节数
-	ProjectedFree  int64  `json:"projected_free"`   // 预计完成后剩余字节
-	GroupsBefore   int    `json:"groups_before"`    // 归类前任务组数
-	GroupsAfter    int    `json:"groups_after"`     // 归类后预计任务组数
+	DiskUUID       string `json:"disk_uuid"`                  // 磁盘 UUID
+	Label          string `json:"label"`                      // 磁盘备注名
+	MountPoint     string `json:"mount_point"`                // 挂载点
+	DataRoot       string `json:"data_root"`                  // 数据根目录
+	MediaType      string `json:"media_type"`                 // 介质类型（SSD/HDD）
+	IsExtraDisk    bool   `json:"is_extra_disk"`              // 是否为本次额外接入的空闲盘
+	FreeBytes      int64  `json:"free_bytes"`                 // 当前物理剩余字节
+	ReserveBytes   int64  `json:"reserve_bytes"`              // 安全预留字节
+	PendingBytes   int64  `json:"pending_bytes,omitempty"`    // 本批次该盘尚未下载的待处理预估字节
+	UsableBytes    int64  `json:"usable_bytes"`               // 当前可写入预算字节（已扣预留与本批次待下）
+	MoveInItems    int64  `json:"move_in_items"`              // 计划移入条数
+	MoveInBytes    int64  `json:"move_in_bytes"`              // 计划移入字节数
+	MoveOutItems   int64  `json:"move_out_items"`             // 计划移出条数
+	MoveOutBytes   int64  `json:"move_out_bytes"`             // 计划移出字节数
+	SharedOutBytes int64  `json:"shared_out_bytes,omitempty"` // 计划移出中因其他批次共享而不删除源目录的字节数
+	ProjectedFree  int64  `json:"projected_free"`             // 预计完成后剩余字节
+	GroupsBefore   int    `json:"groups_before"`              // 归类前任务组数
+	GroupsAfter    int    `json:"groups_after"`               // 归类后预计任务组数
 }
 
 // ConsolidatePlanPreview 盘间任务归类预演报告。
@@ -248,8 +253,9 @@ type ConsolidationJobTelemetry struct {
 	ETASeconds     int64                        `json:"eta_seconds"`     // 预计剩余秒数（-1 表示未知）
 	CurrentStep    string                       `json:"current_step"`    // 当前执行阶段摘要
 	LastError      string                       `json:"last_error"`      // 最近错误信息
-	StartedAt      string                       `json:"started_at"`      // 启动时间 RFC3339
-	FinishedAt     string                       `json:"finished_at"`     // 结束时间 RFC3339
-	Disks          []ConsolidationDiskTelemetry `json:"disks"`           // 各参与盘实时状态
-	Groups         []ConsolidationGroupProgress `json:"groups"`          // 各任务组进度列表
+	StartedAt         string                       `json:"started_at"`                    // 启动时间 RFC3339
+	FinishedAt        string                       `json:"finished_at"`                   // 结束时间 RFC3339
+	EmptiedDiskLabels []string                     `json:"emptied_disk_labels,omitempty"` // 归类完成后本批次数据已全部迁空的源盘备注名列表
+	Disks             []ConsolidationDiskTelemetry `json:"disks"`                         // 各参与盘实时状态
+	Groups            []ConsolidationGroupProgress `json:"groups"`                        // 各任务组进度列表
 }

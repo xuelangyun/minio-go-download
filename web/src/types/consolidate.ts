@@ -156,6 +156,8 @@ export interface ConsolidatePlanRequest {
   run_id: string;
   /** 额外加入承接归类数据的在线磁盘 UUID */
   extra_disk_uuids?: string[];
+  /** 限定参与重算规划的任务组列表（空表示全部跨盘拆分组） */
+  selected_groups?: string[];
   /** 不相交磁盘对并发链路数（1~2） */
   parallel_pairs?: number;
 }
@@ -192,6 +194,10 @@ export interface ConsolidateGroupPlan {
   move_bytes: number;
   /** 是否达成 100% 单盘聚拢 */
   fully_merged: boolean;
+  /** 可随同改派至目标盘的同组未下载条数 */
+  reassign_pending_items?: number;
+  /** 可随同改派的未下载预估字节 */
+  reassign_pending_bytes?: number;
   /** 各源盘待移出碎片列表 */
   sources: ConsolidateGroupSourceSlice[];
 }
@@ -214,7 +220,9 @@ export interface ConsolidateDiskPlanSummary {
   free_bytes: number;
   /** 安全预留字节 */
   reserve_bytes: number;
-  /** 当前可用预算字节 */
+  /** 本批次该盘尚未下载的待处理预估字节 */
+  pending_bytes?: number;
+  /** 当前可用预算字节（已扣预留与本批次待下） */
   usable_bytes: number;
   /** 计划移入条数 */
   move_in_items: number;
@@ -224,6 +232,8 @@ export interface ConsolidateDiskPlanSummary {
   move_out_items: number;
   /** 计划移出字节数 */
   move_out_bytes: number;
+  /** 计划移出中因其他批次共享而不删除源目录的字节数 */
+  shared_out_bytes?: number;
   /** 预计完成后剩余字节 */
   projected_free: number;
   /** 归类前任务组数 */
@@ -372,6 +382,8 @@ export interface ConsolidationJobTelemetry {
   started_at: string;
   /** 结束时间 */
   finished_at: string;
+  /** 归类完成后本批次数据已全部迁空的源盘备注名列表 */
+  emptied_disk_labels?: string[];
   /** 各参与盘实时状态 */
   disks: ConsolidationDiskTelemetry[];
   /** 各任务组执行进度 */

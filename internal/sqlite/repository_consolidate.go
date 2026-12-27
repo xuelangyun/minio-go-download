@@ -186,16 +186,44 @@ func (s *Store) GetDiskConsolidationMoveTraffic(ctx context.Context, runID strin
 	return out, rows.Err()
 }
 
+// SharedDiskGroupStat 单盘某 task_group 中被同盘其他未取消批次共享引用的统计。
+type SharedDiskGroupStat struct {
+	DiskUUID    string // 磁盘 UUID
+	TaskGroup   string // 任务分组名
+	SharedItems int64  // 共享引用条数
+	SharedBytes int64  // 不可删除源目录的有效字节数
+}
+
+// PendingDiskGroupStat 单盘某 task_group 尚未落盘完成（PENDING/DOWNLOADING）的统计。
+type PendingDiskGroupStat struct {
+	DiskUUID      string // 磁盘 UUID
+	TaskGroup     string // 任务分组名
+	ItemCount     int64  // 未完成条数
+	ExpectedBytes int64  // 未完成预估字节数
+}
+
+// ReassignPendingGroupInput 归类完成后协同改派同组 PENDING 条目的输入参数。
+type ReassignPendingGroupInput struct {
+	RunID            string // 下载批次 ID
+	TaskGroup        string // 任务分组名
+	SrcDiskUUID      string // 源盘 UUID
+	DstDiskUUID      string // 目标盘 UUID
+	DstMountPoint    string // 目标盘挂载点
+	DstDataRoot      string // 目标盘数据根目录
+	MaxExpectedBytes int64  // 本次允许改派的最大预估字节预算
+}
+
 // ListMovedOutRelPaths 列出批次中每一条目前不处于原移出源盘的归类记录，供核对检测源盘是否残留重复目录。
 func (s *Store) ListMovedOutRelPaths(ctx context.Context, runID string) ([]MovedOutRelPathRow, error) {
 	rows, err := s.readDB.QueryContext(ctx, `
-		SELECT DISTINCT l.run_item_id, mi.episode_id, l.task_group, l.local_rel_path,
-			l.src_disk_uuid, i.assigned_disk_uuid, l.actual_bytes
+		SELECT l.run_item_id, MAX(mi.episode_id), MAX(l.task_group), MAX(l.local_rel_path),
+			l.src_disk_uuid, MAX(i.assigned_disk_uuid), MAX(l.actual_bytes)
 		FROM consolidation_move_logs l
 		JOIN download_run_items i ON i.id = l.run_item_id
 		JOIN manifest_items mi ON mi.id = i.manifest_item_id
 		WHERE l.run_id = ? AND i.assigned_disk_uuid <> l.src_disk_uuid
-		ORDER BY l.src_disk_uuid ASC, l.local_rel_path ASC
+		GROUP BY l.run_item_id, l.src_disk_uuid
+		ORDER BY l.src_disk_uuid ASC, MAX(l.local_rel_path) ASC
 	`, runID)
 	if err != nil {
 		return nil, err
@@ -344,4 +372,260 @@ func (s *Store) CommitConsolidatedEpisodeMove(ctx context.Context, in CommitEpis
 	}
 
 	return tx.Commit()
+}
+
+// ListSharedCompletedGroupStatsByDisk 聚合本批次各盘各 task_group 中被同盘其他未取消批次共享引用的 COMPLETED 统计。
+func (s *Store) ListSharedCompletedGroupStatsByDisk(ctx context.Context, runID string) ([]SharedDiskGroupStat, error) {
+	var otherCount int64
+	if err := s.readDB.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM download_runs WHERE run_id <> ? AND status <> 'CANCELLED'
+	`, runID).Scan(&otherCount); err != nil {
+		return nil, err
+	}
+	if otherCount == 0 {
+		return nil, nil
+	}
+
+	type diskRelKey struct {
+		diskUUID string
+		relPath  string
+	}
+	sharedSet := make(map[diskRelKey]struct{})
+	otherRows, err := s.readDB.QueryContext(ctx, `
+		SELECT DISTINCT i.assigned_disk_uuid, mi.local_rel_path
+		FROM download_run_items i
+		JOIN download_runs r ON r.run_id = i.run_id
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id <> ? AND r.status <> 'CANCELLED'
+			AND i.status = 'COMPLETED' AND i.assigned_disk_uuid <> '' AND mi.local_rel_path <> ''
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	for otherRows.Next() {
+		var du, rel string
+		if err := otherRows.Scan(&du, &rel); err != nil {
+			_ = otherRows.Close()
+			return nil, err
+		}
+		sharedSet[diskRelKey{diskUUID: du, relPath: rel}] = struct{}{}
+	}
+	if err := otherRows.Close(); err != nil {
+		return nil, err
+	}
+	if err := otherRows.Err(); err != nil {
+		return nil, err
+	}
+	if len(sharedSet) == 0 {
+		return nil, nil
+	}
+
+	type diskGroupKey struct {
+		diskUUID  string
+		taskGroup string
+	}
+	agg := make(map[diskGroupKey]*SharedDiskGroupStat)
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT i.assigned_disk_uuid, COALESCE(NULLIF(mi.task_group, ''), '(未分组)'),
+			mi.local_rel_path,
+			CASE WHEN i.actual_bytes > 0 THEN i.actual_bytes ELSE i.expected_bytes END
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status = 'COMPLETED' AND i.assigned_disk_uuid <> '' AND mi.local_rel_path <> ''
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var du, tg, rel string
+		var effBytes int64
+		if err := rows.Scan(&du, &tg, &rel, &effBytes); err != nil {
+			return nil, err
+		}
+		if _, isShared := sharedSet[diskRelKey{diskUUID: du, relPath: rel}]; !isShared {
+			continue
+		}
+		if effBytes < 0 {
+			effBytes = 0
+		}
+		k := diskGroupKey{diskUUID: du, taskGroup: tg}
+		st, exists := agg[k]
+		if !exists {
+			st = &SharedDiskGroupStat{DiskUUID: du, TaskGroup: tg}
+			agg[k] = st
+		}
+		st.SharedItems++
+		st.SharedBytes += effBytes
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]SharedDiskGroupStat, 0, len(agg))
+	for _, st := range agg {
+		out = append(out, *st)
+	}
+	return out, nil
+}
+
+// ListPendingGroupStatsByDisk 聚合批次各盘各 task_group 尚未完成的 PENDING/DOWNLOADING 条数与预估字节。
+func (s *Store) ListPendingGroupStatsByDisk(ctx context.Context, runID string) ([]PendingDiskGroupStat, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT
+			i.assigned_disk_uuid,
+			COALESCE(NULLIF(mi.task_group, ''), '(未分组)'),
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN i.expected_bytes > 0 THEN i.expected_bytes ELSE 0 END), 0)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status IN ('PENDING', 'DOWNLOADING') AND i.assigned_disk_uuid <> ''
+		GROUP BY i.assigned_disk_uuid, COALESCE(NULLIF(mi.task_group, ''), '(未分组)')
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]PendingDiskGroupStat, 0)
+	for rows.Next() {
+		var st PendingDiskGroupStat
+		if err := rows.Scan(&st.DiskUUID, &st.TaskGroup, &st.ItemCount, &st.ExpectedBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// ReassignPendingGroupItemsOnConsolidate 在源盘某 task_group 已完成项全部迁空后，按目标盘剩余预算协同改派同组 PENDING 条目。
+func (s *Store) ReassignPendingGroupItemsOnConsolidate(ctx context.Context, in ReassignPendingGroupInput) (int64, int64, error) {
+	if in.MaxExpectedBytes <= 0 || in.SrcDiskUUID == "" || in.DstDiskUUID == "" || in.SrcDiskUUID == in.DstDiskUUID {
+		return 0, 0, nil
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var remainCompleted int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(1)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status = 'COMPLETED' AND i.assigned_disk_uuid = ?
+			AND COALESCE(NULLIF(mi.task_group, ''), '(未分组)') = ?
+	`, in.RunID, in.SrcDiskUUID, in.TaskGroup).Scan(&remainCompleted); err != nil {
+		return 0, 0, err
+	}
+	if remainCompleted > 0 {
+		return 0, 0, nil
+	}
+
+	type pendingPick struct {
+		itemID   int64
+		expBytes int64
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT i.id, i.expected_bytes
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status = 'PENDING' AND i.assigned_disk_uuid = ?
+			AND COALESCE(NULLIF(mi.task_group, ''), '(未分组)') = ?
+		ORDER BY i.id ASC
+	`, in.RunID, in.SrcDiskUUID, in.TaskGroup)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	picks := make([]pendingPick, 0)
+	var accBytes int64
+	for rows.Next() {
+		var id, exp int64
+		if err := rows.Scan(&id, &exp); err != nil {
+			_ = rows.Close()
+			return 0, 0, err
+		}
+		effExp := exp
+		if effExp < 0 {
+			effExp = 0
+		}
+		if accBytes+effExp > in.MaxExpectedBytes {
+			continue
+		}
+		accBytes += effExp
+		picks = append(picks, pendingPick{itemID: id, expBytes: effExp})
+	}
+	if err := rows.Close(); err != nil {
+		return 0, 0, err
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, err
+	}
+	if len(picks) == 0 {
+		return 0, 0, nil
+	}
+
+	// 确保目标盘已在 download_run_disks 注册
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO download_run_disks (
+			run_id, disk_uuid, mount_point, data_root, priority_order,
+			runtime_state, assigned_items, completed_items, assigned_bytes, written_bytes
+		) VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(priority_order), -1) + 1 FROM download_run_disks WHERE run_id = ?), 'ONLINE', 0, 0, 0, 0)
+		ON CONFLICT(run_id, disk_uuid) DO UPDATE SET
+			mount_point = excluded.mount_point,
+			data_root   = excluded.data_root
+	`, in.RunID, in.DstDiskUUID, in.DstMountPoint, in.DstDataRoot, in.RunID); err != nil {
+		return 0, 0, err
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE download_run_items
+		SET assigned_disk_uuid = ?, reassign_count = reassign_count + 1, updated_at = ?
+		WHERE id = ? AND run_id = ? AND status = 'PENDING' AND assigned_disk_uuid = ?
+	`)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	now := nowRFC3339()
+	var movedItems, movedBytes int64
+	for _, p := range picks {
+		res, execErr := stmt.ExecContext(ctx, in.DstDiskUUID, now, p.itemID, in.RunID, in.SrcDiskUUID)
+		if execErr != nil {
+			return 0, 0, execErr
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			movedItems++
+			movedBytes += p.expBytes
+		}
+	}
+	if movedItems == 0 {
+		return 0, 0, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_disks
+		SET assigned_items = MAX(0, assigned_items - ?),
+			assigned_bytes = MAX(0, assigned_bytes - ?)
+		WHERE run_id = ? AND disk_uuid = ?
+	`, movedItems, movedBytes, in.RunID, in.SrcDiskUUID); err != nil {
+		return 0, 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_disks
+		SET assigned_items = assigned_items + ?,
+			assigned_bytes = assigned_bytes + ?
+		WHERE run_id = ? AND disk_uuid = ?
+	`, movedItems, movedBytes, in.RunID, in.DstDiskUUID); err != nil {
+		return 0, 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return movedItems, movedBytes, nil
 }

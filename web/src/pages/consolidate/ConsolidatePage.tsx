@@ -3,27 +3,19 @@ import {
   Alert,
   Button,
   Card,
-  Col,
   Empty,
-  Popconfirm,
-  Progress,
-  Row,
   Select,
   Space,
-  Statistic,
   Table,
   Tag,
-  Tooltip,
   message,
 } from 'antd';
 import {
   ExperimentOutlined,
   FileExcelOutlined,
-  PauseCircleOutlined,
   PlayCircleOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
-  StopOutlined,
   SwapOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
@@ -47,35 +39,193 @@ import type {
   ConsolidateDiskPlanSummary,
   ConsolidateGroupPlan,
   ConsolidatePlanPreview,
-  ConsolidationDiskTelemetry,
-  ConsolidationGroupProgress,
   ConsolidationJobTelemetry,
 } from '../../types/consolidate';
 import type { RegisteredDiskView } from '../../types/disk';
 import type { DownloadRunDetail, DownloadRunSummary } from '../../types/download';
 import { BytesText, formatBytes } from '../../components/BytesText';
-import { DurationText } from '../../components/DurationText';
 import { StatusTag, getStatusLabel } from '../../components/StatusTag';
 import { VerifyRunModal } from '../downloads/VerifyRunModal';
+import { ConsolidationLiveMonitor } from './ConsolidationLiveMonitor';
 
-const ROLE_META: Readonly<Record<string, { label: string; color: string }>> = {
-  IDLE: { label: '空闲待命', color: 'default' },
-  READING: { label: '读入内存', color: 'processing' },
-  WRITING: { label: '顺序落盘', color: 'purple' },
-};
+/** 归类计划单盘空间前后对比表格列（模块级常量避免无意义重建） */
+const DISK_PLAN_COLUMNS: ColumnsType<ConsolidateDiskPlanSummary> = [
+  {
+    title: '磁盘名称',
+    key: 'label',
+    width: 210,
+    render: (_, d) => (
+      <Space size={4}>
+        <strong>{d.label}</strong>
+        {d.is_extra_disk ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>新加</Tag> : null}
+        {d.media_type === 'HDD' ? <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag> : null}
+      </Space>
+    ),
+  },
+  { title: '挂载点', dataIndex: 'mount_point', key: 'mount_point', width: 130, ellipsis: true },
+  {
+    title: '可用预算（扣预留与待下）',
+    key: 'usable_bytes',
+    width: 170,
+    render: (_, d) => (
+      <div className="tabular-nums">
+        <BytesText bytes={d.usable_bytes} />
+        {d.pending_bytes && d.pending_bytes > 0 ? (
+          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+            含待下预留 <BytesText bytes={d.pending_bytes} />
+          </div>
+        ) : null}
+      </div>
+    ),
+  },
+  {
+    title: '计划移入',
+    key: 'in',
+    width: 145,
+    render: (_, d) =>
+      d.move_in_items > 0 ? (
+        <span className="tabular-nums" style={{ color: '#722ed1' }}>
+          +{d.move_in_items} 条 (<BytesText bytes={d.move_in_bytes} />)
+        </span>
+      ) : '-',
+  },
+  {
+    title: '计划移出',
+    key: 'out',
+    width: 160,
+    render: (_, d) =>
+      d.move_out_items > 0 ? (
+        <div className="tabular-nums" style={{ color: '#1677ff' }}>
+          <div>-{d.move_out_items} 条 (<BytesText bytes={d.move_out_bytes} />)</div>
+          {d.shared_out_bytes && d.shared_out_bytes > 0 ? (
+            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+              共享保留 <BytesText bytes={d.shared_out_bytes} />
+            </div>
+          ) : null}
+        </div>
+      ) : '-',
+  },
+  {
+    title: '预计完成后剩余',
+    dataIndex: 'projected_free',
+    key: 'projected_free',
+    width: 130,
+    render: (v: number) => <span className="tabular-nums"><BytesText bytes={v} /></span>,
+  },
+  {
+    title: '任务组变化',
+    key: 'groups',
+    width: 110,
+    render: (_, d) => (
+      <span className="tabular-nums">
+        {d.groups_before} → <strong>{d.groups_after}</strong>
+      </span>
+    ),
+  },
+];
 
-const GROUP_STATE_META: Readonly<Record<string, { label: string; color: string }>> = {
-  PENDING: { label: '排队中', color: 'default' },
-  RUNNING: { label: '搬移中', color: 'processing' },
-  DONE: { label: '已完成', color: 'success' },
-  SKIPPED: { label: '已跳过', color: 'warning' },
-};
+/** 归类计划任务组表格列（模块级常量避免无意义重建） */
+const GROUP_PLAN_COLUMNS: ColumnsType<ConsolidateGroupPlan> = [
+  { title: '执行序', key: 'idx', width: 64, render: (_, __, i) => <span className="tabular-nums">{i + 1}</span> },
+  { title: '任务名称', dataIndex: 'task_group', key: 'task_group', width: 220, ellipsis: true },
+  {
+    title: '需搬移条数',
+    dataIndex: 'move_items',
+    key: 'move_items',
+    width: 115,
+    render: (_, g) => (
+      <div className="tabular-nums">
+        <div>{g.move_items.toLocaleString()}</div>
+        {g.reassign_pending_items && g.reassign_pending_items > 0 ? (
+          <div style={{ fontSize: 11, color: '#1677ff' }}>
+            +{g.reassign_pending_items} 待下改派
+          </div>
+        ) : null}
+      </div>
+    ),
+  },
+  {
+    title: '需搬移大小',
+    dataIndex: 'move_bytes',
+    key: 'move_bytes',
+    width: 115,
+    render: (v: number) => <strong className="tabular-nums"><BytesText bytes={v} /></strong>,
+  },
+  {
+    title: '聚拢目标盘',
+    dataIndex: 'target_label',
+    key: 'target_label',
+    width: 165,
+    ellipsis: true,
+  },
+  {
+    title: '效果',
+    key: 'merged',
+    width: 115,
+    render: (_, g) =>
+      g.fully_merged ? (
+        <Tag color="success" style={{ marginInlineEnd: 0 }}>100% 同盘</Tag>
+      ) : (
+        <Tag color="warning" style={{ marginInlineEnd: 0 }}>尽力聚拢</Tag>
+      ),
+  },
+  {
+    title: '移出源盘碎片明细',
+    key: 'sources',
+    render: (_, g) => (
+      <Space size={4} wrap>
+        {g.sources.map((s) => (
+          <Tag key={s.src_disk_uuid} style={{ marginInlineEnd: 0 }} className="tabular-nums">
+            {s.src_disk_label}: {s.item_count}条 (<BytesText bytes={s.total_bytes} />)
+          </Tag>
+        ))}
+      </Space>
+    ),
+  },
+];
+
+/** 判断取消勾选部分任务组后，已勾选任务对任一目标盘的累计移入量是否超出该盘初始可用预算 */
+function detectSubsetSpaceDependency(preview: ConsolidatePlanPreview, selectedGroups: string[]): string[] {
+  const selectedSet = new Set(selectedGroups);
+  if (selectedSet.size === preview.groups.length) {
+    return [];
+  }
+  const usableByDisk = new Map<string, number>();
+  const labelByDisk = new Map<string, string>();
+  for (const d of preview.disks) {
+    usableByDisk.set(d.disk_uuid, d.usable_bytes);
+    labelByDisk.set(d.disk_uuid, d.label);
+  }
+  const needByDisk = new Map<string, number>();
+  for (const g of preview.groups) {
+    if (!selectedSet.has(g.task_group)) continue;
+    needByDisk.set(g.target_disk_uuid, (needByDisk.get(g.target_disk_uuid) ?? 0) + g.move_bytes);
+  }
+  const depLabels: string[] = [];
+  needByDisk.forEach((need, diskUuid) => {
+    const usable = usableByDisk.get(diskUuid) ?? 0;
+    if (need > usable) {
+      depLabels.push(labelByDisk.get(diskUuid) || diskUuid);
+    }
+  });
+  return depLabels;
+}
 
 /** 独立功能页：已完成盘任务跨盘聚拢归类（内存缓冲流水线 + 单条原子提交 + 可视化路径/进度 + 可暂停/取消） */
 export const ConsolidatePage: React.FC = () => {
   const consolidateRunId = useAppStore((s) => s.consolidateRunId);
   const setConsolidateRunId = useAppStore((s) => s.setConsolidateRunId);
-  const liveJob = useTelemetryStore((s) => s.activeConsolidation);
+  // 仅订阅轻量级基础字符串与布尔状态，防止 500ms SSE 触发整页重渲染
+  const liveStatusKey = useTelemetryStore((s) =>
+    s.activeConsolidation
+      ? `${s.activeConsolidation.job_id}:${s.activeConsolidation.status}:${s.activeConsolidation.run_id}`
+      : '',
+  );
+  const isLiveLocked = useTelemetryStore(
+    (s) =>
+      s.activeConsolidation?.status === 'RUNNING' ||
+      s.activeConsolidation?.status === 'PAUSED',
+  );
 
   const [runs, setRuns] = React.useState<DownloadRunSummary[]>([]);
   const [detail, setDetail] = React.useState<DownloadRunDetail | null>(null);
@@ -91,8 +241,10 @@ export const ConsolidatePage: React.FC = () => {
   const [fallbackJob, setFallbackJob] = React.useState<ConsolidationJobTelemetry | null>(null);
   const [verifyOpen, setVerifyOpen] = React.useState(false);
 
-  const activeJob = liveJob ?? fallbackJob;
-  const isJobLocked = activeJob?.status === 'RUNNING' || activeJob?.status === 'PAUSED';
+  const prevLiveStatusRef = React.useRef('');
+  const isFallbackLocked =
+    !liveStatusKey && (fallbackJob?.status === 'RUNNING' || fallbackJob?.status === 'PAUSED');
+  const isJobLocked = isLiveLocked || isFallbackLocked;
 
   const loadBaseData = React.useCallback(async () => {
     try {
@@ -143,6 +295,22 @@ export const ConsolidatePage: React.FC = () => {
     void loadDetail();
   }, [consolidateRunId, loadDetail]);
 
+  // 归类作业状态切换为终态或暂停时自动刷新批次详情与磁盘列表，确保新加盘同步到核对弹窗
+  React.useEffect(() => {
+    const prev = prevLiveStatusRef.current;
+    prevLiveStatusRef.current = liveStatusKey;
+    if (!liveStatusKey || liveStatusKey === prev) return;
+    const parts = liveStatusKey.split(':');
+    const st = parts[1];
+    if (st === 'COMPLETED' || st === 'FAILED' || st === 'CANCELLED' || st === 'PAUSED') {
+      void Promise.all([
+        loadDetail(),
+        fetchDisks().then((res) => setAllDisks(res)).catch(() => undefined),
+        fetchDownloadRuns(1, 50, { hideCancelled: true }).then((res) => setRuns(res.items)).catch(() => undefined),
+      ]);
+    }
+  }, [liveStatusKey, loadDetail]);
+
   const boundSet = React.useMemo(
     () => new Set((detail?.disks ?? []).map((d) => d.disk_uuid)),
     [detail],
@@ -159,7 +327,7 @@ export const ConsolidatePage: React.FC = () => {
     [allDisks, boundSet],
   );
 
-  const handlePlan = async () => {
+  const handlePlan = React.useCallback(async (onlySelected?: string[]) => {
     if (!consolidateRunId) {
       message.warning('请先选择目标下载批次');
       return;
@@ -169,12 +337,13 @@ export const ConsolidatePage: React.FC = () => {
       const res = await planConsolidation({
         run_id: consolidateRunId,
         extra_disk_uuids: extraDiskUuids,
+        selected_groups: onlySelected && onlySelected.length > 0 ? onlySelected : undefined,
         parallel_pairs: parallelPairs,
       });
       setPreview(res);
       setSelectedGroups(res.groups.map((g) => g.task_group));
       if (res.groups.length === 0) {
-        message.success('当前所有在线盘任务已达最优同盘聚拢状态，无需移动');
+        message.success('当前所选范围已达最优同盘聚拢状态，无需移动');
       } else {
         message.success(`已生成归类计划：优先处理小任务，共 ${res.groups.length} 个任务组待归拢`);
       }
@@ -183,7 +352,7 @@ export const ConsolidatePage: React.FC = () => {
     } finally {
       setPlanning(false);
     }
-  };
+  }, [consolidateRunId, extraDiskUuids, parallelPairs]);
 
   const handleStart = async () => {
     if (!preview) return;
@@ -208,31 +377,35 @@ export const ConsolidatePage: React.FC = () => {
     }
   };
 
-  const handleJobAction = async (action: 'pause' | 'resume' | 'cancel') => {
-    if (!activeJob) return;
+  const handleJobAction = React.useCallback(async (action: 'pause' | 'resume' | 'cancel', jobId: string) => {
+    if (!jobId) return;
     setControlling(true);
     try {
       if (action === 'pause') {
-        await pauseConsolidationJob(activeJob.job_id);
+        await pauseConsolidationJob(jobId);
         message.info('已暂停归类作业（已成功移动项保留不动，随盘清单已同步）');
       } else if (action === 'resume') {
-        await resumeConsolidationJob(activeJob.job_id);
+        await resumeConsolidationJob(jobId);
         message.success('已继续执行剩余归类计划');
       } else {
-        await cancelConsolidationJob(activeJob.job_id);
+        await cancelConsolidationJob(jobId);
         message.warning('已取消归类作业（已成功移动项完整保留在目标盘，无数据丢失或重复）');
         setPreview(null);
         await loadDetail();
+      }
+      const latest = await fetchCurrentConsolidationJob().catch(() => null);
+      if (latest) {
+        setFallbackJob(latest);
       }
     } catch (err) {
       message.error(err instanceof Error ? err.message : '操作归类作业失败');
     } finally {
       setControlling(false);
     }
-  };
+  }, [loadDetail]);
 
   const handleExportExcel = async () => {
-    const targetRunId = activeJob?.run_id || consolidateRunId;
+    const targetRunId = consolidateRunId;
     if (!targetRunId) return;
     setExporting(true);
     try {
@@ -245,9 +418,11 @@ export const ConsolidatePage: React.FC = () => {
     }
   };
 
-  // 计算勾选任务组的汇总条数与大小
+  // 计算勾选任务组的汇总条数、大小及是否依赖未勾选组先腾出空间
   const selectedStats = React.useMemo(() => {
-    if (!preview) return { items: 0, bytes: 0 };
+    if (!preview) {
+      return { items: 0, bytes: 0, isSubset: false, depDisks: [] as string[] };
+    }
     const set = new Set(selectedGroups);
     let items = 0;
     let bytes = 0;
@@ -257,156 +432,10 @@ export const ConsolidatePage: React.FC = () => {
         bytes += g.move_bytes;
       }
     }
-    return { items, bytes };
+    const isSubset = selectedGroups.length > 0 && selectedGroups.length < preview.groups.length;
+    const depDisks = isSubset ? detectSubsetSpaceDependency(preview, selectedGroups) : [];
+    return { items, bytes, isSubset, depDisks };
   }, [preview, selectedGroups]);
-
-  const diskPlanColumns: ColumnsType<ConsolidateDiskPlanSummary> = [
-    {
-      title: '磁盘名称',
-      key: 'label',
-      width: 210,
-      render: (_, d) => (
-        <Space size={4}>
-          <strong>{d.label}</strong>
-          {d.is_extra_disk ? <Tag color="cyan" style={{ marginInlineEnd: 0 }}>新加</Tag> : null}
-          {d.media_type === 'HDD' ? <Tag color="gold" style={{ marginInlineEnd: 0 }}>HDD</Tag> : null}
-        </Space>
-      ),
-    },
-    { title: '挂载点', dataIndex: 'mount_point', key: 'mount_point', width: 130, ellipsis: true },
-    {
-      title: '当前可用（扣预留）',
-      dataIndex: 'usable_bytes',
-      key: 'usable_bytes',
-      width: 145,
-      render: (v: number) => <span className="tabular-nums"><BytesText bytes={v} /></span>,
-    },
-    {
-      title: '计划移入',
-      key: 'in',
-      width: 145,
-      render: (_, d) =>
-        d.move_in_items > 0 ? (
-          <span className="tabular-nums" style={{ color: '#722ed1' }}>
-            +{d.move_in_items} 条 (<BytesText bytes={d.move_in_bytes} />)
-          </span>
-        ) : '-',
-    },
-    {
-      title: '计划移出',
-      key: 'out',
-      width: 145,
-      render: (_, d) =>
-        d.move_out_items > 0 ? (
-          <span className="tabular-nums" style={{ color: '#1677ff' }}>
-            -{d.move_out_items} 条 (<BytesText bytes={d.move_out_bytes} />)
-          </span>
-        ) : '-',
-    },
-    {
-      title: '预计完成后剩余',
-      dataIndex: 'projected_free',
-      key: 'projected_free',
-      width: 130,
-      render: (v: number) => <span className="tabular-nums"><BytesText bytes={v} /></span>,
-    },
-    {
-      title: '任务组变化',
-      key: 'groups',
-      width: 110,
-      render: (_, d) => (
-        <span className="tabular-nums">
-          {d.groups_before} → <strong>{d.groups_after}</strong>
-        </span>
-      ),
-    },
-  ];
-
-  const groupPlanColumns: ColumnsType<ConsolidateGroupPlan> = [
-    { title: '执行序', key: 'idx', width: 64, render: (_, __, i) => <span className="tabular-nums">{i + 1}</span> },
-    { title: '任务名称', dataIndex: 'task_group', key: 'task_group', width: 220, ellipsis: true },
-    {
-      title: '需搬移条数',
-      dataIndex: 'move_items',
-      key: 'move_items',
-      width: 100,
-      render: (v: number) => <span className="tabular-nums">{v.toLocaleString()}</span>,
-    },
-    {
-      title: '需搬移大小',
-      dataIndex: 'move_bytes',
-      key: 'move_bytes',
-      width: 115,
-      render: (v: number) => <strong className="tabular-nums"><BytesText bytes={v} /></strong>,
-    },
-    {
-      title: '聚拢目标盘',
-      dataIndex: 'target_label',
-      key: 'target_label',
-      width: 165,
-      ellipsis: true,
-    },
-    {
-      title: '效果',
-      key: 'merged',
-      width: 115,
-      render: (_, g) =>
-        g.fully_merged ? (
-          <Tag color="success" style={{ marginInlineEnd: 0 }}>100% 同盘</Tag>
-        ) : (
-          <Tag color="warning" style={{ marginInlineEnd: 0 }}>尽力聚拢</Tag>
-        ),
-    },
-    {
-      title: '移出源盘碎片明细',
-      key: 'sources',
-      render: (_, g) => (
-        <Space size={4} wrap>
-          {g.sources.map((s) => (
-            <Tag key={s.src_disk_uuid} style={{ marginInlineEnd: 0 }} className="tabular-nums">
-              {s.src_disk_label}: {s.item_count}条 (<BytesText bytes={s.total_bytes} />)
-            </Tag>
-          ))}
-        </Space>
-      ),
-    },
-  ];
-
-  const groupProgressColumns: ColumnsType<ConsolidationGroupProgress> = [
-    { title: '任务名称', dataIndex: 'task_group', key: 'task_group', width: 220, ellipsis: true },
-    { title: '目标盘', dataIndex: 'target_label', key: 'target_label', width: 160, ellipsis: true },
-    {
-      title: '状态',
-      dataIndex: 'state',
-      key: 'state',
-      width: 90,
-      render: (st: string) => {
-        const meta = GROUP_STATE_META[st] ?? { label: st, color: 'default' };
-        return <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>;
-      },
-    },
-    {
-      title: '进度',
-      key: 'progress',
-      width: 240,
-      render: (_, g) => {
-        const pct = g.total_items > 0 ? Math.min(100, Math.round((g.done_items / g.total_items) * 100)) : 0;
-        return (
-          <div className="tabular-nums">
-            <Progress percent={pct} size="small" status={g.state === 'DONE' ? 'success' : g.state === 'RUNNING' ? 'active' : 'normal'} style={{ marginBottom: 0 }} />
-            <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-              {g.done_items} / {g.total_items} 条 · <BytesText bytes={g.done_bytes} /> / <BytesText bytes={g.total_bytes} />
-            </div>
-          </div>
-        );
-      },
-    },
-  ];
-
-  const jobPct =
-    activeJob && activeJob.total_bytes > 0
-      ? Math.min(100, Math.round((activeJob.done_bytes / activeJob.total_bytes) * 100))
-      : 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12, width: '100%', minWidth: 0 }}>
@@ -505,184 +534,11 @@ export const ConsolidatePage: React.FC = () => {
         </Space>
       </Card>
 
-      {activeJob ? (
-        <Card
-          size="small"
-          title={
-            <Space size={8} wrap>
-              <span>归类执行监控：{activeJob.run_name}</span>
-              <StatusTag status={activeJob.status} />
-              <span style={{ fontSize: 12, fontWeight: 400, color: 'var(--text-secondary)' }}>
-                {activeJob.current_step}
-              </span>
-            </Space>
-          }
-          extra={
-            <Space wrap>
-              {activeJob.status === 'RUNNING' ? (
-                <Button
-                  icon={<PauseCircleOutlined />}
-                  loading={controlling}
-                  onClick={() => void handleJobAction('pause')}
-                >
-                  暂停归类
-                </Button>
-              ) : null}
-              {activeJob.status === 'PAUSED' ? (
-                <Button
-                  type="primary"
-                  icon={<PlayCircleOutlined />}
-                  loading={controlling}
-                  onClick={() => void handleJobAction('resume')}
-                >
-                  继续执行
-                </Button>
-              ) : null}
-              {activeJob.status === 'RUNNING' || activeJob.status === 'PAUSED' ? (
-                <Popconfirm
-                  title="确认取消当前归类作业？"
-                  description="已完成移动的数据完整保留在目标盘，未完成项保留在源盘，不会丢失或重复。"
-                  okText="确认取消"
-                  cancelText="继续执行"
-                  okButtonProps={{ danger: true }}
-                  onConfirm={() => void handleJobAction('cancel')}
-                >
-                  <Button danger icon={<StopOutlined />} loading={controlling}>
-                    取消归类
-                  </Button>
-                </Popconfirm>
-              ) : null}
-            </Space>
-          }
-        >
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Row gutter={[16, 12]}>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="实时吞吐速率"
-                  value={activeJob.speed_mbps.toFixed(1)}
-                  suffix="MB/s"
-                  valueStyle={{ color: '#1677ff', fontVariantNumeric: 'tabular-nums' }}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="已移动 / 总条数"
-                  value={`${activeJob.done_items} / ${activeJob.total_items}`}
-                  suffix={<span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>({activeJob.done_groups}/{activeJob.total_groups} 组)</span>}
-                  valueStyle={{ fontVariantNumeric: 'tabular-nums' }}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="已移动 / 总大小"
-                  formatter={() => (
-                    <span className="tabular-nums">
-                      <BytesText bytes={activeJob.done_bytes} /> / <BytesText bytes={activeJob.total_bytes} />
-                    </span>
-                  )}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="内存缓冲 / ETA"
-                  formatter={() => (
-                    <span className="tabular-nums" style={{ fontSize: 18 }}>
-                      <BytesText bytes={activeJob.mem_used_bytes} /> / <DurationText seconds={activeJob.eta_seconds} />
-                    </span>
-                  )}
-                />
-              </Col>
-            </Row>
-
-            <Progress
-              percent={jobPct}
-              status={
-                activeJob.status === 'COMPLETED'
-                  ? 'success'
-                  : activeJob.status === 'FAILED'
-                    ? 'exception'
-                    : activeJob.status === 'RUNNING'
-                      ? 'active'
-                      : 'normal'
-              }
-            />
-
-            <div className="disk-card-grid">
-              {activeJob.disks.map((d: ConsolidationDiskTelemetry) => {
-                const roleMeta = ROLE_META[d.role] ?? { label: d.role, color: 'default' };
-                const borderCol =
-                  d.role === 'READING' ? '#1677ff' : d.role === 'WRITING' ? '#722ed1' : undefined;
-                return (
-                  <article key={d.disk_uuid} className="disk-card-article" aria-label={`归类磁盘 ${d.label}`}>
-                    <Card
-                      size="small"
-                      style={{ borderColor: borderCol }}
-                      title={
-                        <Space size={6}>
-                          <strong>{d.label}</strong>
-                          {d.media_type ? <Tag style={{ marginInlineEnd: 0 }}>{d.media_type}</Tag> : null}
-                        </Space>
-                      }
-                      extra={<Tag color={roleMeta.color} style={{ marginInlineEnd: 0 }}>{roleMeta.label}</Tag>}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
-                        <div className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>当前速率</span>
-                          <strong>{d.speed_mbps.toFixed(1)} MB/s</strong>
-                        </div>
-                        <div className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>已移入 / 移出</span>
-                          <span>
-                            入 {d.moved_in_items} (<BytesText bytes={d.moved_in_bytes} />) · 出 {d.moved_out_items} (<BytesText bytes={d.moved_out_bytes} />)
-                          </span>
-                        </div>
-                        <div className="tabular-nums" style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span style={{ color: 'var(--text-secondary)' }}>实时剩余空间</span>
-                          <span><BytesText bytes={d.free_bytes} /></span>
-                        </div>
-                        {d.current_full_path ? (
-                          <Tooltip title={d.current_full_path}>
-                            <div
-                              style={{
-                                padding: '5px 8px',
-                                borderRadius: 4,
-                                background: 'var(--surface-muted)',
-                                fontSize: 11,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              <div><strong>{d.current_task}</strong>{d.peer_disk_label ? ` (${d.role === 'READING' ? '→' : '←'} ${d.peer_disk_label})` : ''}</div>
-                              <div style={{ color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                                {d.current_full_path}
-                              </div>
-                            </div>
-                          </Tooltip>
-                        ) : (
-                          <div style={{ fontSize: 11, color: 'var(--text-secondary)', padding: '5px 8px' }}>
-                            当前无活跃读写路径
-                          </div>
-                        )}
-                      </div>
-                    </Card>
-                  </article>
-                );
-              })}
-            </div>
-
-            <Table
-              size="small"
-              rowKey="task_group"
-              columns={groupProgressColumns}
-              dataSource={activeJob.groups}
-              pagination={{ pageSize: 8, size: 'small' }}
-              scroll={{ x: 760 }}
-            />
-          </Space>
-        </Card>
-      ) : null}
+      <ConsolidationLiveMonitor
+        fallbackJob={fallbackJob}
+        controlling={controlling}
+        onJobAction={handleJobAction}
+      />
 
       {preview && !isJobLocked ? (
         <Card
@@ -699,15 +555,26 @@ export const ConsolidatePage: React.FC = () => {
             </Space>
           }
           extra={
-            <Button
-              type="primary"
-              icon={<PlayCircleOutlined />}
-              loading={starting}
-              disabled={selectedGroups.length === 0}
-              onClick={() => void handleStart()}
-            >
-              确认并高效执行（已选 {selectedGroups.length} 组 / {selectedStats.items} 条 / {formatBytes(selectedStats.bytes)}）
-            </Button>
+            <Space wrap>
+              {selectedStats.isSubset ? (
+                <Button
+                  size="small"
+                  loading={planning}
+                  onClick={() => void handlePlan(selectedGroups)}
+                >
+                  按已勾选任务重算计划
+                </Button>
+              ) : null}
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                loading={starting}
+                disabled={selectedGroups.length === 0 || selectedStats.depDisks.length > 0}
+                onClick={() => void handleStart()}
+              >
+                确认并高效执行（已选 {selectedGroups.length} 组 / {selectedStats.items} 条 / {formatBytes(selectedStats.bytes)}）
+              </Button>
+            </Space>
           }
         >
           {preview.groups.length === 0 ? (
@@ -721,18 +588,31 @@ export const ConsolidatePage: React.FC = () => {
                   message={`已自动跳过离线磁盘：${preview.offline_skipped_disks.join('、')}（其上数据保持原位不动）`}
                 />
               ) : null}
+              {selectedStats.depDisks.length > 0 ? (
+                <Alert
+                  type="warning"
+                  showIcon
+                  message={`所选子集对磁盘「${selectedStats.depDisks.join('、')}」存在腾空空间依赖：其计划移入量依赖未勾选任务组先行移出腾空，请先点击「按已勾选任务重算计划」后再启动。`}
+                />
+              ) : selectedStats.isSubset ? (
+                <Alert
+                  type="info"
+                  showIcon
+                  message="你已修改勾选范围，建议点击「按已勾选任务重算计划」核实最终目标盘与预计剩余空间。"
+                />
+              ) : null}
               <Table
                 size="small"
                 rowKey="disk_uuid"
-                columns={diskPlanColumns}
+                columns={DISK_PLAN_COLUMNS}
                 dataSource={preview.disks}
                 pagination={false}
-                scroll={{ x: 960 }}
+                scroll={{ x: 1020 }}
               />
               <Table
                 size="small"
                 rowKey="task_group"
-                columns={groupPlanColumns}
+                columns={GROUP_PLAN_COLUMNS}
                 dataSource={preview.groups}
                 pagination={{ pageSize: 12, size: 'small' }}
                 scroll={{ x: 980 }}

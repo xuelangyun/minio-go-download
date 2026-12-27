@@ -211,6 +211,133 @@ func (m *Manager) PlanDownload(ctx context.Context, req model.PlanDownloadReques
 	return out.Preview, nil
 }
 
+// diskPendingReservation 记录指定磁盘被其他活跃下载批次占用的未落盘预估字节。
+type diskPendingReservation struct {
+	diskUUID     string // 磁盘 UUID
+	pendingBytes int64  // 未落盘预估字节数（PENDING + DOWNLOADING 与内存队列取大值）
+}
+
+// FindActiveDownloadRunUsingDisk 判断指定磁盘是否正被除 excludeRunID 外的其他活跃下载批次使用。
+func (m *Manager) FindActiveDownloadRunUsingDisk(excludeRunID, diskUUID string) (string, string, bool) {
+	if m == nil || diskUUID == "" {
+		return "", "", false
+	}
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for id, ar := range m.activeRuns {
+		if id != excludeRunID && ar != nil {
+			runs = append(runs, ar)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, ar := range runs {
+		ar.mu.Lock()
+		w := ar.workers[diskUUID]
+		runID := ar.runID
+		runName := ar.runName
+		ar.mu.Unlock()
+		if w == nil {
+			continue
+		}
+		st, _, _, _ := w.StateSnapshot()
+		if st != model.DiskStateOffline || w.InFlightCount() > 0 {
+			return runID, runName, true
+		}
+	}
+	return "", "", false
+}
+
+// collectOtherActivePendingReservations 汇总除 excludeRunID 外所有活跃下载批次在各盘尚未落盘的预估字节。
+func (m *Manager) collectOtherActivePendingReservations(ctx context.Context, excludeRunID string) []diskPendingReservation {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	runs := make([]*activeRun, 0, len(m.activeRuns))
+	for id, ar := range m.activeRuns {
+		if id != excludeRunID && ar != nil {
+			runs = append(runs, ar)
+		}
+	}
+	m.mu.RUnlock()
+	if len(runs) == 0 {
+		return nil
+	}
+
+	totals := make(map[string]int64)
+	for _, ar := range runs {
+		var dbStats map[string]sqlite.DiskPendingStats
+		if m.store != nil {
+			dbStats, _ = m.store.GetRunActivePendingStatsByDisk(ctx, ar.runID)
+		}
+		ar.mu.Lock()
+		workers := make([]*DiskWorker, 0, len(ar.workerOrder))
+		for _, du := range ar.workerOrder {
+			if w := ar.workers[du]; w != nil {
+				workers = append(workers, w)
+			}
+		}
+		ar.mu.Unlock()
+
+		seenDisk := make(map[string]struct{}, len(workers)+len(dbStats))
+		for _, w := range workers {
+			seenDisk[w.diskUUID] = struct{}{}
+			st, _, _, _ := w.StateSnapshot()
+			if st == model.DiskStateOffline && w.InFlightCount() == 0 {
+				continue
+			}
+			reserved := dbStats[w.diskUUID].ExpectedBytes
+			if memPending := w.InMemoryPendingBytes(); memPending > reserved {
+				reserved = memPending
+			}
+			if reserved > 0 {
+				totals[w.diskUUID] += reserved
+			}
+		}
+		for du, st := range dbStats {
+			if du == "" {
+				continue
+			}
+			if _, handled := seenDisk[du]; handled {
+				continue
+			}
+			if st.ExpectedBytes > 0 {
+				totals[du] += st.ExpectedBytes
+			}
+		}
+	}
+	if len(totals) == 0 {
+		return nil
+	}
+	out := make([]diskPendingReservation, 0, len(totals))
+	for du, bytes := range totals {
+		out = append(out, diskPendingReservation{diskUUID: du, pendingBytes: bytes})
+	}
+	return out
+}
+
+// applyCandidatePendingReservations 从新建批次候选盘可用额度中扣减其他活跃下载批次已占用的未落盘空间。
+func (m *Manager) applyCandidatePendingReservations(ctx context.Context, excludeRunID string, candidates []scheduler.CandidateDisk) {
+	reservations := m.collectOtherActivePendingReservations(ctx, excludeRunID)
+	if len(reservations) == 0 {
+		return
+	}
+	reservedByDisk := make(map[string]int64, len(reservations))
+	for _, r := range reservations {
+		reservedByDisk[r.diskUUID] = r.pendingBytes
+	}
+	for i := range candidates {
+		if res := reservedByDisk[candidates[i].DiskUUID]; res > 0 {
+			usable := candidates[i].UsableBytes - res
+			if usable < 0 {
+				usable = 0
+			}
+			candidates[i].UsableBytes = usable
+		}
+	}
+}
+
 // CreateAndStartRun 基于指定 manifest_id 创建新的独立下载执行批次并立即异步启动（按组规划 + SQL 内部直灌）。
 func (m *Manager) CreateAndStartRun(ctx context.Context, req model.CreateDownloadRunRequest) (model.DownloadRunSummary, error) {
 	if m.shuttingDown.Load() {
@@ -236,6 +363,12 @@ func (m *Manager) CreateAndStartRun(ctx context.Context, req model.CreateDownloa
 	if err != nil {
 		return model.DownloadRunSummary{}, err
 	}
+	for _, c := range candidates {
+		if _, jobRunName, locked := m.FindConsolidationUsingDisk(c.DiskUUID); locked {
+			return model.DownloadRunSummary{}, fmt.Errorf("磁盘「%s」正被归类作业「%s」占用（运行中或暂停中），请先完成或取消归类后再发起下载", c.Label, jobRunName)
+		}
+	}
+	m.applyCandidatePendingReservations(ctx, "", candidates)
 	planOut, err := scheduler.BuildGroupedAffinityPlan(req.ManifestID, groupStats, candidates, func(taskGroup string) ([]model.ManifestItemLite, error) {
 		return m.manifestSvc.GetGroupItemsLite(ctx, req.ManifestID, taskGroup)
 	})
@@ -680,6 +813,9 @@ func (m *Manager) ForceFailoverDisk(ctx context.Context, runID, diskUUID string)
 
 // RetryOnlineDisk 人工重插盘后触发立即探测并尝试恢复该盘上线。
 func (m *Manager) RetryOnlineDisk(ctx context.Context, runID, diskUUID string) error {
+	if _, jobRunName, locked := m.FindConsolidationUsingDisk(diskUUID); locked {
+		return fmt.Errorf("该磁盘正被归类作业「%s」占用，请先完成或取消归类后再重连", jobRunName)
+	}
 	m.mu.RLock()
 	ar, ok := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -715,6 +851,9 @@ func (m *Manager) PauseDisk(ctx context.Context, runID, diskUUID string) error {
 
 // ResumeDisk 恢复运行中批次里已手动暂停的指定磁盘继续下载。
 func (m *Manager) ResumeDisk(ctx context.Context, runID, diskUUID string) error {
+	if _, jobRunName, locked := m.FindConsolidationUsingDisk(diskUUID); locked {
+		return fmt.Errorf("该磁盘正被归类作业「%s」占用，请先完成或取消归类后再恢复写入", jobRunName)
+	}
 	m.mu.RLock()
 	ar, ok := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -988,7 +1127,12 @@ func (m *Manager) buildCandidateDisks(ctx context.Context, diskUUIDs []string, o
 	if err != nil {
 		return nil, err
 	}
-	return m.buildCandidateDisksFromViews(views, diskUUIDs, overrideReserve)
+	candidates, err := m.buildCandidateDisksFromViews(views, diskUUIDs, overrideReserve)
+	if err != nil {
+		return nil, err
+	}
+	m.applyCandidatePendingReservations(ctx, "", candidates)
+	return candidates, nil
 }
 
 // buildCandidateDisksFromViews 基于已扫描的磁盘视图构建候选列表，拦截重复挂载点以防重复计容。
@@ -1208,6 +1352,11 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, opts startRunO
 			}
 		}
 
+		if online {
+			if _, jobRunName, locked := m.FindConsolidationUsingDisk(d.DiskUUID); locked {
+				return fmt.Errorf("磁盘「%s」正被归类作业「%s」占用（运行中或暂停中），请先完成或取消归类后再启动批次", d.Label, jobRunName)
+			}
+		}
 		if online && m.diskMgr != nil {
 			// 启动工作器前双重兜底幂等确保目标盘挂载与块层写入参数已优化
 			m.diskMgr.EnsureMountWriteOptimized(d.MountPoint)
@@ -1241,7 +1390,7 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, opts startRunO
 	ar.unassignedDBCount = unassignedDBCount
 	ar.unassignedDBBytes = unassignedDBBytes
 
-	// 并发防重：若同时有另一个恢复请求已启动该批次，则取消本地构造对象并按开关决定是否热重分配
+	// 并发防重：持 m.mu 二次核验归类磁盘锁（严格锁序 m.mu -> m.consolidator.mu -> job.mu）
 	m.mu.Lock()
 	if _, exists := m.activeRuns[runID]; exists {
 		m.mu.Unlock()
@@ -1250,6 +1399,25 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, opts startRunO
 			return m.attachNewDisksAndReassign(ctx, runID, nil, false)
 		}
 		return nil
+	}
+	for _, du := range ar.workerOrder {
+		w := ar.workers[du]
+		if w == nil {
+			continue
+		}
+		st, _, _, _ := w.StateSnapshot()
+		if st == model.DiskStateOffline {
+			continue
+		}
+		if _, jobRunName, locked := m.FindConsolidationUsingDisk(du); locked {
+			lbl := w.label
+			if lbl == "" {
+				lbl = du
+			}
+			m.mu.Unlock()
+			cancel()
+			return fmt.Errorf("磁盘「%s」正被归类作业「%s」占用（运行中或暂停中），请先完成或取消归类后再启动批次", lbl, jobRunName)
+		}
 	}
 	m.activeRuns[runID] = ar
 	activeIDs := make(map[string]struct{}, len(m.activeRuns))
@@ -1548,11 +1716,17 @@ func (m *Manager) attachNewDisksAndReassign(ctx context.Context, runID string, s
 			if !rv.Online {
 				return fmt.Errorf("所选磁盘「%s」当前离线，无法加入本批次", rv.Label)
 			}
+			if _, jobRunName, locked := m.FindConsolidationUsingDisk(rv.DiskUUID); locked {
+				return fmt.Errorf("所选磁盘「%s」正被归类作业「%s」占用（运行中或暂停中），请先完成或取消归类后再加入", rv.Label, jobRunName)
+			}
 			candidateViews = append(candidateViews, rv)
 		}
 	} else {
 		for _, rv := range regViews {
 			if rv.Enabled && rv.Online {
+				if _, _, locked := m.FindConsolidationUsingDisk(rv.DiskUUID); locked {
+					continue
+				}
 				candidateViews = append(candidateViews, rv)
 			}
 		}
@@ -1851,6 +2025,11 @@ func (ar *activeRun) reassignItemsFromDiskLocked(ctx context.Context, fromDiskUU
 	if ar.mgr != nil && ar.mgr.store != nil {
 		dbPendingStats, _ = ar.mgr.store.GetRunActivePendingStatsByDisk(ctx, ar.runID)
 	}
+	otherReservations := ar.mgr.collectOtherActivePendingReservations(ctx, ar.runID)
+	otherPendingByDisk := make(map[string]int64, len(otherReservations))
+	for _, r := range otherReservations {
+		otherPendingByDisk[r.diskUUID] = r.pendingBytes
+	}
 
 	// 仅在微秒级临界区内快照 worker 列表，慢速磁盘探测与 SQLite 批写入均在 ar.mu 外执行
 	ar.mu.Lock()
@@ -1892,7 +2071,7 @@ func (ar *activeRun) reassignItemsFromDiskLocked(ctx context.Context, fromDiskUU
 		if memPending := w.InMemoryPendingBytes(); memPending > reservedPending {
 			reservedPending = memPending
 		}
-		usable := sp.FreeBytes - w.ReserveBytes() - reservedPending
+		usable := sp.FreeBytes - w.ReserveBytes() - reservedPending - otherPendingByDisk[du]
 		if usable < 0 {
 			usable = 0
 		}
