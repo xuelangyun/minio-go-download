@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 
 /** 顶层业务页面导航键 */
-export type NavPageKey = 'query-workbench' | 'manifests' | 'downloads' | 'disks' | 'checker-settings';
+export type NavPageKey = 'query-workbench' | 'manifests' | 'downloads' | 'consolidate' | 'disks' | 'checker-settings';
 
 /** 三态主题偏好（支持恢复跟随操作系统默认主题） */
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -45,6 +45,8 @@ export interface AppState {
   activePage: NavPageKey;
   /** 下载监控页当前选中的批次 ID */
   selectedRunId: string;
+  /** 盘间任务归类页预选中的批次 ID */
+  consolidateRunId: string;
   /** 核查与设置页当前 Tab 键 */
   checkerSettingsTab: 'checker' | 'settings';
   /** 用户三态主题偏好（system/light/dark） */
@@ -55,6 +57,10 @@ export interface AppState {
   setActivePage: (page: NavPageKey) => void;
   /** 跳转到下载监控页并定位到指定批次 */
   openDownloadRun: (runId: string) => void;
+  /** 跳转到盘间任务归类页并预选指定批次 */
+  openConsolidateRun: (runId: string) => void;
+  /** 更新归类页选中的批次 ID */
+  setConsolidateRunId: (runId: string) => void;
   /** 切换核查/设置子 Tab */
   setCheckerSettingsTab: (tab: 'checker' | 'settings') => void;
   /** 更新用户三态主题偏好并持久化到 localStorage */
@@ -69,12 +75,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 默认首屏进入轻量级的「多盘下载监控」（~30KB），避免首屏同步拉取 CodeMirror 6（~566KB）与 PG 表结构请求
   activePage: 'downloads',
   selectedRunId: '',
+  consolidateRunId: '',
   checkerSettingsTab: 'checker',
   themePreference: initialPref,
   resolvedTheme: resolveTheme(initialPref),
 
   setActivePage: (page) => set({ activePage: page }),
   openDownloadRun: (runId) => set({ activePage: 'downloads', selectedRunId: runId }),
+  openConsolidateRun: (runId) => set({ activePage: 'consolidate', consolidateRunId: runId }),
+  setConsolidateRunId: (runId) => set({ consolidateRunId: runId }),
   setCheckerSettingsTab: (tab) => set({ checkerSettingsTab: tab }),
   setThemePreference: (pref) => {
     try {

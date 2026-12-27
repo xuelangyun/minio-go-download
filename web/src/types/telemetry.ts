@@ -1,4 +1,5 @@
 import type { CheckJobSummary } from './checker';
+import type { ConsolidationJobTelemetry } from './consolidate';
 import type { DiskIOStats } from './disk';
 
 /** 单盘实时运行态遥测 */
@@ -111,6 +112,8 @@ export interface TelemetryFrame {
   active_runs: ActiveRunTelemetry[];
   /** 当前活跃 PG 核查任务 */
   active_check: CheckJobSummary | null;
+  /** 当前活跃或暂停的盘间任务归类作业 */
+  active_consolidation?: ConsolidationJobTelemetry | null;
   /** 服务端安全退出实时进度（正常运行时为空） */
   shutdown?: ShutdownStatus | null;
 }

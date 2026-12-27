@@ -203,3 +203,118 @@ func TestForceFailoverDiskReturnsExactReassignedCount(t *testing.T) {
 		t.Fatalf("备用盘B应接收 2 条待处理项，实际: %d", wB.PendingCount())
 	}
 }
+
+func TestRetryFailedItemsOnPartialFailedAndPausedRun(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	dirA := filepath.Join(t.TempDir(), "disk_retry")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "盘A", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_retry_fix_1", Name: "重试修复测试", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_1", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "tg_1", FolderName: "ep_1", LocalRelPath: "tg_1/ep_1", ExpectedSize: 1024},
+		{EpisodeID: "ep_2", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "tg_1", FolderName: "ep_2", LocalRelPath: "tg_1/ep_2", ExpectedSize: 2048},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manItems, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 场景 1：PAUSED 批次点击重试失败项，仅重置为 PENDING 并清零 failed_items，绝不误触发恢复下载
+	runPaused := "run_retry_paused_1"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runPaused, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "暂停重试测试",
+		Status: model.RunStatusPaused, TotalItems: 2, CompletedItems: 1, FailedItems: 1, ExpectedBytes: 3072, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runPaused, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dA.MountPoint, DataRoot: dA.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 2, CompletedItems: 1, AssignedBytes: 3072},
+	}, []model.DownloadRunItemView{
+		{RunID: runPaused, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_1/ep_1", Status: model.ItemStatusCompleted, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "tg_1"},
+		{RunID: runPaused, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_1/ep_2", Status: model.ItemStatusFailed, ExpectedBytes: 2048, TaskGroup: "tg_1", ErrorMsg: "net timeout"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resPaused, err := dlMgr.RetryFailedItems(ctx, runPaused)
+	if err != nil {
+		t.Fatalf("暂停批次重试失败项报错: %v", err)
+	}
+	if resPaused.AutoStarted {
+		t.Fatal("暂停批次点击重试失败项不应自动启动恢复下载")
+	}
+	if resPaused.RunStatus != model.RunStatusPaused {
+		t.Fatalf("暂停批次重试后状态应保持 PAUSED，实际: %s", resPaused.RunStatus)
+	}
+	if dlMgr.IsRunActive(runPaused) {
+		t.Fatal("暂停批次重试后不应进入 activeRuns")
+	}
+	detPaused, err := store.GetDownloadRunDetail(ctx, runPaused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detPaused.Run.FailedItems != 0 {
+		t.Fatalf("暂停批次重试后 failed_items 应清零，实际: %d", detPaused.Run.FailedItems)
+	}
+
+	// 场景 2：PARTIAL_FAILED 批次执行 Requeue + checkCompletion，验证 failed_items 归零且最终状态转为 COMPLETED
+	runPartial := "run_retry_partial_1"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runPartial, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "部分失败重试测试",
+		Status: model.RunStatusPartialFailed, TotalItems: 2, CompletedItems: 1, FailedItems: 1, ExpectedBytes: 3072, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runPartial, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dA.MountPoint, DataRoot: dA.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 2, CompletedItems: 1, AssignedBytes: 3072},
+	}, []model.DownloadRunItemView{
+		{RunID: runPartial, ManifestItemID: manItems.Items[0].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_1/ep_1", Status: model.ItemStatusCompleted, ExpectedBytes: 1024, ActualBytes: 1024, TaskGroup: "tg_1"},
+		{RunID: runPartial, ManifestItemID: manItems.Items[1].ID, AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_1/ep_2", Status: model.ItemStatusFailed, ExpectedBytes: 2048, TaskGroup: "tg_1", ErrorMsg: "tmp err"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requeued, err := store.RequeueFailedItemsWithViews(ctx, runPartial)
+	if err != nil || len(requeued) != 1 {
+		t.Fatalf("重置失败项失败: len=%d err=%v", len(requeued), err)
+	}
+	detPartial, err := store.GetDownloadRunDetail(ctx, runPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detPartial.Run.FailedItems != 0 {
+		t.Fatalf("RequeueFailedItemsWithViews 应同步清零 download_runs.failed_items，实际: %d", detPartial.Run.FailedItems)
+	}
+	// 模拟失败项已下载成功，即使内存中故意残留旧 failedItems=1，checkCompletion 也应以 SQLite 真实聚合值为准判定 COMPLETED
+	if err := store.UpdateDownloadRunItemStatus(ctx, requeued[0].ID, model.ItemStatusCompleted, dA.DiskUUID, "tg_1/ep_2", 1, 2048, 0, 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	ar := &activeRun{
+		mgr:         dlMgr,
+		runID:       runPartial,
+		runName:     "部分失败重试测试",
+		totalItems:  2,
+		status:      model.RunStatusRunning,
+		workers:     map[string]*DiskWorker{},
+		workerOrder: []string{},
+		runCtx:      runCtx,
+		cancelFunc:  cancel,
+	}
+	ar.failedItems.Store(1)
+	ar.checkCompletion(ctx)
+	detDone, err := store.GetDownloadRunDetail(ctx, runPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detDone.Run.Status != model.RunStatusCompleted || detDone.Run.FailedItems != 0 {
+		t.Fatalf("全部下载成功后应为 COMPLETED 且 failed_items=0，实际 status=%s failed=%d", detDone.Run.Status, detDone.Run.FailedItems)
+	}
+}

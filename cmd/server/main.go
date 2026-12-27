@@ -41,10 +41,11 @@ func (t *telemetrySampler) SampleFrame() model.TelemetryFrame {
 		shut = t.shutdownStatusFn()
 	}
 	return model.TelemetryFrame{
-		TimestampMs: time.Now().UnixMilli(),
-		ActiveRuns:  t.dlMgr.ActiveRunsTelemetry(),
-		ActiveCheck: t.checkerEng.ActiveJobSnapshot(),
-		Shutdown:    shut,
+		TimestampMs:         time.Now().UnixMilli(),
+		ActiveRuns:          t.dlMgr.ActiveRunsTelemetry(),
+		ActiveCheck:         t.checkerEng.ActiveJobSnapshot(),
+		ActiveConsolidation: t.dlMgr.ActiveConsolidationTelemetry(),
+		Shutdown:            shut,
 	}
 }
 

@@ -59,8 +59,9 @@ type ShutdownStatus struct {
 
 // TelemetryFrame SSE 每 500ms 推送一次的顶层帧。
 type TelemetryFrame struct {
-	TimestampMs int64                `json:"timestamp_ms"`       // 服务器毫秒时间戳
-	ActiveRuns  []ActiveRunTelemetry `json:"active_runs"`        // 当前活跃下载批次列表
-	ActiveCheck *CheckJobSummary     `json:"active_check"`       // 当前活跃 PG 核查任务（无则为 nil）
-	Shutdown    *ShutdownStatus      `json:"shutdown,omitempty"` // 安全退出收尾实时状态（正常运行时为 nil）
+	TimestampMs         int64                      `json:"timestamp_ms"`                 // 服务器毫秒时间戳
+	ActiveRuns          []ActiveRunTelemetry       `json:"active_runs"`                  // 当前活跃下载批次列表
+	ActiveCheck         *CheckJobSummary           `json:"active_check"`                 // 当前活跃 PG 核查任务（无则为 nil）
+	ActiveConsolidation *ConsolidationJobTelemetry `json:"active_consolidation,omitempty"` // 当前活跃或暂停的盘间归类作业
+	Shutdown            *ShutdownStatus            `json:"shutdown,omitempty"`           // 安全退出收尾实时状态（正常运行时为 nil）
 }

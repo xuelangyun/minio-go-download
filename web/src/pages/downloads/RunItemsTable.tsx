@@ -70,7 +70,11 @@ export const RunItemsTable: React.FC<RunItemsTableProps> = React.memo(({ runId, 
     setRetrying(true);
     try {
       const res = await retryFailedRunItems(runId);
-      message.success(`已将 ${res.retried_count} 条失败记录重新加入下载队列`);
+      if (res.auto_started === false) {
+        message.success(`已将 ${res.retried_count} 条失败记录重置为排队待下载（当前批次保持暂停，恢复运行后开始下载）`);
+      } else {
+        message.success(`已将 ${res.retried_count} 条失败记录重新加入下载队列`);
+      }
       onRetried();
       await loadItems();
     } catch (err) {

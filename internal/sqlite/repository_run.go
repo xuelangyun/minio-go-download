@@ -1305,6 +1305,57 @@ func (s *Store) SyncDownloadRunStats(ctx context.Context, runID, status, lastErr
 	return tx.Commit()
 }
 
+// RunAggregatedCounts 批次明细表实时聚合状态计数（利用 idx_run_items_disk_stats 覆盖索引）。
+type RunAggregatedCounts struct {
+	Pending         int64 // 排队中条数
+	Downloading     int64 // 下载中条数
+	Completed       int64 // 已完成条数
+	Skipped         int64 // 空目录跳过条数
+	Failed          int64 // 失败条数
+	DownloadedBytes int64 // 累计已落盘字节数
+}
+
+// GetRunAggregatedCounts 基于明细表覆盖索引实时聚合批次各状态条数与已写字节，避免读取滞后的 download_runs 缓存列。
+func (s *Store) GetRunAggregatedCounts(ctx context.Context, runID string) (RunAggregatedCounts, error) {
+	queryDB := s.readDB
+	if queryDB == nil {
+		queryDB = s.writeDB
+	}
+	rows, err := queryDB.QueryContext(ctx, `
+		SELECT status, COUNT(1), COALESCE(SUM(actual_bytes), 0)
+		FROM download_run_items
+		WHERE run_id = ?
+		GROUP BY status
+	`, runID)
+	if err != nil {
+		return RunAggregatedCounts{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out RunAggregatedCounts
+	for rows.Next() {
+		var status string
+		var cnt, actBytes int64
+		if err := rows.Scan(&status, &cnt, &actBytes); err != nil {
+			return RunAggregatedCounts{}, err
+		}
+		out.DownloadedBytes += actBytes
+		switch status {
+		case model.ItemStatusPending:
+			out.Pending += cnt
+		case model.ItemStatusDownloading:
+			out.Downloading += cnt
+		case model.ItemStatusCompleted:
+			out.Completed += cnt
+		case model.ItemStatusSkippedEmpty:
+			out.Skipped += cnt
+		case model.ItemStatusFailed:
+			out.Failed += cnt
+		}
+	}
+	return out, rows.Err()
+}
+
 // RequeueFailedItems 将批次内全部 FAILED 项重置为 PENDING 以便重跑。
 func (s *Store) RequeueFailedItems(ctx context.Context, runID string) (int64, error) {
 	items, err := s.RequeueFailedItemsWithViews(ctx, runID)
@@ -1359,6 +1410,15 @@ func (s *Store) RequeueFailedItemsWithViews(ctx context.Context, runID string) (
 		SET status = 'PENDING', error_msg = '', retry_count = 0, updated_at = ?
 		WHERE run_id = ? AND status = 'FAILED'
 	`, now, runID); err != nil {
+		return nil, err
+	}
+	// 同事务清零批次汇总失败计数，防止重试恢复时内存计数器读到旧 failed_items 导致完成后仍误报失败
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_runs
+		SET failed_items = 0,
+			last_error = CASE WHEN status = 'PARTIAL_FAILED' THEN '' ELSE last_error END
+		WHERE run_id = ?
+	`, runID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

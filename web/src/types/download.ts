@@ -242,6 +242,10 @@ export interface ReassignResult {
 
 /** 重试失败项操作结果 */
 export interface RetryFailedResult {
-  /** 重新入队条目数 */
+  /** 重新重置为待处理的失败条目数 */
   retried_count: number;
+  /** 操作后的批次状态 */
+  run_status?: string;
+  /** 是否已自动启动下载（暂停批次保持暂停为 false） */
+  auto_started?: boolean;
 }

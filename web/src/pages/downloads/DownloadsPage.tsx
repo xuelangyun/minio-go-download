@@ -19,18 +19,22 @@ import {
   BarsOutlined,
   DeleteOutlined,
   DownOutlined,
+  FileExcelOutlined,
   PauseCircleOutlined,
   PlayCircleOutlined,
   PlusCircleOutlined,
   ReloadOutlined,
   RightOutlined,
+  SafetyCertificateOutlined,
   StopOutlined,
+  SwapOutlined,
   ThunderboltOutlined,
   WarningOutlined,
 } from '@ant-design/icons';
 import {
   cancelDownloadRun,
   deleteDownloadRun,
+  downloadRunExcelReport,
   fetchDownloadRunDetail,
   fetchDownloadRuns,
   forceFailoverDisk,
@@ -53,6 +57,7 @@ import { DiskSummaryBar } from './DiskSummary';
 import { ReassignDisksModal } from './ReassignDisksModal';
 import { RemoveDiskModal } from './RemoveDiskModal';
 import { RunItemsTable } from './RunItemsTable';
+import { VerifyRunModal } from './VerifyRunModal';
 
 // 按需懒加载「实时热调优」抽屉，避免首屏加载 Drawer/Form/InputNumber/Switch 等非首屏组件
 const LiveTuningDrawer = React.lazy(() =>
@@ -307,17 +312,20 @@ const RunFailedCountBadge: React.FC<{ runId: string; fallbackFailed: number }> =
 export const DownloadsPage: React.FC = () => {
   const selectedRunId = useAppStore((s) => s.selectedRunId);
   const openDownloadRun = useAppStore((s) => s.openDownloadRun);
+  const openConsolidateRun = useAppStore((s) => s.openConsolidateRun);
 
   const [runs, setRuns] = React.useState<DownloadRunSummary[]>([]);
   const [detail, setDetail] = React.useState<DownloadRunDetail | null>(null);
   const [loadingRuns, setLoadingRuns] = React.useState(false);
   const [deletingRun, setDeletingRun] = React.useState(false);
+  const [exportingExcel, setExportingExcel] = React.useState(false);
   const [hideCancelled, setHideCancelled] = React.useState<boolean>(() => readHideCancelledPref());
   const [diskViewMode, setDiskViewMode] = React.useState<DiskViewMode>(() => readDiskViewModePref());
   const [tuningOpen, setTuningOpen] = React.useState(false);
   const [tuningMounted, setTuningMounted] = React.useState(false);
   const [reassignOpen, setReassignOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<{ uuid: string; label: string } | null>(null);
+  const [verifyState, setVerifyState] = React.useState<{ open: boolean; diskUuid: string }>({ open: false, diskUuid: '' });
   const [itemsExpanded, setItemsExpanded] = React.useState(false);
   const [itemsRefreshKey, setItemsRefreshKey] = React.useState(0);
 
@@ -556,6 +564,24 @@ export const DownloadsPage: React.FC = () => {
   const handleOpenRemoveDisk = React.useCallback((diskUuid: string, diskLabel: string) => {
     setRemoveTarget({ uuid: diskUuid, label: diskLabel });
   }, []);
+  const handleVerifyDisk = React.useCallback((diskUuid: string) => {
+    setVerifyState({ open: true, diskUuid });
+  }, []);
+  const handleCloseVerify = React.useCallback(() => {
+    setVerifyState({ open: false, diskUuid: '' });
+  }, []);
+  const handleExportExcel = React.useCallback(async () => {
+    if (!activeRunId) return;
+    setExportingExcel(true);
+    try {
+      const filename = await downloadRunExcelReport(activeRunId, detail?.run.run_name);
+      message.success(`已导出报表：${filename}`);
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '导出 Excel 失败');
+    } finally {
+      setExportingExcel(false);
+    }
+  }, [activeRunId, detail?.run.run_name]);
 
   const handleCloseTuning = React.useCallback(() => setTuningOpen(false), []);
   const handleTuningChanged = React.useCallback(() => {
@@ -652,6 +678,26 @@ export const DownloadsPage: React.FC = () => {
               </Popconfirm>
             ) : null}
             <Button
+              icon={<SafetyCertificateOutlined />}
+              disabled={!activeRunId}
+              onClick={() => setVerifyState({ open: true, diskUuid: '' })}
+            >
+              数据核对
+            </Button>
+            <Button
+              icon={<FileExcelOutlined />}
+              loading={exportingExcel}
+              disabled={!activeRunId}
+              onClick={() => void handleExportExcel()}
+            >
+              导出 Excel
+            </Button>
+            {!isRunLive && activeRunId && (curStatus === 'COMPLETED' || curStatus === 'PARTIAL_FAILED' || curStatus === 'PAUSED') ? (
+              <Button icon={<SwapOutlined />} onClick={() => openConsolidateRun(activeRunId)}>
+                任务归类
+              </Button>
+            ) : null}
+            <Button
               icon={<ThunderboltOutlined />}
               onClick={() => {
                 setTuningMounted(true);
@@ -726,6 +772,7 @@ export const DownloadsPage: React.FC = () => {
                 onPauseDisk={handlePauseDisk}
                 onResumeDisk={handleResumeDisk}
                 onRemoveDisk={handleOpenRemoveDisk}
+                onVerifyDisk={handleVerifyDisk}
               />
             </Card>
           ) : (
@@ -750,6 +797,7 @@ export const DownloadsPage: React.FC = () => {
                     onPauseDisk={handlePauseDisk}
                     onResumeDisk={handleResumeDisk}
                     onRemoveDisk={handleOpenRemoveDisk}
+                    onVerifyDisk={handleVerifyDisk}
                   />
                 ))}
               </div>
@@ -832,6 +880,15 @@ export const DownloadsPage: React.FC = () => {
         diskLabel={removeTarget?.label ?? ''}
         onClose={handleCloseRemove}
         onRemoved={handleDiskTopologyChanged}
+      />
+
+      <VerifyRunModal
+        open={verifyState.open}
+        runId={activeRunId}
+        runName={detail?.run.run_name || activeRunId}
+        disks={detail?.disks ?? []}
+        initialDiskUuid={verifyState.diskUuid}
+        onClose={handleCloseVerify}
       />
     </div>
   );

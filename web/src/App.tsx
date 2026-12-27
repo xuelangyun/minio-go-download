@@ -8,6 +8,7 @@ import {
   PoweroffOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
+  SwapOutlined,
   WifiOutlined,
 } from '@ant-design/icons';
 import type { MenuProps } from 'antd';
@@ -30,6 +31,11 @@ const ManifestListPage = React.lazy(() =>
 const DownloadsPage = React.lazy(() =>
   import('./pages/downloads/DownloadsPage').then((m) => ({
     default: m.DownloadsPage,
+  })),
+);
+const ConsolidatePage = React.lazy(() =>
+  import('./pages/consolidate/ConsolidatePage').then((m) => ({
+    default: m.ConsolidatePage,
   })),
 );
 const DisksPage = React.lazy(() =>
@@ -133,6 +139,9 @@ export const App: React.FC = () => {
   const connected = useTelemetryStore((s) => s.connected);
   const activeRunsCount = useTelemetryStore((s) => s.activeRuns.length);
   const hasActiveCheck = useTelemetryStore((s) => Boolean(s.activeCheck));
+  const hasActiveConsolidation = useTelemetryStore(
+    (s) => s.activeConsolidation?.status === 'RUNNING' || s.activeConsolidation?.status === 'PAUSED',
+  );
   const serverShuttingDown = useTelemetryStore((s) => Boolean(s.shutdown?.active));
 
   const [shutdownPhase, setShutdownPhase] = React.useState<'idle' | 'stopping' | 'exited'>('idle');
@@ -391,6 +400,16 @@ export const App: React.FC = () => {
         </Space>
       ),
     },
+    {
+      key: 'consolidate',
+      icon: <SwapOutlined />,
+      label: (
+        <Space size={6}>
+          <span>盘间任务归类</span>
+          {hasActiveConsolidation ? <Badge status="processing" /> : null}
+        </Space>
+      ),
+    },
     { key: 'disks', icon: <HddOutlined />, label: '磁盘管理与测速' },
     { key: 'manifests', icon: <DatabaseOutlined />, label: 'SQLite 数据集清单库' },
     { key: 'query-workbench', icon: <ConsoleSqlOutlined />, label: 'SQL 查询工作台' },
@@ -414,6 +433,8 @@ export const App: React.FC = () => {
         return <ManifestListPage />;
       case 'downloads':
         return <DownloadsPage />;
+      case 'consolidate':
+        return <ConsolidatePage />;
       case 'disks':
         return <DisksPage />;
       case 'checker-settings':
@@ -536,12 +557,13 @@ export const App: React.FC = () => {
         destroyOnClose
       >
         <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 6 }}>
-          {activeRunsCount > 0 || hasActiveCheck ? (
+          {activeRunsCount > 0 || hasActiveCheck || hasActiveConsolidation ? (
             <Alert
               type="warning"
               showIcon
               message={[
                 activeRunsCount > 0 ? `当前有 ${activeRunsCount} 个正在运行的下载批次` : '',
+                hasActiveConsolidation ? '当前有正在执行或暂停的盘间任务归类作业' : '',
                 hasActiveCheck ? '当前有正在运行的 PG 核查任务' : '',
               ]
                 .filter(Boolean)

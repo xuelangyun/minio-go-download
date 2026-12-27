@@ -159,3 +159,21 @@ CREATE INDEX IF NOT EXISTS idx_run_items_disk_stats
   ON download_run_items (run_id, assigned_disk_uuid, status, expected_bytes, actual_bytes);
 CREATE INDEX IF NOT EXISTS idx_run_items_manifest_item
   ON download_run_items (manifest_item_id);
+
+-- 10. 盘间任务归类移动审计表（记录单条 episode 跨盘归类轨迹，支撑批次核对与防重复校验）
+CREATE TABLE IF NOT EXISTS consolidation_move_logs (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id         TEXT NOT NULL,               -- 归类作业 UUID
+  run_id         TEXT NOT NULL,               -- 所属下载批次 ID
+  run_item_id    INTEGER NOT NULL,            -- download_run_items 主键 ID
+  task_group     TEXT NOT NULL,               -- 任务分组名
+  local_rel_path TEXT NOT NULL,               -- 盘内相对目录路径
+  src_disk_uuid  TEXT NOT NULL,               -- 移出源盘 UUID
+  dst_disk_uuid  TEXT NOT NULL,               -- 移入目标盘 UUID
+  file_count     INTEGER NOT NULL DEFAULT 0,  -- 移动文件数
+  actual_bytes   INTEGER NOT NULL DEFAULT 0,  -- 移动实际字节数
+  moved_at       TEXT NOT NULL,               -- 完成时间 RFC3339
+  FOREIGN KEY (run_id) REFERENCES download_runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_consolidation_logs_run_disks
+  ON consolidation_move_logs (run_id, src_disk_uuid, dst_disk_uuid);

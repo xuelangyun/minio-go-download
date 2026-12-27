@@ -191,5 +191,7 @@ type ReassignResult struct {
 
 // RetryFailedResult 重试失败项操作结果。
 type RetryFailedResult struct {
-	RetriedCount int64 `json:"retried_count"` // 重新入队的失败条目数
+	RetriedCount int64  `json:"retried_count"`          // 重新重置为待处理的失败条目数
+	RunStatus    string `json:"run_status,omitempty"`   // 操作后的批次状态
+	AutoStarted  bool   `json:"auto_started,omitempty"` // 是否已自动启动下载（PAUSED 批次保持暂停为 false）
 }

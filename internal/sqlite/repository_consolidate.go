@@ -1,0 +1,347 @@
+package sqlite
+
+import (
+	"context"
+	"fmt"
+
+	"minio-downloader/internal/model"
+)
+
+// RunVerifyItemRow 单条待核对轻量明细行。
+type RunVerifyItemRow struct {
+	ItemID           int64  // download_run_items 主键 ID
+	EpisodeID        string // 业务 episode_id
+	TaskGroup        string // 任务分组名
+	AssignedDiskUUID string // 当前归属磁盘 UUID
+	LocalRelPath     string // 盘内相对目录路径
+	Status           string // 执行状态
+	ExpectedBytes    int64  // 预估字节数
+	ActualBytes      int64  // 实际落盘字节数
+}
+
+// DiskConsolidationTraffic 单盘累计归类移入与移出汇总统计。
+type DiskConsolidationTraffic struct {
+	DiskUUID      string // 磁盘 UUID
+	MovedInItems  int64  // 累计归类移入条数
+	MovedInBytes  int64  // 累计归类移入字节数
+	MovedOutItems int64  // 累计归类移出条数
+	MovedOutBytes int64  // 累计归类移出字节数
+}
+
+// MovedOutRelPathRow 归类移出记录行（用于核对源盘是否残留重复目录）。
+type MovedOutRelPathRow struct {
+	RunItemID    int64  // download_run_items 主键 ID
+	EpisodeID    string // 业务 episode_id
+	TaskGroup    string // 任务分组名
+	LocalRelPath string // 盘内相对路径
+	SrcDiskUUID  string // 已移出的源盘 UUID
+	DstDiskUUID  string // 移入的目标盘 UUID
+	ActualBytes  int64  // 实际字节数
+}
+
+// CompletedDiskGroupStat 单盘单个 task_group 已完成数据汇总（供归类规划使用）。
+type CompletedDiskGroupStat struct {
+	DiskUUID   string // 磁盘 UUID
+	TaskGroup  string // 任务分组名
+	ItemCount  int64  // 已完成条数
+	TotalBytes int64  // 已完成总字节数（优先 actual_bytes，缺失回退 expected_bytes）
+}
+
+// ConsolidateCandidateItem 待归类移动的单条已完成明细。
+type ConsolidateCandidateItem struct {
+	RunItemID     int64  // download_run_items 主键 ID
+	EpisodeID     string // 业务 episode_id
+	TaskGroup     string // 任务分组名
+	LocalRelPath  string // 盘内相对路径
+	FileCount     int    // 文件数量
+	ExpectedBytes int64  // 预估字节数
+	ActualBytes   int64  // 实际字节数
+}
+
+// CommitEpisodeMoveInput 原子提交单条 Episode 跨盘归类移动事务参数。
+type CommitEpisodeMoveInput struct {
+	JobID          string // 归类作业 UUID
+	RunID          string // 下载批次 ID
+	RunItemID      int64  // download_run_items 主键 ID
+	TaskGroup      string // 任务分组名
+	LocalRelPath   string // 盘内相对路径
+	SrcDiskUUID    string // 源盘 UUID
+	DstDiskUUID    string // 目标盘 UUID
+	DstMountPoint  string // 目标盘挂载点
+	DstDataRoot    string // 目标盘数据根目录
+	FileCount      int    // 实际文件数
+	ActualBytes    int64  // 实际移动字节数
+	ExpectedBytes  int64  // 预估字节数（同步 download_run_disks.assigned_bytes）
+}
+
+// GetRunDiskTaskGroupReportStats 按 (assigned_disk_uuid, task_group) 聚合批次全量报表行（供 Excel 导出使用）。
+func (s *Store) GetRunDiskTaskGroupReportStats(ctx context.Context, runID string) ([]model.DiskTaskGroupReportRow, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT
+			i.assigned_disk_uuid,
+			COALESCE(NULLIF(mi.task_group, ''), '(未分组)'),
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN i.status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN i.status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN i.status = 'FAILED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN i.status IN ('PENDING', 'DOWNLOADING') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN i.status = 'COMPLETED' AND i.actual_bytes > 0 THEN i.actual_bytes ELSE i.expected_bytes END), 0),
+			COALESCE(SUM(i.actual_bytes), 0),
+			COALESCE(SUM(i.expected_bytes), 0)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ?
+		GROUP BY i.assigned_disk_uuid, COALESCE(NULLIF(mi.task_group, ''), '(未分组)')
+		ORDER BY i.assigned_disk_uuid ASC, 8 DESC, 3 DESC, 2 ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]model.DiskTaskGroupReportRow, 0)
+	for rows.Next() {
+		var r model.DiskTaskGroupReportRow
+		if err := rows.Scan(
+			&r.DiskUUID, &r.TaskGroup, &r.AssignedItems,
+			&r.CompletedItems, &r.SkippedEmptyItems, &r.FailedItems, &r.PendingItems,
+			&r.EffectiveBytes, &r.ActualBytes, &r.ExpectedBytes,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// StreamRunVerifyItems 按磁盘与相对路径字典序流式读取待核对行，降低内存占用并利好机械盘顺序 stat。
+func (s *Store) StreamRunVerifyItems(
+	ctx context.Context,
+	runID string,
+	optionalDiskUUID string,
+	visit func(RunVerifyItemRow) error,
+) error {
+	query := `
+		SELECT i.id, mi.episode_id, mi.task_group, i.assigned_disk_uuid,
+			mi.local_rel_path, i.status, i.expected_bytes, i.actual_bytes
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ?`
+	args := []any{runID}
+	if optionalDiskUUID != "" {
+		query += ` AND i.assigned_disk_uuid = ?`
+		args = append(args, optionalDiskUUID)
+	}
+	query += ` ORDER BY i.assigned_disk_uuid ASC, mi.local_rel_path ASC`
+
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var r RunVerifyItemRow
+		if err := rows.Scan(
+			&r.ItemID, &r.EpisodeID, &r.TaskGroup, &r.AssignedDiskUUID,
+			&r.LocalRelPath, &r.Status, &r.ExpectedBytes, &r.ActualBytes,
+		); err != nil {
+			return err
+		}
+		if err := visit(r); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// GetDiskConsolidationMoveTraffic 统计批次各盘累计归类移入与移出的条数和字节数。
+func (s *Store) GetDiskConsolidationMoveTraffic(ctx context.Context, runID string) ([]DiskConsolidationTraffic, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT disk_uuid,
+			COALESCE(SUM(in_items), 0), COALESCE(SUM(in_bytes), 0),
+			COALESCE(SUM(out_items), 0), COALESCE(SUM(out_bytes), 0)
+		FROM (
+			SELECT dst_disk_uuid AS disk_uuid, COUNT(1) AS in_items, COALESCE(SUM(actual_bytes), 0) AS in_bytes, 0 AS out_items, 0 AS out_bytes
+			FROM consolidation_move_logs WHERE run_id = ? GROUP BY dst_disk_uuid
+			UNION ALL
+			SELECT src_disk_uuid AS disk_uuid, 0 AS in_items, 0 AS in_bytes, COUNT(1) AS out_items, COALESCE(SUM(actual_bytes), 0) AS out_bytes
+			FROM consolidation_move_logs WHERE run_id = ? GROUP BY src_disk_uuid
+		)
+		GROUP BY disk_uuid
+	`, runID, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]DiskConsolidationTraffic, 0)
+	for rows.Next() {
+		var t DiskConsolidationTraffic
+		if err := rows.Scan(&t.DiskUUID, &t.MovedInItems, &t.MovedInBytes, &t.MovedOutItems, &t.MovedOutBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ListMovedOutRelPaths 列出批次中每一条目前不处于原移出源盘的归类记录，供核对检测源盘是否残留重复目录。
+func (s *Store) ListMovedOutRelPaths(ctx context.Context, runID string) ([]MovedOutRelPathRow, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT DISTINCT l.run_item_id, mi.episode_id, l.task_group, l.local_rel_path,
+			l.src_disk_uuid, i.assigned_disk_uuid, l.actual_bytes
+		FROM consolidation_move_logs l
+		JOIN download_run_items i ON i.id = l.run_item_id
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE l.run_id = ? AND i.assigned_disk_uuid <> l.src_disk_uuid
+		ORDER BY l.src_disk_uuid ASC, l.local_rel_path ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]MovedOutRelPathRow, 0)
+	for rows.Next() {
+		var r MovedOutRelPathRow
+		if err := rows.Scan(&r.RunItemID, &r.EpisodeID, &r.TaskGroup, &r.LocalRelPath, &r.SrcDiskUUID, &r.DstDiskUUID, &r.ActualBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListCompletedGroupStatsByDisk 聚合批次各磁盘各 task_group 的 COMPLETED 条数与字节数（供归类规划使用）。
+func (s *Store) ListCompletedGroupStatsByDisk(ctx context.Context, runID string) ([]CompletedDiskGroupStat, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT
+			i.assigned_disk_uuid,
+			COALESCE(NULLIF(mi.task_group, ''), '(未分组)'),
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN i.actual_bytes > 0 THEN i.actual_bytes ELSE i.expected_bytes END), 0)
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status = 'COMPLETED' AND i.assigned_disk_uuid <> ''
+		GROUP BY i.assigned_disk_uuid, COALESCE(NULLIF(mi.task_group, ''), '(未分组)')
+		ORDER BY 4 ASC, 3 ASC
+	`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]CompletedDiskGroupStat, 0)
+	for rows.Next() {
+		var st CompletedDiskGroupStat
+		if err := rows.Scan(&st.DiskUUID, &st.TaskGroup, &st.ItemCount, &st.TotalBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// ListCompletedItemsForGroupMove 读取指定源盘上某个 task_group 的全部已完成条目（按相对路径字典序利于机械盘顺序读）。
+func (s *Store) ListCompletedItemsForGroupMove(
+	ctx context.Context,
+	runID, srcDiskUUID, taskGroup string,
+) ([]ConsolidateCandidateItem, error) {
+	rows, err := s.readDB.QueryContext(ctx, `
+		SELECT i.id, mi.episode_id, COALESCE(NULLIF(mi.task_group, ''), '(未分组)'),
+			mi.local_rel_path, i.file_count, i.expected_bytes, i.actual_bytes
+		FROM download_run_items i
+		JOIN manifest_items mi ON mi.id = i.manifest_item_id
+		WHERE i.run_id = ? AND i.status = 'COMPLETED' AND i.assigned_disk_uuid = ?
+			AND COALESCE(NULLIF(mi.task_group, ''), '(未分组)') = ?
+		ORDER BY mi.local_rel_path ASC
+	`, runID, srcDiskUUID, taskGroup)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]ConsolidateCandidateItem, 0)
+	for rows.Next() {
+		var it ConsolidateCandidateItem
+		if err := rows.Scan(&it.RunItemID, &it.EpisodeID, &it.TaskGroup, &it.LocalRelPath, &it.FileCount, &it.ExpectedBytes, &it.ActualBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// CommitConsolidatedEpisodeMove 在单事务内原子提交单条 Episode 的跨盘归类结果、绑定盘统计更新与移动审计记录。
+func (s *Store) CommitConsolidatedEpisodeMove(ctx context.Context, in CommitEpisodeMoveInput) error {
+	if in.RunItemID <= 0 || in.SrcDiskUUID == "" || in.DstDiskUUID == "" || in.SrcDiskUUID == in.DstDiskUUID {
+		return fmt.Errorf("无效的归类提交参数: item=%d src=%s dst=%s", in.RunItemID, in.SrcDiskUUID, in.DstDiskUUID)
+	}
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := nowRFC3339()
+	// 确保目标盘已在 download_run_disks 注册（支持额外加入的空闲新盘）
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO download_run_disks (
+			run_id, disk_uuid, mount_point, data_root, priority_order,
+			runtime_state, assigned_items, completed_items, assigned_bytes, written_bytes
+		) VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(priority_order), -1) + 1 FROM download_run_disks WHERE run_id = ?), 'ONLINE', 0, 0, 0, 0)
+		ON CONFLICT(run_id, disk_uuid) DO UPDATE SET
+			mount_point = excluded.mount_point,
+			data_root   = excluded.data_root
+	`, in.RunID, in.DstDiskUUID, in.DstMountPoint, in.DstDataRoot, in.RunID); err != nil {
+		return err
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE download_run_items
+		SET assigned_disk_uuid = ?, file_count = ?, actual_bytes = ?, updated_at = ?
+		WHERE id = ? AND run_id = ? AND status = 'COMPLETED' AND assigned_disk_uuid = ?
+	`, in.DstDiskUUID, in.FileCount, in.ActualBytes, now, in.RunItemID, in.RunID, in.SrcDiskUUID)
+	if err != nil {
+		return err
+	}
+	aff, _ := res.RowsAffected()
+	if aff == 0 {
+		return fmt.Errorf("归类条目状态已变化，拒绝重复提交: item=%d", in.RunItemID)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO consolidation_move_logs (
+			job_id, run_id, run_item_id, task_group, local_rel_path,
+			src_disk_uuid, dst_disk_uuid, file_count, actual_bytes, moved_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, in.JobID, in.RunID, in.RunItemID, in.TaskGroup, in.LocalRelPath,
+		in.SrcDiskUUID, in.DstDiskUUID, in.FileCount, in.ActualBytes, now); err != nil {
+		return err
+	}
+
+	// 同步增减源盘与目标盘的汇总统计（钳制下限为 0）
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_disks
+		SET assigned_items  = MAX(0, assigned_items - 1),
+			completed_items = MAX(0, completed_items - 1),
+			assigned_bytes  = MAX(0, assigned_bytes - ?),
+			written_bytes   = MAX(0, written_bytes - ?)
+		WHERE run_id = ? AND disk_uuid = ?
+	`, in.ExpectedBytes, in.ActualBytes, in.RunID, in.SrcDiskUUID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_run_disks
+		SET assigned_items  = assigned_items + 1,
+			completed_items = completed_items + 1,
+			assigned_bytes  = assigned_bytes + ?,
+			written_bytes   = written_bytes + ?
+		WHERE run_id = ? AND disk_uuid = ?
+	`, in.ExpectedBytes, in.ActualBytes, in.RunID, in.DstDiskUUID); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}

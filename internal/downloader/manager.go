@@ -33,6 +33,7 @@ type Manager struct {
 
 	mu           sync.RWMutex
 	activeRuns   map[string]*activeRun
+	consolidator *consolidateCoordinator
 	shuttingDown atomic.Bool
 }
 
@@ -52,12 +53,13 @@ func NewManager(
 	runtimeCfg *config.RuntimeManager,
 ) *Manager {
 	return &Manager{
-		store:       store,
-		manifestSvc: manifestSvc,
-		diskMgr:     diskMgr,
-		minioClient: minioClient,
-		runtimeCfg:  runtimeCfg,
-		activeRuns:  make(map[string]*activeRun),
+		store:        store,
+		manifestSvc:  manifestSvc,
+		diskMgr:      diskMgr,
+		minioClient:  minioClient,
+		runtimeCfg:   runtimeCfg,
+		activeRuns:   make(map[string]*activeRun),
+		consolidator: newConsolidateCoordinator(),
 	}
 }
 
@@ -385,6 +387,9 @@ func (m *Manager) ResumeRunWithOptions(ctx context.Context, runID string, req mo
 // 当 opts.DeleteCompletedData 为 true 时，会先校验磁盘在线/挂载完整，物理删除本批次该盘上已完成的目录与随盘 CSV，
 // 再将已完成/空跳过/失败项与未完成项一并重置为 PENDING 改派到其他健康盘（无可用盘时挂起为 PAUSED_WAIT_DISK）。
 func (m *Manager) RemoveDiskFromRun(ctx context.Context, runID, diskUUID string, opts model.RemoveDiskRequest) (model.ReassignResult, error) {
+	if m.IsRunLockedByConsolidation(runID) {
+		return model.ReassignResult{}, fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再移出磁盘")
+	}
 	m.mu.RLock()
 	ar, running := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -595,6 +600,9 @@ func (m *Manager) RemoveDiskFromRun(ctx context.Context, runID, diskUUID string,
 
 // CancelRun 取消下载批次并清理各绑定盘的 .staging/<run_id> 残片。
 func (m *Manager) CancelRun(ctx context.Context, runID string) error {
+	if m.IsRunLockedByConsolidation(runID) {
+		return fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再取消批次")
+	}
 	m.mu.Lock()
 	ar, ok := m.activeRuns[runID]
 	if ok {
@@ -617,6 +625,9 @@ func (m *Manager) CancelRun(ctx context.Context, runID string) error {
 
 // DeleteRun 删除已终结（已取消/已完成/部分失败）的下载批次记录，不触碰磁盘上已下载的数据文件。
 func (m *Manager) DeleteRun(ctx context.Context, runID string) error {
+	if m.IsRunLockedByConsolidation(runID) {
+		return fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再删除批次")
+	}
 	m.mu.RLock()
 	_, active := m.activeRuns[runID]
 	m.mu.RUnlock()
@@ -719,8 +730,12 @@ func (m *Manager) ResumeDisk(ctx context.Context, runID, diskUUID string) error 
 	return w.Resume()
 }
 
-// RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING 并自动重新入队或恢复运行。
+// RetryFailedItems 将批次内全部 FAILED 项重置为 PENDING；
+// 已暂停批次仅重置为待处理而不误触发整批恢复下载；已完结/部分失败批次自动拉起仅重试该批失败项。
 func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.RetryFailedResult, error) {
+	if m.IsRunLockedByConsolidation(runID) {
+		return model.RetryFailedResult{}, fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再重试失败项")
+	}
 	items, err := m.store.RequeueFailedItemsWithViews(ctx, runID)
 	if err != nil {
 		return model.RetryFailedResult{}, err
@@ -735,17 +750,38 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 	m.mu.RUnlock()
 
 	if !running {
+		detail, dErr := m.store.GetDownloadRunDetail(ctx, runID)
+		if dErr != nil {
+			return model.RetryFailedResult{RetriedCount: cnt}, dErr
+		}
+		// 暂停或等待换盘批次严格保持原暂停状态，绝不因点「重试失败项」误拉起整批下载
+		if detail.Run.Status == model.RunStatusPaused || detail.Run.Status == model.RunStatusPausedWaitDisk {
+			_ = m.store.SyncDownloadRunStats(ctx, runID, detail.Run.Status, detail.Run.LastError, false)
+			return model.RetryFailedResult{
+				RetriedCount: cnt,
+				RunStatus:    detail.Run.Status,
+				AutoStarted:  false,
+			}, nil
+		}
 		if err := m.startRunByID(ctx, runID, startRunOptions{}); err != nil {
 			return model.RetryFailedResult{RetriedCount: cnt}, err
 		}
-		return model.RetryFailedResult{RetriedCount: cnt}, nil
+		return model.RetryFailedResult{
+			RetriedCount: cnt,
+			RunStatus:    model.RunStatusRunning,
+			AutoStarted:  true,
+		}, nil
 	}
 
 	ar.topoMu.Lock()
 	defer ar.topoMu.Unlock()
 
-	// 运行中批次：同步扣减内存失败计数，将健康盘归属项直接重新入队；非在线盘项仅在已绑定健康盘内尝试改派（不自动拉入未选盘）
-	addClampedAtomic(&ar.failedItems, -cnt)
+	// 以明细表真实聚合值校准失败计数，杜绝缓存或相对扣减偏差导致完成后仍显示失败条数
+	if agg, aErr := m.store.GetRunAggregatedCounts(ctx, runID); aErr == nil {
+		ar.failedItems.Store(agg.Failed)
+	} else {
+		addClampedAtomic(&ar.failedItems, -cnt)
+	}
 
 	var needReassign []model.DownloadRunItemView
 	requeuedOnline := 0
@@ -780,7 +816,11 @@ func (m *Manager) RetryFailedItems(ctx context.Context, runID string) (model.Ret
 		ar.bumpTopologyVersion()
 		_ = m.store.SyncDownloadRunStats(ctx, runID, nextStatus, nextErr, false)
 	}
-	return model.RetryFailedResult{RetriedCount: cnt}, nil
+	return model.RetryFailedResult{
+		RetriedCount: cnt,
+		RunStatus:    nextStatus,
+		AutoStarted:  true,
+	}, nil
 }
 
 // ActiveRunsTelemetry 采样全部活跃下载批次实时遥测（供 TelemetryHub 每 500ms 广播）。
@@ -841,6 +881,7 @@ func (m *Manager) Shutdown() {
 //   - 全部收拢后导出增量随盘清单，并将未自然完结的批次统一持久化为 PAUSED。
 func (m *Manager) ShutdownWithOptions(opts ShutdownOptions) {
 	m.shuttingDown.Store(true)
+	m.shutdownConsolidation()
 
 	m.mu.RLock()
 	runs := make([]*activeRun, 0, len(m.activeRuns))
@@ -1006,6 +1047,9 @@ func (m *Manager) buildCandidateDisksFromViews(views []model.RegisteredDiskView,
 
 // startRunByID 启动指定批次（采用按盘计数 + 分页流式拉取，避免启动瞬间将 15 万+ 明细全量载入内存）。
 func (m *Manager) startRunByID(ctx context.Context, runID string, opts startRunOptions) error {
+	if m.IsRunLockedByConsolidation(runID) {
+		return fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再启动下载")
+	}
 	var detail model.DownloadRunDetail
 	var pendingStatsByDisk map[string]sqlite.DiskPendingStats
 	var regViews []model.RegisteredDiskView
@@ -1043,6 +1087,13 @@ func (m *Manager) startRunByID(ctx context.Context, runID string, opts startRunO
 		}
 		if err := m.store.ResetRunDownloadingToPending(ctx, runID); err != nil {
 			return err
+		}
+		// 用明细表实时聚合计数覆写批次缓存字段，杜绝重试失败项后仍残留旧 failed_items 计数
+		if agg, aErr := m.store.GetRunAggregatedCounts(ctx, runID); aErr == nil {
+			detail.Run.CompletedItems = agg.Completed
+			detail.Run.SkippedEmptyItems = agg.Skipped
+			detail.Run.FailedItems = agg.Failed
+			detail.Run.DownloadedBytes = agg.DownloadedBytes
 		}
 		pendingStatsByDisk, err = m.store.GetRunPendingStatsByDisk(ctx, runID)
 		if err != nil {
@@ -2122,6 +2173,19 @@ func (ar *activeRun) checkCompletion(ctx context.Context) {
 	}
 
 	finalStatus := model.RunStatusCompleted
+	// 收尾判定前以 SQLite 明细表真实聚合值为准，避免残留脏失败计数误判为 PARTIAL_FAILED
+	if ar.mgr != nil && ar.mgr.store != nil {
+		if agg, aErr := ar.mgr.store.GetRunAggregatedCounts(context.Background(), ar.runID); aErr == nil {
+			if agg.Pending+agg.Downloading > 0 {
+				ar.mu.Unlock()
+				return
+			}
+			ar.completedItems.Store(agg.Completed)
+			ar.skippedEmptyItems.Store(agg.Skipped)
+			ar.failedItems.Store(agg.Failed)
+			ar.downloadedBytes.Store(agg.DownloadedBytes)
+		}
+	}
 	if ar.failedItems.Load() > 0 {
 		finalStatus = model.RunStatusPartialFailed
 	}

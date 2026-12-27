@@ -201,6 +201,16 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.GET("/downloads/runs/:runId/disks/:diskUuid/remove-preview", s.handlePreviewRemoveDisk)
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/remove", s.handleRemoveDisk)
 		v1.POST("/downloads/runs/:runId/retry-failed", s.handleRetryFailed)
+		v1.POST("/downloads/runs/:runId/verify", s.handleVerifyDownloadRun)
+		v1.GET("/downloads/runs/:runId/export-excel", s.handleExportDownloadRunExcel)
+
+		// 5.1 盘间任务归类移动
+		v1.POST("/consolidate/plan", s.handlePlanConsolidation)
+		v1.POST("/consolidate/jobs", s.handleStartConsolidationJob)
+		v1.GET("/consolidate/jobs/current", s.handleGetCurrentConsolidationJob)
+		v1.POST("/consolidate/jobs/:jobId/pause", s.handlePauseConsolidationJob)
+		v1.POST("/consolidate/jobs/:jobId/resume", s.handleResumeConsolidationJob)
+		v1.POST("/consolidate/jobs/:jobId/cancel", s.handleCancelConsolidationJob)
 
 		// 6. PG 数据核查中心
 		v1.GET("/checker/stats", s.handleCheckerStats)

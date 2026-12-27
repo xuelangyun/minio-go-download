@@ -2,8 +2,10 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -218,4 +220,33 @@ func (s *Server) handleRetryFailed(c *gin.Context) {
 		return
 	}
 	writeOK(c, res)
+}
+
+// handleVerifyDownloadRun 核对指定单盘或全批次的实盘数据条数、大小与归类残留重复情况。
+func (s *Server) handleVerifyDownloadRun(c *gin.Context) {
+	var req model.VerifyRunDataRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, "核对请求参数错误: "+err.Error())
+		return
+	}
+	report, err := s.dlMgr.VerifyRunData(c.Request.Context(), c.Param("runId"), req)
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, report)
+}
+
+// handleExportDownloadRunExcel 导出包含各盘任务明细、盘小计与全批次合计的原生 .xlsx 报表。
+func (s *Server) handleExportDownloadRunExcel(c *gin.Context) {
+	data, filename, err := s.dlMgr.ExportRunReportExcel(c.Request.Context(), c.Param("runId"))
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	encodedName := url.PathEscape(filename)
+	c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="report.xlsx"; filename*=UTF-8''%s`, encodedName))
+	c.Header("Cache-Control", "no-store")
+	c.Data(http.StatusOK, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", data)
 }
