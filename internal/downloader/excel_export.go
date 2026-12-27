@@ -83,10 +83,14 @@ type diskReportGroup struct {
 	mountPoint    string                         // 挂载点
 	runtimeState  string                         // 运行状态
 	priorityOrder int                            // 排序优先级
+	isUnassigned  bool                           // 是否为待分配虚拟分组（不计入物理盘数）
 	rows          []model.DiskTaskGroupReportRow // 该盘下各任务组统计行
 	totalItems    int64                          // 盘内总条数
 	completed     int64                          // 盘内已完成条数
-	totalBytes    int64                          // 盘内有效总字节
+	skippedEmpty  int64                          // 盘内空目录跳过条数
+	pendingFailed int64                          // 盘内未完成/失败条数
+	actualBytes   int64                          // 盘内已完成实盘总字节
+	totalBytes    int64                          // 盘内有效总字节（空目录跳过按 0 计）
 }
 
 // ExportRunReportExcel 生成包含「各盘任务明细 / 各盘汇总 / 任务聚拢分布」三张美观样式工作表的原生 .xlsx 报表。
@@ -103,7 +107,8 @@ func (m *Manager) ExportRunReportExcel(ctx context.Context, runID string) ([]byt
 		return nil, "", err
 	}
 
-	sheets := buildRunExcelSheets(detail, reportRows, time.Now())
+	consolidating := m.IsRunLockedByConsolidation(runID)
+	sheets := buildRunExcelSheetsWithOptions(detail, reportRows, time.Now(), consolidating)
 	data, err := encodeXLSXWorkbook(sheets)
 	if err != nil {
 		return nil, "", err
@@ -118,6 +123,15 @@ func (m *Manager) ExportRunReportExcel(ctx context.Context, runID string) ([]byt
 
 // buildRunExcelSheets 根据批次详情与聚合明细构建三张标准统计工作表。
 func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.DiskTaskGroupReportRow, exportAt time.Time) []xlsxSheet {
+	return buildRunExcelSheetsWithOptions(detail, reportRows, exportAt, false)
+}
+
+func buildRunExcelSheetsWithOptions(
+	detail model.DownloadRunDetail,
+	reportRows []model.DiskTaskGroupReportRow,
+	exportAt time.Time,
+	consolidating bool,
+) []xlsxSheet {
 	diskMeta := make(map[string]*diskReportGroup, len(detail.Disks))
 	diskOrder := make([]*diskReportGroup, 0, len(detail.Disks)+1)
 	for _, d := range detail.Disks {
@@ -140,7 +154,7 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 	})
 
 	var unassignedGroup *diskReportGroup
-	var grandItems, grandCompleted, grandBytes int64
+	var grandItems, grandCompleted, grandSkipped, grandPendingFailed, grandActualBytes, grandBytes int64
 	uniqueTasks := make(map[string]struct{})
 	type taskDistItem struct {
 		diskLabel string
@@ -148,19 +162,38 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		bytes     int64
 	}
 	type taskAggregate struct {
-		taskGroup  string
-		totalItems int64
-		totalBytes int64
-		dists      []taskDistItem
+		taskGroup       string
+		totalItems      int64
+		totalBytes      int64
+		unassignedItems int64
+		unassignedBytes int64
+		dists           []taskDistItem
 	}
 	taskMap := make(map[string]*taskAggregate)
 	taskList := make([]*taskAggregate, 0)
+	ensureTaskAgg := func(taskGroup string) *taskAggregate {
+		ta, exists := taskMap[taskGroup]
+		if !exists {
+			ta = &taskAggregate{taskGroup: taskGroup}
+			taskMap[taskGroup] = ta
+			taskList = append(taskList, ta)
+		}
+		return ta
+	}
 
 	for _, r := range reportRows {
 		uniqueTasks[r.TaskGroup] = struct{}{}
+		pendFail := r.PendingItems + r.FailedItems
 		grandItems += r.AssignedItems
 		grandCompleted += r.CompletedItems
+		grandSkipped += r.SkippedEmptyItems
+		grandPendingFailed += pendFail
+		grandActualBytes += r.ActualBytes
 		grandBytes += r.EffectiveBytes
+
+		ta := ensureTaskAgg(r.TaskGroup)
+		ta.totalItems += r.AssignedItems
+		ta.totalBytes += r.EffectiveBytes
 
 		if r.DiskUUID == "" {
 			if unassignedGroup == nil {
@@ -169,12 +202,19 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 					label:        "待分配（未归属磁盘）",
 					mountPoint:   "-",
 					runtimeState: "UNASSIGNED",
+					isUnassigned: true,
 				}
 			}
 			unassignedGroup.rows = append(unassignedGroup.rows, r)
 			unassignedGroup.totalItems += r.AssignedItems
 			unassignedGroup.completed += r.CompletedItems
+			unassignedGroup.skippedEmpty += r.SkippedEmptyItems
+			unassignedGroup.pendingFailed += pendFail
+			unassignedGroup.actualBytes += r.ActualBytes
 			unassignedGroup.totalBytes += r.EffectiveBytes
+
+			ta.unassignedItems += r.AssignedItems
+			ta.unassignedBytes += r.EffectiveBytes
 			continue
 		}
 
@@ -192,52 +232,72 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		grp.rows = append(grp.rows, r)
 		grp.totalItems += r.AssignedItems
 		grp.completed += r.CompletedItems
+		grp.skippedEmpty += r.SkippedEmptyItems
+		grp.pendingFailed += pendFail
+		grp.actualBytes += r.ActualBytes
 		grp.totalBytes += r.EffectiveBytes
 
-		ta, exists := taskMap[r.TaskGroup]
-		if !exists {
-			ta = &taskAggregate{taskGroup: r.TaskGroup}
-			taskMap[r.TaskGroup] = ta
-			taskList = append(taskList, ta)
-		}
-		ta.totalItems += r.AssignedItems
-		ta.totalBytes += r.EffectiveBytes
 		ta.dists = append(ta.dists, taskDistItem{
 			diskLabel: grp.label,
 			items:     r.AssignedItems,
 			bytes:     r.EffectiveBytes,
 		})
 	}
+
+	physicalDiskCount := len(diskOrder)
+	nonEmptyPhysicalDisks := 0
+	for _, grp := range diskOrder {
+		if len(grp.rows) > 0 {
+			nonEmptyPhysicalDisks++
+		}
+	}
 	if unassignedGroup != nil {
 		diskOrder = append(diskOrder, unassignedGroup)
 	}
 
-	metaLine := fmt.Sprintf("来源清单：%s   |   批次状态：%s   |   涉及磁盘：%d 块   |   导出时间：%s",
-		detail.Run.ManifestName, runStatusZh(detail.Run.Status), len(diskOrder), exportAt.Format("2006-01-02 15:04:05"))
+	diskCountSummary := fmt.Sprintf("物理盘 %d 块", physicalDiskCount)
+	if unassignedGroup != nil {
+		diskCountSummary += "（另有待分配）"
+	}
+	metaLine := fmt.Sprintf("来源清单：%s   |   批次状态：%s   |   涉及磁盘：%s   |   导出时间：%s",
+		sanitizeExcelCellText(detail.Run.ManifestName, false),
+		runStatusZh(detail.Run.Status),
+		diskCountSummary,
+		exportAt.Format("2006-01-02 15:04:05"),
+	)
+	if consolidating {
+		metaLine += "   |   提示：盘间归类作业进行中（当前为中间快照）"
+	}
+
 	safeRatio := func(part, total int64) float64 {
 		if total <= 0 {
 			return 0
 		}
 		return float64(part) / float64(total)
 	}
+	totalRatio := 0.0
+	if grandBytes > 0 {
+		totalRatio = 1.0
+	}
 	bytesToGB := func(b int64) float64 {
 		return float64(b) / (1024.0 * 1024.0 * 1024.0)
 	}
 
-	// Sheet 1：各盘任务明细（每盘任务列表 + 盘小计 + 底部全批次合计）
+	// Sheet 1：各盘任务明细（区分已完成实盘与含待下预估的总有效大小；空跳过按 0 计）
+	const s1Cols = 9
 	s1 := xlsxSheet{
 		name:       "各盘任务明细",
-		colCount:   7,
+		colCount:   s1Cols,
 		freezeRows: 3,
 		merges: []xlsxMergeRange{
-			{startCol: 1, startRow: 1, endCol: 7, endRow: 1},
-			{startCol: 1, startRow: 2, endCol: 7, endRow: 2},
+			{startCol: 1, startRow: 1, endCol: s1Cols, endRow: 1},
+			{startCol: 1, startRow: 2, endCol: s1Cols, endRow: 2},
 		},
 	}
 	s1.rows = append(s1.rows,
-		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("批次磁盘任务统计报表 — %s", detail.Run.RunName), 7, xlsxStyleTitle)},
-		xlsxRow{height: 21, cells: buildBannerRow(metaLine, 7, xlsxStyleMeta)},
-		xlsxRow{height: 24, cells: buildHeaderRow([]string{"磁盘名称", "挂载路径", "任务名称", "数据条数", "数据大小 (GB)", "可读大小", "大小占比"})},
+		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("批次磁盘任务统计报表 — %s", sanitizeExcelCellText(detail.Run.RunName, false)), s1Cols, xlsxStyleTitle)},
+		xlsxRow{height: 21, cells: buildBannerRow(metaLine, s1Cols, xlsxStyleMeta)},
+		xlsxRow{height: 24, cells: buildHeaderRow([]string{"磁盘名称", "挂载路径", "任务名称", "已完成条数", "分配总条数", "已落盘大小 (GB)", "总有效大小 (GB)", "可读大小", "大小占比"})},
 	)
 
 	rowIdx := 0
@@ -245,16 +305,20 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		if len(grp.rows) == 0 {
 			continue
 		}
+		safeLabel := sanitizeExcelCellText(grp.label, true)
+		safeMount := sanitizeExcelCellText(grp.mountPoint, true)
 		for _, r := range grp.rows {
 			even := rowIdx%2 == 0
 			rowIdx++
 			s1.rows = append(s1.rows, xlsxRow{
 				height: 20,
 				cells: []xlsxCell{
-					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: grp.label},
-					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: grp.mountPoint},
-					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: r.TaskGroup},
+					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: safeLabel},
+					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: safeMount},
+					{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: sanitizeExcelCellText(r.TaskGroup, true)},
+					{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(r.CompletedItems)},
 					{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(r.AssignedItems)},
+					{style: pickStyle(even, xlsxStyleGBEven, xlsxStyleGBOdd), isNum: true, numVal: bytesToGB(r.ActualBytes)},
 					{style: pickStyle(even, xlsxStyleGBEven, xlsxStyleGBOdd), isNum: true, numVal: bytesToGB(r.EffectiveBytes)},
 					{style: pickStyle(even, xlsxStyleCenterEven, xlsxStyleCenterOdd), strVal: formatHumanBytes(r.EffectiveBytes)},
 					{style: pickStyle(even, xlsxStylePctEven, xlsxStylePctOdd), isNum: true, numVal: safeRatio(r.EffectiveBytes, grandBytes)},
@@ -265,43 +329,52 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		s1.rows = append(s1.rows, xlsxRow{
 			height: 22,
 			cells: []xlsxCell{
-				{style: xlsxStyleSubText, strVal: fmt.Sprintf("%s 小计", grp.label)},
-				{style: xlsxStyleSubText, strVal: grp.mountPoint},
+				{style: xlsxStyleSubText, strVal: fmt.Sprintf("%s 小计", safeLabel)},
+				{style: xlsxStyleSubText, strVal: safeMount},
 				{style: xlsxStyleSubText, strVal: fmt.Sprintf("共 %d 个任务", len(grp.rows))},
+				{style: xlsxStyleSubInt, isNum: true, numVal: float64(grp.completed)},
 				{style: xlsxStyleSubInt, isNum: true, numVal: float64(grp.totalItems)},
+				{style: xlsxStyleSubGB, isNum: true, numVal: bytesToGB(grp.actualBytes)},
 				{style: xlsxStyleSubGB, isNum: true, numVal: bytesToGB(grp.totalBytes)},
 				{style: xlsxStyleSubCenter, strVal: formatHumanBytes(grp.totalBytes)},
 				{style: xlsxStyleSubPct, isNum: true, numVal: safeRatio(grp.totalBytes, grandBytes)},
 			},
 		})
 	}
+	s1DiskText := fmt.Sprintf("物理盘 %d 块（有数据 %d 块）", physicalDiskCount, nonEmptyPhysicalDisks)
+	if unassignedGroup != nil {
+		s1DiskText += " + 待分配"
+	}
 	s1.rows = append(s1.rows, xlsxRow{
 		height: 26,
 		cells: []xlsxCell{
 			{style: xlsxStyleTotalText, strVal: "全批次合计"},
-			{style: xlsxStyleTotalText, strVal: fmt.Sprintf("共 %d 块盘", len(diskOrder))},
+			{style: xlsxStyleTotalText, strVal: s1DiskText},
 			{style: xlsxStyleTotalText, strVal: fmt.Sprintf("不重复任务 %d 个", len(uniqueTasks))},
+			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandCompleted)},
 			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandItems)},
+			{style: xlsxStyleTotalGB, isNum: true, numVal: bytesToGB(grandActualBytes)},
 			{style: xlsxStyleTotalGB, isNum: true, numVal: bytesToGB(grandBytes)},
 			{style: xlsxStyleTotalCenter, strVal: formatHumanBytes(grandBytes)},
-			{style: xlsxStyleTotalPct, isNum: true, numVal: 1.0},
+			{style: xlsxStyleTotalPct, isNum: true, numVal: totalRatio},
 		},
 	})
 
-	// Sheet 2：各盘汇总
+	// Sheet 2：各盘汇总（区分物理盘与待分配行，拆分已完成/空跳过/待处理与已落盘/总有效大小）
+	const s2Cols = 13
 	s2 := xlsxSheet{
 		name:       "各盘汇总",
-		colCount:   10,
+		colCount:   s2Cols,
 		freezeRows: 3,
 		merges: []xlsxMergeRange{
-			{startCol: 1, startRow: 1, endCol: 10, endRow: 1},
-			{startCol: 1, startRow: 2, endCol: 10, endRow: 2},
+			{startCol: 1, startRow: 1, endCol: s2Cols, endRow: 1},
+			{startCol: 1, startRow: 2, endCol: s2Cols, endRow: 2},
 		},
 	}
 	s2.rows = append(s2.rows,
-		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("各盘数据汇总 — %s", detail.Run.RunName), 10, xlsxStyleTitle)},
-		xlsxRow{height: 21, cells: buildBannerRow(metaLine, 10, xlsxStyleMeta)},
-		xlsxRow{height: 24, cells: buildHeaderRow([]string{"序号", "磁盘名称", "挂载路径", "状态", "任务数", "已完成条数", "分配总条数", "数据大小 (GB)", "可读大小", "大小占比"})},
+		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("各盘数据汇总 — %s", sanitizeExcelCellText(detail.Run.RunName, false)), s2Cols, xlsxStyleTitle)},
+		xlsxRow{height: 21, cells: buildBannerRow(metaLine, s2Cols, xlsxStyleMeta)},
+		xlsxRow{height: 24, cells: buildHeaderRow([]string{"序号", "磁盘名称", "挂载路径", "状态", "任务数", "已完成条数", "空跳过条数", "待处理/失败", "分配总条数", "已落盘大小 (GB)", "总有效大小 (GB)", "可读大小", "大小占比"})},
 	)
 	for i, grp := range diskOrder {
 		even := i%2 == 0
@@ -309,12 +382,15 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 			height: 20,
 			cells: []xlsxCell{
 				{style: pickStyle(even, xlsxStyleCenterEven, xlsxStyleCenterOdd), isNum: true, numVal: float64(i + 1)},
-				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: grp.label},
-				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: grp.mountPoint},
+				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: sanitizeExcelCellText(grp.label, true)},
+				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: sanitizeExcelCellText(grp.mountPoint, true)},
 				{style: pickStyle(even, xlsxStyleCenterEven, xlsxStyleCenterOdd), strVal: diskStateZh(grp.runtimeState)},
 				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(len(grp.rows))},
 				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(grp.completed)},
+				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(grp.skippedEmpty)},
+				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(grp.pendingFailed)},
 				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(grp.totalItems)},
+				{style: pickStyle(even, xlsxStyleGBEven, xlsxStyleGBOdd), isNum: true, numVal: bytesToGB(grp.actualBytes)},
 				{style: pickStyle(even, xlsxStyleGBEven, xlsxStyleGBOdd), isNum: true, numVal: bytesToGB(grp.totalBytes)},
 				{style: pickStyle(even, xlsxStyleCenterEven, xlsxStyleCenterOdd), strVal: formatHumanBytes(grp.totalBytes)},
 				{style: pickStyle(even, xlsxStylePctEven, xlsxStylePctOdd), isNum: true, numVal: safeRatio(grp.totalBytes, grandBytes)},
@@ -327,20 +403,31 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 			{style: xlsxStyleTotalCenter, strVal: ""},
 			{style: xlsxStyleTotalText, strVal: "全批次合计"},
 			{style: xlsxStyleTotalText, strVal: ""},
-			{style: xlsxStyleTotalCenter, strVal: fmt.Sprintf("%d 块盘", len(diskOrder))},
+			{style: xlsxStyleTotalCenter, strVal: diskCountSummary},
 			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(len(uniqueTasks))},
 			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandCompleted)},
+			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandSkipped)},
+			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandPendingFailed)},
 			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(grandItems)},
+			{style: xlsxStyleTotalGB, isNum: true, numVal: bytesToGB(grandActualBytes)},
 			{style: xlsxStyleTotalGB, isNum: true, numVal: bytesToGB(grandBytes)},
 			{style: xlsxStyleTotalCenter, strVal: formatHumanBytes(grandBytes)},
-			{style: xlsxStyleTotalPct, isNum: true, numVal: 1.0},
+			{style: xlsxStyleTotalPct, isNum: true, numVal: totalRatio},
 		},
 	})
 
-	// Sheet 3：任务聚拢分布（直观核对归类前后的跨盘情况）
+	// Sheet 3：任务聚拢分布（纳入待分配条目，杜绝“部分落盘+部分待分配”误标为已同盘）
+	spreadScore := func(ta *taskAggregate) int {
+		sc := len(ta.dists)
+		if ta.unassignedItems > 0 {
+			sc++
+		}
+		return sc
+	}
 	sort.Slice(taskList, func(i, j int) bool {
-		if len(taskList[i].dists) != len(taskList[j].dists) {
-			return len(taskList[i].dists) > len(taskList[j].dists)
+		si, sj := spreadScore(taskList[i]), spreadScore(taskList[j])
+		if si != sj {
+			return si > sj
 		}
 		if taskList[i].totalBytes != taskList[j].totalBytes {
 			return taskList[i].totalBytes > taskList[j].totalBytes
@@ -357,9 +444,9 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		},
 	}
 	s3.rows = append(s3.rows,
-		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("任务聚拢分布统计 — %s", detail.Run.RunName), 7, xlsxStyleTitle)},
+		xlsxRow{height: 30, cells: buildBannerRow(fmt.Sprintf("任务聚拢分布统计 — %s", sanitizeExcelCellText(detail.Run.RunName, false)), 7, xlsxStyleTitle)},
 		xlsxRow{height: 21, cells: buildBannerRow(metaLine, 7, xlsxStyleMeta)},
-		xlsxRow{height: 24, cells: buildHeaderRow([]string{"任务名称", "总条数", "数据大小 (GB)", "可读大小", "分布盘数", "聚拢状态", "所在磁盘分布明细"})},
+		xlsxRow{height: 24, cells: buildHeaderRow([]string{"任务名称", "总条数", "总有效大小 (GB)", "可读大小", "分布盘数", "聚拢状态", "所在磁盘分布明细"})},
 	)
 	var sumTaskItems, sumTaskBytes int64
 	singleDiskTasks := 0
@@ -370,39 +457,54 @@ func buildRunExcelSheets(detail model.DownloadRunDetail, reportRows []model.Disk
 		sort.Slice(ta.dists, func(a, b int) bool {
 			return ta.dists[a].bytes > ta.dists[b].bytes
 		})
-		distParts := make([]string, 0, len(ta.dists))
+		distParts := make([]string, 0, len(ta.dists)+1)
 		for _, dd := range ta.dists {
-			distParts = append(distParts, fmt.Sprintf("%s: %d条 (%s)", dd.diskLabel, dd.items, formatHumanBytes(dd.bytes)))
+			distParts = append(distParts, fmt.Sprintf("%s: %d条 (%s)", sanitizeExcelCellText(dd.diskLabel, false), dd.items, formatHumanBytes(dd.bytes)))
 		}
+		if ta.unassignedItems > 0 {
+			distParts = append(distParts, fmt.Sprintf("待分配: %d条 (%s)", ta.unassignedItems, formatHumanBytes(ta.unassignedBytes)))
+		}
+
 		badgeStyle := xlsxStyleBadgeOK
 		badgeText := "已同盘"
-		if len(ta.dists) > 1 {
+		switch {
+		case len(ta.dists) == 0 && ta.unassignedItems > 0:
+			badgeStyle = xlsxStyleBadgeWarn
+			badgeText = "全部待分配"
+		case len(ta.dists) == 1 && ta.unassignedItems > 0:
+			badgeStyle = xlsxStyleBadgeWarn
+			badgeText = "含待分配"
+		case len(ta.dists) > 1 && ta.unassignedItems > 0:
+			badgeStyle = xlsxStyleBadgeWarn
+			badgeText = fmt.Sprintf("跨 %d 盘+待分配", len(ta.dists))
+		case len(ta.dists) > 1:
 			badgeStyle = xlsxStyleBadgeWarn
 			badgeText = fmt.Sprintf("跨 %d 盘", len(ta.dists))
-		} else {
+		default:
 			singleDiskTasks++
 		}
+
 		s3.rows = append(s3.rows, xlsxRow{
 			height: 20,
 			cells: []xlsxCell{
-				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: ta.taskGroup},
+				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: sanitizeExcelCellText(ta.taskGroup, true)},
 				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(ta.totalItems)},
 				{style: pickStyle(even, xlsxStyleGBEven, xlsxStyleGBOdd), isNum: true, numVal: bytesToGB(ta.totalBytes)},
 				{style: pickStyle(even, xlsxStyleCenterEven, xlsxStyleCenterOdd), strVal: formatHumanBytes(ta.totalBytes)},
 				{style: pickStyle(even, xlsxStyleIntEven, xlsxStyleIntOdd), isNum: true, numVal: float64(len(ta.dists))},
 				{style: badgeStyle, strVal: badgeText},
-				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: strings.Join(distParts, "  /  ")},
+				{style: pickStyle(even, xlsxStyleTextEven, xlsxStyleTextOdd), strVal: sanitizeExcelCellText(strings.Join(distParts, "  /  "), true)},
 			},
 		})
 	}
-	rateText := "100.0%"
+	rateText := "整组同盘率 0.0%"
 	if len(taskList) > 0 {
 		rateText = fmt.Sprintf("整组同盘率 %.1f%%", float64(singleDiskTasks)/float64(len(taskList))*100.0)
 	}
 	s3.rows = append(s3.rows, xlsxRow{
 		height: 26,
 		cells: []xlsxCell{
-			{style: xlsxStyleTotalText, strVal: fmt.Sprintf("合计（共 %d 个已分配任务）", len(taskList))},
+			{style: xlsxStyleTotalText, strVal: fmt.Sprintf("合计（共 %d 个任务）", len(taskList))},
 			{style: xlsxStyleTotalInt, isNum: true, numVal: float64(sumTaskItems)},
 			{style: xlsxStyleTotalGB, isNum: true, numVal: bytesToGB(sumTaskBytes)},
 			{style: xlsxStyleTotalCenter, strVal: formatHumanBytes(sumTaskBytes)},
@@ -728,7 +830,8 @@ func buildWorksheetXML(sh xlsxSheet) string {
 			} else if cell.strVal == "" {
 				fmt.Fprintf(&sb, `<c r="%s" s="%d"/>`, ref, cell.style)
 			} else {
-				fmt.Fprintf(&sb, `<c r="%s" s="%d" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>`, ref, cell.style, xmlEscapeText(cell.strVal))
+				safeVal := sanitizeExcelCellText(cell.strVal, false)
+				fmt.Fprintf(&sb, `<c r="%s" s="%d" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>`, ref, cell.style, xmlEscapeText(safeVal))
 			}
 		}
 		sb.WriteString(`</row>`)
@@ -769,13 +872,57 @@ func xlsxColName(col int) string {
 	return string(buf[pos:])
 }
 
+const maxExcelCellRunes = 32767
+
+// cleanXMLControlChars 过滤 XML 1.0 规范禁止的非打印控制字符，防止 Excel/WPS 打开时提示工作簿损坏。
+func cleanXMLControlChars(s string) string {
+	if s == "" {
+		return ""
+	}
+	needsClean := false
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			needsClean = true
+			break
+		}
+	}
+	if !needsClean {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for _, r := range s {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xFFFE || r == 0xFFFF {
+			continue
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+// sanitizeExcelCellText 清洗 XML 非法控制字符、按 Excel 32767 字符上限截断，并按需防公式注入。
+func sanitizeExcelCellText(s string, guardFormula bool) string {
+	cleaned := cleanXMLControlChars(s)
+	if guardFormula && len(cleaned) > 1 {
+		switch cleaned[0] {
+		case '=', '+', '-', '@':
+			cleaned = "'" + cleaned
+		}
+	}
+	if utf8.RuneCountInString(cleaned) > maxExcelCellRunes {
+		runes := []rune(cleaned)
+		cleaned = string(runes[:maxExcelCellRunes-3]) + "..."
+	}
+	return cleaned
+}
+
 func xmlEscapeText(s string) string {
 	var buf bytes.Buffer
-	_ = xml.EscapeText(&buf, []byte(s))
+	_ = xml.EscapeText(&buf, []byte(cleanXMLControlChars(s)))
 	return buf.String()
 }
 
 func xmlEscapeAttr(s string) string {
 	r := strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;", ">", "&gt;", "'", "&apos;")
-	return r.Replace(s)
+	return r.Replace(cleanXMLControlChars(s))
 }

@@ -612,3 +612,98 @@ func TestConsolidationSmallFilesNo4MiBPoolAmplificationAndInboundBudgetGuard(t *
 		t.Fatalf("期望 dst_u 剩余计划移入字节为 250 MiB，实际=%d", remain)
 	}
 }
+
+func TestVerifyRunDataCancelGuardConsolidationLockEmptyDirAndUnassignedCount(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "disk_verify_a")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "核对盘A", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 路径安全边界：拦截 .consolidate_staging 与反斜杠越界
+	if _, pErr := resolveSafeEpisodeDir(dA.DataRoot, ".consolidate_staging/run1/item_1"); pErr == nil {
+		t.Fatalf("resolveSafeEpisodeDir 必须拦截 .consolidate_staging 内部路径")
+	}
+	if _, pErr := resolveSafeEpisodeDir(dA.DataRoot, `..\outside`); pErr == nil {
+		t.Fatalf("resolveSafeEpisodeDir 必须拦截反斜杠路径越界")
+	}
+
+	// 构造 1 条正常已完成、1 条实盘为空目录的已完成、1 条待分配 PENDING
+	sz1 := writeEpisodePayload(t, dA.DataRoot, "task_v/ep_ok", "a.bin", 4096, 1)
+	emptyDir := filepath.Join(dA.DataRoot, "task_v", "ep_empty_dir")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_verify_guard", Name: "核对保护清单", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_ok", Bucket: "b", MinioPrefix: "p/1/", TaskGroup: "task_v", FolderName: "ep_ok", LocalRelPath: "task_v/ep_ok", ExpectedSize: sz1},
+		{EpisodeID: "ep_empty_dir", Bucket: "b", MinioPrefix: "p/2/", TaskGroup: "task_v", FolderName: "ep_empty_dir", LocalRelPath: "task_v/ep_empty_dir", ExpectedSize: 8192},
+		{EpisodeID: "ep_unassigned", Bucket: "b", MinioPrefix: "p/3/", TaskGroup: "task_v", FolderName: "ep_unassigned", LocalRelPath: "task_v/ep_unassigned", ExpectedSize: 4096},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byEp := make(map[string]int64, len(listed.Items))
+	for _, it := range listed.Items {
+		byEp[it.EpisodeID] = it.ID
+	}
+
+	runID := "run_verify_guard"
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "核对保护批次",
+		Status: model.RunStatusPausedWaitDisk, TotalItems: 3, CompletedItems: 2, ExpectedBytes: sz1 + 8192 + 4096, DownloadedBytes: sz1, CreatedAt: now, StartedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dA.MountPoint, DataRoot: dA.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 2, CompletedItems: 2, AssignedBytes: sz1 + 8192, WrittenBytes: sz1},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: byEp["ep_ok"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "task_v/ep_ok", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: sz1, ActualBytes: sz1, TaskGroup: "task_v"},
+		{RunID: runID, ManifestItemID: byEp["ep_empty_dir"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "task_v/ep_empty_dir", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: 8192, ActualBytes: 0, TaskGroup: "task_v"},
+		{RunID: runID, ManifestItemID: byEp["ep_unassigned"], AssignedDiskUUID: "", LocalRelPath: "task_v/ep_unassigned", Status: model.ItemStatusPending, ExpectedBytes: 4096, TaskGroup: "task_v"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 已取消的 ctx 必须直接返回错误，绝不返回残缺报告或 AllPassed=true
+	canceledCtx, cancelFn := context.WithCancel(ctx)
+	cancelFn()
+	if _, err := dlMgr.VerifyRunData(canceledCtx, runID, model.VerifyRunDataRequest{DiskUUID: dA.DiskUUID}); err == nil {
+		t.Fatalf("已取消上下文执行 VerifyRunData 应返回错误")
+	}
+
+	// 3. 归类处于 RUNNING 时拦截核对；PAUSED 时允许核对
+	runningJob := &consolidateJob{runID: runID, status: model.ConsolidateStatusRunning}
+	dlMgr.consolidator.mu.Lock()
+	dlMgr.consolidator.current = runningJob
+	dlMgr.consolidator.mu.Unlock()
+	if _, err := dlMgr.VerifyRunData(ctx, runID, model.VerifyRunDataRequest{DiskUUID: dA.DiskUUID}); err == nil || !strings.Contains(err.Error(), "归类") {
+		t.Fatalf("归类作业运行中应拦截数据核对，实际 err=%v", err)
+	}
+	runningJob.mu.Lock()
+	runningJob.status = model.ConsolidateStatusPaused
+	runningJob.mu.Unlock()
+
+	// 4. 单盘深核：应正确回填 UnassignedItems=1，并检出实盘 0 字节空目录为 SizeMismatch
+	report, err := dlMgr.VerifyRunData(ctx, runID, model.VerifyRunDataRequest{DiskUUID: dA.DiskUUID, DeepCheckSize: true})
+	if err != nil {
+		t.Fatalf("归类暂停状态下执行单盘深核失败: %v", err)
+	}
+	if report.UnassignedItems != 1 {
+		t.Fatalf("单盘核对报告的批次总况 UnassignedItems 应为 1，实际=%d", report.UnassignedItems)
+	}
+	if report.SizeMismatchItems != 1 || report.AllPassed {
+		t.Fatalf("深核应检出 0 字节空目录为 SizeMismatch 且 AllPassed=false，实际=%+v", report)
+	}
+}

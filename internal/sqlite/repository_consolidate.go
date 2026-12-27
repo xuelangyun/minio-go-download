@@ -85,8 +85,12 @@ func (s *Store) GetRunDiskTaskGroupReportStats(ctx context.Context, runID string
 			COALESCE(SUM(CASE WHEN i.status = 'SKIPPED_EMPTY' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN i.status = 'FAILED' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN i.status IN ('PENDING', 'DOWNLOADING') THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN i.status = 'COMPLETED' AND i.actual_bytes > 0 THEN i.actual_bytes ELSE i.expected_bytes END), 0),
-			COALESCE(SUM(i.actual_bytes), 0),
+			COALESCE(SUM(CASE
+				WHEN i.status = 'SKIPPED_EMPTY' THEN 0
+				WHEN i.status = 'COMPLETED' AND i.actual_bytes > 0 THEN i.actual_bytes
+				ELSE i.expected_bytes
+			END), 0),
+			COALESCE(SUM(CASE WHEN i.status = 'COMPLETED' THEN i.actual_bytes ELSE 0 END), 0),
 			COALESCE(SUM(i.expected_bytes), 0)
 		FROM download_run_items i
 		JOIN manifest_items mi ON mi.id = i.manifest_item_id

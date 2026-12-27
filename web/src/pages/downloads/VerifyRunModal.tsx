@@ -25,6 +25,7 @@ import {
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import { downloadRunExcelReport, verifyDownloadRunData } from '../../api/downloadApi';
+import { isRequestCancelledError } from '../../api/http';
 import type {
   DiskVerificationSummary,
   RunVerificationReport,
@@ -144,6 +145,8 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
   const [deepByDisk, setDeepByDisk] = React.useState<Record<string, boolean>>({});
 
   const stopSeqRef = React.useRef(false);
+  const abortCtrlRef = React.useRef<AbortController | null>(null);
+  const sessionGenRef = React.useRef(0);
   const disksRef = React.useRef(disks);
   disksRef.current = disks;
 
@@ -152,16 +155,26 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
     [disks],
   );
 
+  // 立即中止在途核对 HTTP 请求并推进代次，确保关闭弹窗/切批次/重置/停止时不会串味或遗留后端扫盘
+  const abortInFlightVerify = React.useCallback(() => {
+    sessionGenRef.current += 1;
+    if (abortCtrlRef.current) {
+      abortCtrlRef.current.abort();
+      abortCtrlRef.current = null;
+    }
+    setActiveDiskUuid('');
+  }, []);
+
   // 清空本次弹窗内累计的逐盘核对记录
   const resetRecords = React.useCallback(() => {
+    abortInFlightVerify();
     setLatestReport(null);
     setVerifiedMap({});
     setIssuesByDisk({});
     setHasMoreByDisk({});
     setDurationByDisk({});
     setDeepByDisk({});
-    setActiveDiskUuid('');
-  }, []);
+  }, [abortInFlightVerify]);
 
   React.useEffect(() => {
     if (open) {
@@ -177,19 +190,39 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
       resetRecords();
     } else {
       stopSeqRef.current = true;
+      abortInFlightVerify();
+      setRunningSeq(false);
+      setLoading(false);
     }
-  }, [open, initialDiskUuid, runId, resetRecords]);
+    return () => {
+      stopSeqRef.current = true;
+      abortInFlightVerify();
+    };
+  }, [open, initialDiskUuid, runId, resetRecords, abortInFlightVerify]);
 
-  // 请求后端核对指定单盘并合并结果到累计视图
+  // 请求后端核对指定单盘并合并结果到累计视图（严格校验代次防止旧请求回写污染）
   const verifySingleDisk = React.useCallback(
-    async (targetDisk: string, deep: boolean): Promise<boolean> => {
-      if (!runId || !targetDisk) return false;
+    async (targetDisk: string, deep: boolean): Promise<'ok' | 'error' | 'aborted'> => {
+      if (!runId || !targetDisk) return 'error';
+      if (abortCtrlRef.current) {
+        abortCtrlRef.current.abort();
+      }
+      const ctrl = new AbortController();
+      abortCtrlRef.current = ctrl;
+      const gen = sessionGenRef.current;
       setActiveDiskUuid(targetDisk);
       try {
-        const res = await verifyDownloadRunData(runId, {
-          disk_uuid: targetDisk,
-          deep_check_size: deep,
-        });
+        const res = await verifyDownloadRunData(
+          runId,
+          {
+            disk_uuid: targetDisk,
+            deep_check_size: deep,
+          },
+          ctrl.signal,
+        );
+        if (gen !== sessionGenRef.current) {
+          return 'aborted';
+        }
         const diskSummary = res.disks.find((d) => d.disk_uuid === targetDisk) ?? res.disks[0];
         setLatestReport(res);
         if (diskSummary) {
@@ -199,12 +232,20 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
         setHasMoreByDisk((prev) => ({ ...prev, [targetDisk]: Boolean(res.has_more_issues) }));
         setDurationByDisk((prev) => ({ ...prev, [targetDisk]: res.duration_ms }));
         setDeepByDisk((prev) => ({ ...prev, [targetDisk]: res.deep_check_size }));
-        return true;
+        return 'ok';
       } catch (err) {
+        if (gen !== sessionGenRef.current || isRequestCancelledError(err)) {
+          return 'aborted';
+        }
         message.error(err instanceof Error ? err.message : '单盘数据核对失败');
-        return false;
+        return 'error';
       } finally {
-        setActiveDiskUuid('');
+        if (abortCtrlRef.current === ctrl) {
+          abortCtrlRef.current = null;
+        }
+        if (gen === sessionGenRef.current) {
+          setActiveDiskUuid('');
+        }
       }
     },
     [runId],
@@ -214,11 +255,12 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
   const handleVerifyOne = React.useCallback(
     async (targetDisk: string, autoAdvance: boolean) => {
       if (!targetDisk || loading) return;
+      const gen = sessionGenRef.current;
       setLoading(true);
       setScopeDiskUuid(targetDisk);
       try {
-        const ok = await verifySingleDisk(targetDisk, deepCheckSize);
-        if (ok && autoAdvance) {
+        const status = await verifySingleDisk(targetDisk, deepCheckSize);
+        if (status === 'ok' && autoAdvance && gen === sessionGenRef.current) {
           const verifiedSet = new Set(Object.keys(verifiedMap));
           verifiedSet.add(targetDisk);
           const next = pickNextUnverifiedDisk(sortedDisks, verifiedSet, targetDisk);
@@ -227,37 +269,49 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
           }
         }
       } finally {
-        setLoading(false);
+        if (gen === sessionGenRef.current) {
+          setLoading(false);
+        }
       }
     },
     [deepCheckSize, loading, sortedDisks, verifiedMap, verifySingleDisk],
   );
 
-  // 按优先级顺序逐盘发起单盘请求，每完成一盘立即刷新界面，支持随时停止后续盘
+  // 按优先级顺序逐盘发起单盘请求，每完成一盘立即刷新界面，支持随时真正中止当前盘与后续盘
   const handleVerifyRemainingSequentially = React.useCallback(async () => {
     const remaining = sortedDisks.filter((d) => !verifiedMap[d.disk_uuid]);
     if (remaining.length === 0 || loading) return;
     stopSeqRef.current = false;
+    const gen = sessionGenRef.current;
     setLoading(true);
     setRunningSeq(true);
     let stopped = false;
+    let okCount = 0;
+    let failCount = 0;
     try {
       for (const diskItem of remaining) {
-        if (stopSeqRef.current) {
+        if (stopSeqRef.current || gen !== sessionGenRef.current) {
           stopped = true;
           break;
         }
         setScopeDiskUuid(diskItem.disk_uuid);
-        const ok = await verifySingleDisk(diskItem.disk_uuid, deepCheckSize);
-        if (!ok && stopSeqRef.current) {
+        const status = await verifySingleDisk(diskItem.disk_uuid, deepCheckSize);
+        if (status === 'aborted' || stopSeqRef.current || gen !== sessionGenRef.current) {
           stopped = true;
           break;
         }
+        if (status === 'ok') {
+          okCount += 1;
+        } else {
+          failCount += 1;
+        }
       }
       if (stopped) {
-        message.info('已停止后续盘核对，已完成的结果已保留');
+        message.info('已停止核对并中止当前扫描，已完成的结果已保留');
+      } else if (failCount > 0) {
+        message.warning(`逐盘核对结束：成功 ${okCount} 块，失败 ${failCount} 块`);
       } else {
-        message.success(`已完成剩余 ${remaining.length} 块磁盘的逐盘核对`);
+        message.success(`已完成剩余 ${okCount} 块磁盘的逐盘核对`);
       }
     } finally {
       setRunningSeq(false);
@@ -267,8 +321,9 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
 
   const handleClose = React.useCallback(() => {
     stopSeqRef.current = true;
+    abortInFlightVerify();
     onClose();
-  }, [onClose]);
+  }, [abortInFlightVerify, onClose]);
 
   const handleExportExcel = async () => {
     if (!runId) return;
@@ -454,6 +509,9 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
           return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>待核对</span>;
         }
         const s = r.summary;
+        if (!s.online) {
+          return <Tag color="warning" style={{ marginInlineEnd: 0 }}>离线未核验</Tag>;
+        }
         return (
           <Space size={4} wrap className="tabular-nums">
             {s.missing_items === 0 && s.size_mismatch_items === 0 && s.residual_duplicate_items === 0 ? (
@@ -639,9 +697,10 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                 icon={<StopOutlined />}
                 onClick={() => {
                   stopSeqRef.current = true;
+                  abortInFlightVerify();
                 }}
               >
-                停止后续盘
+                停止核对
               </Button>
             ) : (
               <Button

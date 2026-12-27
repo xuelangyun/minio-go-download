@@ -150,62 +150,82 @@ export function retryFailedRunItems(runId: string): Promise<RetryFailedResult> {
   return requestJson<RetryFailedResult>(`/downloads/runs/${encodeURIComponent(runId)}/retry-failed`, 'POST');
 }
 
-/** 核对指定单盘或全批次的实盘数据条数、大小与归类残留重复情况 */
+/** 核对指定单盘或全批次的实盘数据条数、大小与归类残留重复情况（支持 AbortSignal 主动中止后端扫盘） */
 export function verifyDownloadRunData(
   runId: string,
   req: VerifyRunDataRequest,
+  signal?: AbortSignal,
 ): Promise<RunVerificationReport> {
   return requestJson<RunVerificationReport, VerifyRunDataRequest>(
     `/downloads/runs/${encodeURIComponent(runId)}/verify`,
     'POST',
     req,
     300000,
+    signal,
   );
+}
+
+/** 净化下载文件名，替换各操作系统不支持的路径与特殊字符 */
+function sanitizeDownloadFilename(name: string): string {
+  return name.replace(/[\\/:*?"<>|\x00-\x1f]+/g, '_').trim() || 'report.xlsx';
 }
 
 /** 解析 Content-Disposition 响应头中的 UTF-8 下载文件名 */
 function extractDownloadFilename(header: string | null, fallback: string): string {
-  if (!header) return fallback;
+  const safeFallback = sanitizeDownloadFilename(fallback);
+  if (!header) return safeFallback;
   const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
   if (utf8Match?.[1]) {
     try {
-      return decodeURIComponent(utf8Match[1]);
+      return sanitizeDownloadFilename(decodeURIComponent(utf8Match[1]));
     } catch {
-      return utf8Match[1];
+      return sanitizeDownloadFilename(utf8Match[1]);
     }
   }
   const plainMatch = header.match(/filename="?([^";]+)"?/i);
-  return plainMatch?.[1] || fallback;
+  return plainMatch?.[1] ? sanitizeDownloadFilename(plainMatch[1]) : safeFallback;
 }
 
 /** 下载包含各盘任务明细、盘小计与全批次合计的原生 Excel (.xlsx) 统计报表 */
 export async function downloadRunExcelReport(runId: string, fallbackName?: string): Promise<string> {
-  const resp = await fetch(`/api/v1/downloads/runs/${encodeURIComponent(runId)}/export-excel`, {
-    method: 'GET',
-    cache: 'no-store',
-  });
-  if (!resp.ok) {
-    let errMsg = `导出 Excel 失败 (HTTP ${resp.status})`;
-    try {
-      const parsed = (await resp.json()) as ApiResponse<unknown>;
-      if (parsed?.message) errMsg = parsed.message;
-    } catch {
-      // 忽略非 JSON 错误体
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 120000);
+  try {
+    const resp = await fetch(`/api/v1/downloads/runs/${encodeURIComponent(runId)}/export-excel`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      let errMsg = `导出 Excel 失败 (HTTP ${resp.status})`;
+      try {
+        const parsed = (await resp.json()) as ApiResponse<unknown>;
+        if (parsed?.message) errMsg = parsed.message;
+      } catch {
+        // 忽略非 JSON 错误体
+      }
+      throw new Error(errMsg);
     }
-    throw new Error(errMsg);
+    const blob = await resp.blob();
+    const filename = extractDownloadFilename(
+      resp.headers.get('Content-Disposition'),
+      `${fallbackName || runId}_各盘任务统计.xlsx`,
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+    return filename;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('导出 Excel 超时，请稍后重试');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
   }
-  const blob = await resp.blob();
-  const filename = extractDownloadFilename(
-    resp.headers.get('Content-Disposition'),
-    `${fallbackName || runId}_各盘任务统计.xlsx`,
-  );
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  return filename;
 }

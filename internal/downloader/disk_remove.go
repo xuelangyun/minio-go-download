@@ -29,7 +29,8 @@ func resolveSafeEpisodeDir(dataRoot, localRelPath string) (string, error) {
 	if rel == "" {
 		return "", fmt.Errorf("空相对路径")
 	}
-	cleanTarget := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(rel)))
+	normalizedRel := strings.ReplaceAll(rel, "\\", "/")
+	cleanTarget := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(normalizedRel)))
 	relCheck, err := filepath.Rel(cleanRoot, cleanTarget)
 	if err != nil || relCheck == "" || relCheck == "." || relCheck == ".." ||
 		strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) ||
@@ -38,6 +39,9 @@ func resolveSafeEpisodeDir(dataRoot, localRelPath string) (string, error) {
 	}
 	if relCheck == ".staging" || strings.HasPrefix(relCheck, ".staging"+string(filepath.Separator)) {
 		return "", fmt.Errorf("拒绝删除 .staging 内部目录(%s)", localRelPath)
+	}
+	if relCheck == consolidateStageDirName || strings.HasPrefix(relCheck, consolidateStageDirName+string(filepath.Separator)) {
+		return "", fmt.Errorf("拒绝访问或操作 .consolidate_staging 内部目录(%s)", localRelPath)
 	}
 	return cleanTarget, nil
 }

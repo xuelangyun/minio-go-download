@@ -15,7 +15,12 @@ import (
 	"minio-downloader/internal/sqlite"
 )
 
-const maxVerifyIssueSamples = 200
+const (
+	maxVerifyIssueSamples         = 200
+	maxMisplacedProbeLimit        = 200 // 单盘大面积缺失时跨盘偏移探测预算上限，防止 O(N*M) 随机寻道放大
+	verifyConsecutiveMissingLimit = 20  // 单盘连续缺失达到该阈值时触发数据根目录在位探针以防掉盘盲扫
+	verifyRootCheckInterval       = 500 // 单盘每核验该条数复核一次数据根目录可访问性
+)
 
 // verifiedDiskLocation 记录单块绑定盘实时核验后的在线路径与状态。
 type verifiedDiskLocation struct {
@@ -29,6 +34,12 @@ type verifiedDiskLocation struct {
 
 // VerifyRunData 执行指定单盘或全批次的高效数据核对（默认仅校验单条 Episode 目录存在性，并关联归类移动轨迹与重复残留检查）。
 func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.VerifyRunDataRequest) (model.RunVerificationReport, error) {
+	if err := ctx.Err(); err != nil {
+		return model.RunVerificationReport{}, err
+	}
+	if m.IsRunActivelyConsolidating(runID) {
+		return model.RunVerificationReport{}, fmt.Errorf("该批次正在执行盘间任务归类，请先暂停或等待归类完成后再执行数据核对")
+	}
 	startedAt := time.Now()
 	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
 	if err != nil {
@@ -197,17 +208,24 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 
 	// 严格按优先级逐盘串行核验，每盘内部顺序单流 stat，避免同时扫描多块物理盘造成 I/O 争抢
 	for _, dLoc := range locations {
-		if ctx.Err() != nil {
-			break
+		if err := ctx.Err(); err != nil {
+			return model.RunVerificationReport{}, err
 		}
 		items := completedByDisk[dLoc.diskUUID]
 		if len(items) == 0 {
 			continue
 		}
 		dSum := summaryByDisk[dLoc.diskUUID]
-		for _, it := range items {
-			if ctx.Err() != nil {
-				break
+		consecutiveMissing := 0
+		misplacedProbes := 0
+		for idx, it := range items {
+			if err := ctx.Err(); err != nil {
+				return model.RunVerificationReport{}, err
+			}
+			if idx > 0 && idx%verifyRootCheckInterval == 0 {
+				if rootSt, rootErr := os.Stat(disk.ToOSSafePath(dLoc.dataRoot)); rootErr != nil || !rootSt.IsDir() {
+					return model.RunVerificationReport{}, fmt.Errorf("核对期间检测到磁盘「%s」数据根目录不可访问（可能已掉线或拔出）: %v", dLoc.label, rootErr)
+				}
 			}
 			effBytes := it.ActualBytes
 			if effBytes <= 0 {
@@ -233,21 +251,36 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 			}
 			st, stErr := os.Stat(disk.ToOSSafePath(targetDir))
 			if stErr != nil || !st.IsDir() {
-				// 缺失时顺带检查是否偏移落在了其他在线绑定盘上
+				consecutiveMissing++
+				if consecutiveMissing >= verifyConsecutiveMissingLimit {
+					if rootSt, rootErr := os.Stat(disk.ToOSSafePath(dLoc.dataRoot)); rootErr != nil || !rootSt.IsDir() {
+						return model.RunVerificationReport{}, fmt.Errorf("核对期间检测到磁盘「%s」数据根目录不可访问（可能已掉线或拔出）: %v", dLoc.label, rootErr)
+					}
+					// 数据根目录仍存在，说明是业务目录缺失，重置连续计数防止每条都重复 stat 根目录
+					consecutiveMissing = 0
+				}
+
+				// 缺失时在预算上限内顺带检查是否偏移落在了其他在线绑定盘上，防止大面积缺失引发 O(N*M) 跨盘随机寻道
 				var foundLoc *verifiedDiskLocation
-				candidates := getOnlineOtherDisks()
-				for i := range candidates {
-					other := &candidates[i]
-					if other.diskUUID == dLoc.diskUUID {
-						continue
-					}
-					candDir, cErr := resolveSafeEpisodeDir(other.dataRoot, it.LocalRelPath)
-					if cErr != nil {
-						continue
-					}
-					if ost, oErr := os.Stat(disk.ToOSSafePath(candDir)); oErr == nil && ost.IsDir() {
-						foundLoc = other
-						break
+				if misplacedProbes < maxMisplacedProbeLimit {
+					misplacedProbes++
+					candidates := getOnlineOtherDisks()
+					for i := range candidates {
+						if err := ctx.Err(); err != nil {
+							return model.RunVerificationReport{}, err
+						}
+						other := &candidates[i]
+						if other.diskUUID == dLoc.diskUUID {
+							continue
+						}
+						candDir, cErr := resolveSafeEpisodeDir(other.dataRoot, it.LocalRelPath)
+						if cErr != nil {
+							continue
+						}
+						if ost, oErr := os.Stat(disk.ToOSSafePath(candDir)); oErr == nil && ost.IsDir() {
+							foundLoc = other
+							break
+						}
 					}
 				}
 				dSum.MissingItems++
@@ -283,10 +316,14 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 				}
 				continue
 			}
+			consecutiveMissing = 0
 
 			if req.DeepCheckSize {
 				diskBytes, wErr := measureDirTotalBytes(ctx, targetDir)
 				if wErr != nil {
+					if err := ctx.Err(); err != nil {
+						return model.RunVerificationReport{}, err
+					}
 					dSum.SizeMismatchItems++
 					addIssue(model.VerifyIssueSample{
 						IssueType:       model.VerifyIssueSizeMismatch,
@@ -320,6 +357,21 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 						ActualDiskBytes: diskBytes,
 						Message:         fmt.Sprintf("目录实测大小与台账不一致（台账 %d B，实测 %d B）", it.ActualBytes, diskBytes),
 					})
+				} else if diskBytes == 0 && (it.ActualBytes > 0 || it.ExpectedBytes > 0) {
+					dSum.SizeMismatchItems++
+					addIssue(model.VerifyIssueSample{
+						IssueType:       model.VerifyIssueSizeMismatch,
+						ItemID:          it.ItemID,
+						EpisodeID:       it.EpisodeID,
+						TaskGroup:       it.TaskGroup,
+						DiskUUID:        dLoc.diskUUID,
+						DiskLabel:       dLoc.label,
+						LocalRelPath:    it.LocalRelPath,
+						FullPath:        targetDir,
+						ExpectedBytes:   effBytes,
+						ActualDiskBytes: 0,
+						Message:         fmt.Sprintf("实盘目录为空（0 字节），台账预期 %d B", effBytes),
+					})
 				}
 				continue
 			}
@@ -334,8 +386,8 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 	if len(movedOutRows) > 0 {
 		sharedCache := make(map[string]map[string]struct{})
 		for _, mv := range movedOutRows {
-			if ctx.Err() != nil {
-				break
+			if err := ctx.Err(); err != nil {
+				return model.RunVerificationReport{}, err
 			}
 			if scopeDisk != "" && mv.SrcDiskUUID != scopeDisk {
 				continue
@@ -383,9 +435,11 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 		}
 	}
 
-	if scopeDisk == "" {
-		unassignedItems = detail.UnassignedItems
+	if err := ctx.Err(); err != nil {
+		return model.RunVerificationReport{}, err
 	}
+	// 无论单盘还是全批次核对，顶部批次总况中的待分配条数均统一反映批次真实待分配总数
+	unassignedItems = detail.UnassignedItems
 
 	diskSummaries := make([]model.DiskVerificationSummary, 0, len(summaryByDisk))
 	var (
@@ -395,11 +449,15 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 		totalSizeMismatch                      int64
 		totalOfflineItems, totalOfflineBytes   int64
 		totalResidualDup                       int64
+		allOnlineComplete                      = true
 	)
 	for _, loc := range locations {
 		ds, ok := summaryByDisk[loc.diskUUID]
 		if !ok {
 			continue
+		}
+		if ds.Online && ds.VerifiedItems+ds.MissingItems != ds.CompletedExpectedItems {
+			allOnlineComplete = false
 		}
 		diskSummaries = append(diskSummaries, *ds)
 		totalVerifiedItems += ds.VerifiedItems
@@ -413,7 +471,7 @@ func (m *Manager) VerifyRunData(ctx context.Context, runID string, req model.Ver
 		totalResidualDup += ds.ResidualDuplicateItems
 	}
 
-	allPassed := totalMissingItems == 0 && totalSizeMismatch == 0 && totalOfflineItems == 0 && totalResidualDup == 0
+	allPassed := allOnlineComplete && totalMissingItems == 0 && totalSizeMismatch == 0 && totalOfflineItems == 0 && totalResidualDup == 0
 	return model.RunVerificationReport{
 		RunID:                  detail.Run.RunID,
 		RunName:                detail.Run.RunName,
@@ -478,7 +536,21 @@ func (m *Manager) resolveRunDiskLocations(ctx context.Context, runID string, dis
 						loc.label = reg.Label
 					}
 				} else if d.DataRoot != "" {
-					loc.dataRoot = filepath.Join(mp, filepath.Base(d.DataRoot))
+					// 脱账历史盘发生挂载点漂移时优先还原完整多级相对 data_subdir，避免 filepath.Base 截断深层子目录
+					relSub := ""
+					if d.MountPoint != "" {
+						if r, rErr := filepath.Rel(filepath.Clean(d.MountPoint), filepath.Clean(d.DataRoot)); rErr == nil &&
+							r != "" && r != "." && r != ".." &&
+							!strings.HasPrefix(r, ".."+string(filepath.Separator)) &&
+							!filepath.IsAbs(r) {
+							relSub = r
+						}
+					}
+					if relSub != "" {
+						loc.dataRoot = filepath.Join(mp, relSub)
+					} else {
+						loc.dataRoot = filepath.Join(mp, filepath.Base(d.DataRoot))
+					}
 				}
 			}
 		} else if d.DataRoot != "" {
@@ -494,7 +566,7 @@ func (m *Manager) resolveRunDiskLocations(ctx context.Context, runID string, dis
 	return out
 }
 
-// measureDirTotalBytes 递归统计目录内所有常规文件的真实字节总量（仅在深度核对模式启用）。
+// measureDirTotalBytes 递归统计目录内所有常规文件的真实字节总量（仅在深度核对模式启用，跳过符号链接与非普通文件）。
 func measureDirTotalBytes(ctx context.Context, dir string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(disk.ToOSSafePath(dir), func(_ string, d fs.DirEntry, err error) error {
@@ -504,7 +576,7 @@ func measureDirTotalBytes(ctx context.Context, dir string) (int64, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if d.IsDir() {
+		if d.IsDir() || !d.Type().IsRegular() {
 			return nil
 		}
 		info, iErr := d.Info()

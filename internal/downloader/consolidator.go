@@ -270,6 +270,23 @@ func (m *Manager) IsRunLockedByConsolidation(runID string) bool {
 	return st == model.ConsolidateStatusRunning || st == model.ConsolidateStatusPaused
 }
 
+// IsRunActivelyConsolidating 判断指定下载批次当前是否有正在运行中（RUNNING）的归类作业。
+func (m *Manager) IsRunActivelyConsolidating(runID string) bool {
+	if m == nil || m.consolidator == nil || runID == "" {
+		return false
+	}
+	m.consolidator.mu.RLock()
+	job := m.consolidator.current
+	m.consolidator.mu.RUnlock()
+	if job == nil || job.runID != runID {
+		return false
+	}
+	job.mu.Lock()
+	st := job.status
+	job.mu.Unlock()
+	return st == model.ConsolidateStatusRunning
+}
+
 // ActiveConsolidationTelemetry 返回当前归类作业的实时遥测快照（供 SSE 500ms 通道广播）。
 func (m *Manager) ActiveConsolidationTelemetry() *model.ConsolidationJobTelemetry {
 	if m == nil || m.consolidator == nil {

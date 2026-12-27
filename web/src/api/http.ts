@@ -2,14 +2,37 @@ import type { ApiResponse } from '../types/common';
 
 const API_BASE = '/api/v1';
 
-/** 统一强类型 HTTP 请求封装，自动解包 ApiResponse 并抛出中文错误消息 */
+/** 标识由调用方主动 AbortSignal 取消的请求错误（区别于超时错误） */
+export class RequestCancelledError extends Error {
+  constructor(message = '请求已取消') {
+    super(message);
+    this.name = 'RequestCancelledError';
+  }
+}
+
+/** 判断错误是否属于调用方主动取消 */
+export function isRequestCancelledError(err: unknown): boolean {
+  return err instanceof RequestCancelledError || (err instanceof DOMException && err.name === 'AbortError');
+}
+
+/** 统一强类型 HTTP 请求封装，自动解包 ApiResponse 并支持外部 AbortSignal 与超时联动取消 */
 export async function requestJson<TResp, TBody = undefined>(
   path: string,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   body?: TBody,
   timeoutMs = 60000,
+  externalSignal?: AbortSignal,
 ): Promise<TResp> {
+  if (externalSignal?.aborted) {
+    throw new RequestCancelledError();
+  }
   const controller = new AbortController();
+  let cancelledByCaller = false;
+  const onExternalAbort = () => {
+    cancelledByCaller = true;
+    controller.abort();
+  };
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   try {
@@ -42,6 +65,9 @@ export async function requestJson<TResp, TBody = undefined>(
     }
     return parsed.data;
   } catch (err) {
+    if (cancelledByCaller || externalSignal?.aborted) {
+      throw new RequestCancelledError();
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       throw new Error('请求超时，请检查后端或网络连通性');
     }
@@ -51,5 +77,6 @@ export async function requestJson<TResp, TBody = undefined>(
     throw new Error('未知网络错误');
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
