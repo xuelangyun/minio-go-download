@@ -33,8 +33,6 @@ export interface DiskStatusCardProps {
   onResumeDisk: (diskUuid: string) => Promise<void>;
   /** 打开移出该盘并改派确认弹窗（支持可选删除本批次已完成数据） */
   onRemoveDisk: (diskUuid: string, diskLabel: string) => void;
-  /** 打开核对弹窗定位到该指定磁盘 */
-  onVerifyDisk?: (diskUuid: string) => void;
 }
 
 /** 判断卡片标题是否需要额外展示挂载点徽章（名称已含挂载点时去重） */
@@ -54,7 +52,6 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
   onPauseDisk,
   onResumeDisk,
   onRemoveDisk,
-  onVerifyDisk,
 }) => {
   const [toggling, setToggling] = React.useState(false);
   const key = `${runId}::${fallbackDisk.disk_uuid}`;
@@ -532,13 +529,6 @@ export const DiskStatusCard: React.FC<DiskStatusCardProps> = React.memo(({
                     onClick={() => void handleTogglePause(false)}
                   >
                     恢复
-                  </Button>
-                </Tooltip>
-              ) : null}
-              {onVerifyDisk ? (
-                <Tooltip title="核对该盘实盘数据条数与大小">
-                  <Button size="small" onClick={() => onVerifyDisk(fallbackDisk.disk_uuid)}>
-                    核对
                   </Button>
                 </Tooltip>
               ) : null}

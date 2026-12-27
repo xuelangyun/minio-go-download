@@ -41,8 +41,6 @@ export interface DiskStatusTableProps {
   onResumeDisk: (diskUuid: string) => Promise<void>;
   /** 打开移出该盘弹窗 */
   onRemoveDisk: (diskUuid: string, diskLabel: string) => void;
-  /** 打开核对弹窗定位到该指定磁盘 */
-  onVerifyDisk?: (diskUuid: string) => void;
 }
 
 interface DiskCellProps {
@@ -332,7 +330,6 @@ interface DiskActionsCellProps {
   onPauseDisk: (diskUuid: string) => Promise<void>;
   onResumeDisk: (diskUuid: string) => Promise<void>;
   onRemoveDisk: (diskUuid: string, diskLabel: string) => void;
-  onVerifyDisk?: (diskUuid: string) => void;
 }
 
 /** 操作列：仅订阅离散控制状态标量，独立管理单盘 loading，避免触发整表或 columns 重建 */
@@ -346,7 +343,6 @@ const DiskActionsCell: React.FC<DiskActionsCellProps> = React.memo(({
   onPauseDisk,
   onResumeDisk,
   onRemoveDisk,
-  onVerifyDisk,
 }) => {
   const [busy, setBusy] = React.useState(false);
   const key = `${runId}::${disk.disk_uuid}`;
@@ -418,11 +414,6 @@ const DiskActionsCell: React.FC<DiskActionsCellProps> = React.memo(({
           探测
         </Button>
       ) : null}
-      {onVerifyDisk ? (
-        <Button size="small" onClick={() => onVerifyDisk(disk.disk_uuid)}>
-          核对
-        </Button>
-      ) : null}
       {canRemoveFromRun ? (
         <Button
           size="small"
@@ -450,7 +441,6 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
   onPauseDisk,
   onResumeDisk,
   onRemoveDisk,
-  onVerifyDisk,
 }) => {
   const canRemoveFromRun =
     runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK' || runStatus === 'PAUSED';
@@ -523,7 +513,6 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
             onPauseDisk={onPauseDisk}
             onResumeDisk={onResumeDisk}
             onRemoveDisk={onRemoveDisk}
-            onVerifyDisk={onVerifyDisk}
           />
         ),
       },
@@ -537,7 +526,6 @@ export const DiskStatusTable: React.FC<DiskStatusTableProps> = React.memo(({
       onPauseDisk,
       onResumeDisk,
       onRemoveDisk,
-      onVerifyDisk,
     ],
   );
 

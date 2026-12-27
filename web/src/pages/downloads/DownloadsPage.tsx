@@ -325,7 +325,7 @@ export const DownloadsPage: React.FC = () => {
   const [tuningMounted, setTuningMounted] = React.useState(false);
   const [reassignOpen, setReassignOpen] = React.useState(false);
   const [removeTarget, setRemoveTarget] = React.useState<{ uuid: string; label: string } | null>(null);
-  const [verifyState, setVerifyState] = React.useState<{ open: boolean; diskUuid: string }>({ open: false, diskUuid: '' });
+  const [verifyOpen, setVerifyOpen] = React.useState(false);
   const [itemsExpanded, setItemsExpanded] = React.useState(false);
   const [itemsRefreshKey, setItemsRefreshKey] = React.useState(0);
 
@@ -564,11 +564,8 @@ export const DownloadsPage: React.FC = () => {
   const handleOpenRemoveDisk = React.useCallback((diskUuid: string, diskLabel: string) => {
     setRemoveTarget({ uuid: diskUuid, label: diskLabel });
   }, []);
-  const handleVerifyDisk = React.useCallback((diskUuid: string) => {
-    setVerifyState({ open: true, diskUuid });
-  }, []);
   const handleCloseVerify = React.useCallback(() => {
-    setVerifyState({ open: false, diskUuid: '' });
+    setVerifyOpen(false);
   }, []);
   const handleExportExcel = React.useCallback(async () => {
     if (!activeRunId) return;
@@ -680,7 +677,7 @@ export const DownloadsPage: React.FC = () => {
             <Button
               icon={<SafetyCertificateOutlined />}
               disabled={!activeRunId}
-              onClick={() => setVerifyState({ open: true, diskUuid: '' })}
+              onClick={() => setVerifyOpen(true)}
             >
               数据核对
             </Button>
@@ -772,7 +769,6 @@ export const DownloadsPage: React.FC = () => {
                 onPauseDisk={handlePauseDisk}
                 onResumeDisk={handleResumeDisk}
                 onRemoveDisk={handleOpenRemoveDisk}
-                onVerifyDisk={handleVerifyDisk}
               />
             </Card>
           ) : (
@@ -797,7 +793,6 @@ export const DownloadsPage: React.FC = () => {
                     onPauseDisk={handlePauseDisk}
                     onResumeDisk={handleResumeDisk}
                     onRemoveDisk={handleOpenRemoveDisk}
-                    onVerifyDisk={handleVerifyDisk}
                   />
                 ))}
               </div>
@@ -883,11 +878,10 @@ export const DownloadsPage: React.FC = () => {
       />
 
       <VerifyRunModal
-        open={verifyState.open}
+        open={verifyOpen}
         runId={activeRunId}
         runName={detail?.run.run_name || activeRunId}
         disks={detail?.disks ?? []}
-        initialDiskUuid={verifyState.diskUuid}
         onRunMutated={handleDiskTopologyChanged}
         onClose={handleCloseVerify}
       />
