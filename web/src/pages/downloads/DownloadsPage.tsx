@@ -881,6 +881,7 @@ export const DownloadsPage: React.FC = () => {
         open={verifyOpen}
         runId={activeRunId}
         runName={detail?.run.run_name || activeRunId}
+        runStatus={curStatus}
         disks={detail?.disks ?? []}
         onRunMutated={handleDiskTopologyChanged}
         onClose={handleCloseVerify}

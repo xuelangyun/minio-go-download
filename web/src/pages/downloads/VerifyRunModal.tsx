@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  Alert,
   Button,
   Checkbox,
   Modal,
@@ -8,22 +7,22 @@ import {
   Select,
   Space,
   Spin,
-  Statistic,
   Table,
   Tag,
   Tooltip,
-  Row,
-  Col,
   message,
 } from 'antd';
 import {
   CheckCircleOutlined,
+  ClockCircleOutlined,
   CloudDownloadOutlined,
   ExclamationCircleOutlined,
   FileExcelOutlined,
+  InfoCircleOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
   StopOutlined,
+  SyncOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -32,6 +31,7 @@ import {
   verifyDownloadRunData,
 } from '../../api/downloadApi';
 import { isRequestCancelledError } from '../../api/http';
+import { useTelemetryStore } from '../../stores/telemetryStore';
 import type {
   DiskVerificationSummary,
   RequeueMissingItemsResult,
@@ -49,10 +49,10 @@ export interface VerifyRunModalProps {
   runId: string;
   /** 批次名称 */
   runName: string;
+  /** 当前批次状态（可选，用于精确区分“下载中”与“未完成”） */
+  runStatus?: string;
   /** 批次绑定磁盘列表 */
   disks: DownloadRunDisk[];
-  /** 初始指定的单盘 UUID（为空表示全批次） */
-  initialDiskUuid?: string;
   /** 缺失项重置补下后通知父页面刷新批次与明细 */
   onRunMutated?: () => void;
   /** 关闭回调 */
@@ -76,7 +76,11 @@ interface VerifyDiskRow {
   mount_point: string;
   /** 调度优先级 */
   priority_order: number;
-  /** 台账已完成条数 */
+  /** 快照运行状态 */
+  runtime_state: string;
+  /** 台账分配总条数 */
+  assigned_items: number;
+  /** 台账已完成条数（含空目录跳过） */
   completed_items: number;
   /** 台账已写字节 */
   written_bytes: number;
@@ -94,6 +98,167 @@ interface VerifyDiskRow {
   deep_checked?: boolean;
   /** 实盘核对汇总（未核对时为空） */
   summary: DiskVerificationSummary | null;
+}
+
+/** 单盘下载任务完成状态判定结果 */
+interface DiskTaskStatusInfo {
+  /** 是否已全部完成（无待处理/失败项且分配 > 0） */
+  done: boolean;
+  /** 状态文案 */
+  label: string;
+  /** 标签颜色 */
+  color: string;
+  /** 剩余未完成条数 */
+  remaining: number;
+  /** 悬停明细提示 */
+  tooltip: string;
+  /** 是否处于实时下载中 */
+  downloading?: boolean;
+}
+
+/** 结合实盘核对快照、实时遥测与持久化台账判定单盘下载任务是否完成 */
+function resolveDiskTaskStatus(params: {
+  assigned: number;
+  completed: number;
+  runtimeState: string;
+  isLive: boolean;
+  liveEta?: number;
+  summary: DiskVerificationSummary | null;
+}): DiskTaskStatusInfo {
+  const { isLive, liveEta, runtimeState, summary } = params;
+
+  let totalAssigned = params.assigned;
+  let doneCount = params.completed;
+  let remaining = Math.max(0, totalAssigned - doneCount);
+
+  // 非活跃态下优先采信最新核对接口返回的实时 SQLite 统计；活跃态下采信实时遥测
+  if (!isLive && summary) {
+    totalAssigned = summary.total_assigned_items;
+    doneCount = summary.completed_expected_items + summary.skipped_empty_items;
+    remaining = summary.pending_or_failed_items;
+  }
+
+  if (totalAssigned <= 0) {
+    return {
+      done: false,
+      label: '无任务',
+      color: 'default',
+      remaining: 0,
+      tooltip: '本批次未向该盘分配数据条目',
+    };
+  }
+
+  const isDone = remaining === 0 && (!isLive || (liveEta ?? -1) === 0);
+  if (isDone) {
+    return {
+      done: true,
+      label: '已完成',
+      color: 'success',
+      remaining: 0,
+      tooltip: `本盘任务已全部完成（${doneCount.toLocaleString()} / ${totalAssigned.toLocaleString()} 条）`,
+    };
+  }
+
+  const tooltip = `本盘任务未完成：已完成 ${doneCount.toLocaleString()} / 共分配 ${totalAssigned.toLocaleString()} 条，剩余 ${remaining.toLocaleString()} 条`;
+  if (isLive && runtimeState === 'ONLINE') {
+    return {
+      done: false,
+      label: '下载中',
+      color: 'processing',
+      remaining,
+      tooltip,
+      downloading: true,
+    };
+  }
+  if (runtimeState === 'PAUSED') {
+    return {
+      done: false,
+      label: '已暂停',
+      color: 'default',
+      remaining,
+      tooltip,
+    };
+  }
+  if (runtimeState === 'FULL') {
+    return {
+      done: false,
+      label: '已满',
+      color: 'warning',
+      remaining,
+      tooltip,
+    };
+  }
+  if (runtimeState === 'OFFLINE' || runtimeState === 'WAITING_RECONNECT') {
+    return {
+      done: false,
+      label: '离线',
+      color: 'error',
+      remaining,
+      tooltip,
+    };
+  }
+  return {
+    done: false,
+    label: '未完成',
+    color: 'warning',
+    remaining,
+    tooltip,
+  };
+}
+
+/** 单盘任务完成状态单元格：细粒度订阅单盘实时遥测，避免整弹窗随 500ms SSE 重渲染 */
+const DiskTaskStatusCell: React.FC<{
+  runId: string;
+  runStatus: string;
+  row: VerifyDiskRow;
+}> = React.memo(({ runId, runStatus, row }) => {
+  const key = `${runId}::${row.disk_uuid}`;
+  const live = useTelemetryStore((s) => s.diskByKey[key]);
+  const isLive = (runStatus === 'RUNNING' || runStatus === 'PAUSED_WAIT_DISK') && Boolean(live);
+
+  const info = resolveDiskTaskStatus({
+    assigned: live?.assigned_items ?? row.assigned_items,
+    completed: live?.completed_items ?? row.completed_items,
+    runtimeState: live?.runtime_state ?? row.runtime_state,
+    isLive,
+    liveEta: live?.eta_seconds,
+    summary: row.summary,
+  });
+
+  return (
+    <Tooltip title={info.tooltip}>
+      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap' }}>
+        <Tag
+          color={info.color}
+          icon={
+            info.done ? (
+              <CheckCircleOutlined />
+            ) : info.downloading ? (
+              <SyncOutlined spin />
+            ) : info.remaining > 0 ? (
+              <ClockCircleOutlined />
+            ) : undefined
+          }
+        >
+          {info.label}
+        </Tag>
+        {info.remaining > 0 ? (
+          <span className="tabular-nums" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+            剩{info.remaining.toLocaleString()}
+          </span>
+        ) : null}
+      </span>
+    </Tooltip>
+  );
+});
+
+/** 磁盘名称与挂载点单行展示：名称已含挂载点时自动去重，节省行高以容纳 10 块盘 */
+function formatCompactDiskTitle(label: string, mountPoint: string): { main: string; sub: string } {
+  const mp = mountPoint.trim();
+  if (!mp || label.includes(mp)) {
+    return { main: label, sub: '' };
+  }
+  return { main: label, sub: mp };
 }
 
 /** 单盘核对弹窗累计汇总指标 */
@@ -136,8 +301,8 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
   open,
   runId,
   runName,
+  runStatus = '',
   disks,
-  initialDiskUuid = '',
   onRunMutated,
   onClose,
 }) => {
@@ -191,10 +356,7 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
     if (open) {
       stopSeqRef.current = false;
       const ordered = [...disksRef.current].sort((a, b) => a.priority_order - b.priority_order);
-      const nextDisk = initialDiskUuid && ordered.some((d) => d.disk_uuid === initialDiskUuid)
-        ? initialDiskUuid
-        : ordered[0]?.disk_uuid ?? '';
-      setScopeDiskUuid(nextDisk);
+      setScopeDiskUuid(ordered[0]?.disk_uuid ?? '');
       setDeepCheckSize(false);
       setRunningSeq(false);
       setLoading(false);
@@ -209,7 +371,7 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
       stopSeqRef.current = true;
       abortInFlightVerify();
     };
-  }, [open, initialDiskUuid, runId, resetRecords, abortInFlightVerify]);
+  }, [open, runId, resetRecords, abortInFlightVerify]);
 
   // 请求后端核对指定单盘并合并结果到累计视图（严格校验代次防止旧请求回写污染）
   const verifySingleDisk = React.useCallback(
@@ -449,6 +611,8 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
           label: summary?.label || d.label || d.disk_uuid,
           mount_point: summary?.mount_point || d.mount_point || '',
           priority_order: d.priority_order,
+          runtime_state: d.runtime_state || '',
+          assigned_items: d.assigned_items,
           completed_items: d.completed_items,
           written_bytes: d.written_bytes,
           disk_online: d.disk_online,
@@ -462,6 +626,21 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
       }),
     [activeDiskUuid, deepByDisk, durationByDisk, sortedDisks, verifiedMap],
   );
+
+  const taskDoneDiskCount = React.useMemo(() => {
+    let done = 0;
+    for (const r of rows) {
+      const info = resolveDiskTaskStatus({
+        assigned: r.assigned_items,
+        completed: r.completed_items,
+        runtimeState: r.runtime_state,
+        isLive: false,
+        summary: r.summary,
+      });
+      if (info.done) done += 1;
+    }
+    return done;
+  }, [rows]);
 
   const totals: AccumulatedVerifyTotals = React.useMemo(() => {
     const acc: AccumulatedVerifyTotals = {
@@ -517,156 +696,206 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
 
   const diskColumns: ColumnsType<VerifyDiskRow> = [
     {
-      title: '磁盘 / 挂载点',
-      key: 'disk',
-      width: 210,
-      render: (_, r) => (
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {r.label}
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{r.mount_point || '-'}</div>
-        </div>
+      title: '#',
+      key: 'idx',
+      width: 34,
+      align: 'center',
+      render: (_, __, idx) => (
+        <span className="tabular-nums" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
+          {idx + 1}
+        </span>
       ),
     },
     {
-      title: '核对状态',
-      key: 'state',
-      width: 96,
+      title: '磁盘',
+      key: 'disk',
+      width: 225,
+      ellipsis: true,
       render: (_, r) => {
-        if (r.checking) {
-          return <Tag color="processing" style={{ marginInlineEnd: 0 }}>核对中</Tag>;
-        }
-        if (!r.summary) {
-          return <Tag color="default" style={{ marginInlineEnd: 0 }}>待核对</Tag>;
-        }
-        if (r.summary.online) {
-          return (
-            <Tooltip title={`耗时 ${r.duration_ms ?? 0}ms · ${r.deep_checked ? '深度大小' : '快速目录'}`}>
-              <Tag color="success" style={{ marginInlineEnd: 0 }}>在线已核</Tag>
-            </Tooltip>
-          );
-        }
+        const { main, sub } = formatCompactDiskTitle(r.label, r.mount_point);
         return (
-          <Tooltip title={r.summary.offline_reason || '磁盘离线'}>
-            <Tag color="warning" style={{ marginInlineEnd: 0 }}>离线未验</Tag>
+          <Tooltip title={sub ? `${main} (${sub})` : main}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+              <span
+                style={{
+                  fontWeight: 600,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {main}
+              </span>
+              {sub ? (
+                <span
+                  style={{
+                    fontSize: 11,
+                    color: 'var(--text-secondary)',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    flexShrink: 1,
+                  }}
+                >
+                  {sub}
+                </span>
+              ) : null}
+            </div>
           </Tooltip>
         );
       },
     },
     {
-      title: '实盘通过 / 应落盘',
-      key: 'items',
-      width: 165,
+      title: '盘任务状态',
+      key: 'task_status',
+      width: 116,
+      render: (_, r) => <DiskTaskStatusCell runId={runId} runStatus={runStatus} row={r} />,
+    },
+    {
+      title: '核对状态',
+      key: 'state',
+      width: 82,
       render: (_, r) => {
+        if (r.checking) {
+          return <Tag color="processing">核对中</Tag>;
+        }
         if (!r.summary) {
+          return <Tag color="default">待核对</Tag>;
+        }
+        if (r.summary.online) {
           return (
-            <span className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>
-              台账 {r.completed_items.toLocaleString()} 条（待核）
-            </span>
+            <Tooltip title={`耗时 ${r.duration_ms ?? 0}ms · ${r.deep_checked ? '深度大小' : '快速目录'}`}>
+              <Tag color="success">在线已核</Tag>
+            </Tooltip>
           );
         }
-        const s = r.summary;
         return (
-          <span className="tabular-nums">
-            <strong style={{ color: s.missing_items > 0 ? '#cf1322' : '#389e0d' }}>
-              {s.verified_items.toLocaleString()}
-            </strong>{' '}
-            / {s.completed_expected_items.toLocaleString()} 条
-            {s.offline_unchecked_items > 0 ? (
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                离线未验 {s.offline_unchecked_items.toLocaleString()} 条
-              </div>
-            ) : null}
-          </span>
+          <Tooltip title={r.summary.offline_reason || '磁盘离线'}>
+            <Tag color="warning">离线未验</Tag>
+          </Tooltip>
         );
       },
     },
     {
-      title: '核验大小',
-      key: 'bytes',
-      width: 130,
+      title: '实盘 / 应落盘',
+      key: 'items',
+      width: 136,
+      align: 'right',
       render: (_, r) => {
         if (!r.summary) {
           return (
             <span className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+              台账 {r.completed_items.toLocaleString()}
+            </span>
+          );
+        }
+        const s = r.summary;
+        const tip = s.offline_unchecked_items > 0
+          ? `离线未验 ${s.offline_unchecked_items.toLocaleString()} 条`
+          : undefined;
+        return (
+          <Tooltip title={tip}>
+            <span className="tabular-nums" style={{ whiteSpace: 'nowrap' }}>
+              <strong style={{ color: s.missing_items > 0 ? '#cf1322' : '#389e0d' }}>
+                {s.verified_items.toLocaleString()}
+              </strong>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {' '}
+                / {s.completed_expected_items.toLocaleString()}
+              </span>
+            </span>
+          </Tooltip>
+        );
+      },
+    },
+    {
+      title: '有效大小',
+      key: 'bytes',
+      width: 92,
+      align: 'right',
+      render: (_, r) => {
+        if (!r.summary) {
+          return (
+            <span className="tabular-nums" style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
               <BytesText bytes={r.written_bytes} />
             </span>
           );
         }
         const s = r.summary;
         return (
-          <span className="tabular-nums">
+          <span className="tabular-nums" style={{ whiteSpace: 'nowrap' }}>
             <BytesText bytes={s.online ? s.verified_bytes : s.completed_expected_bytes} />
           </span>
         );
       },
     },
     {
-      title: '缺失 / 偏移 / 残留重复',
+      title: '异常情况',
       key: 'anomalies',
-      width: 180,
+      width: 148,
       render: (_, r) => {
         if (!r.summary) {
-          return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>待核对</span>;
+          return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>;
         }
         const s = r.summary;
         if (!s.online) {
-          return <Tag color="warning" style={{ marginInlineEnd: 0 }}>离线未核验</Tag>;
+          return <Tag color="warning">离线未核验</Tag>;
         }
         return (
-          <Space size={4} wrap className="tabular-nums">
+          <Space size={3} wrap className="tabular-nums">
             {s.missing_items === 0 && s.size_mismatch_items === 0 && s.residual_duplicate_items === 0 ? (
-              <Tag color="success" style={{ marginInlineEnd: 0 }}>无异常</Tag>
+              <Tag color="success">无异常</Tag>
             ) : null}
-            {s.missing_items > 0 ? (
-              <Tag color="error" style={{ marginInlineEnd: 0 }}>缺 {s.missing_items}</Tag>
-            ) : null}
-            {s.misplaced_items > 0 ? (
-              <Tag color="warning" style={{ marginInlineEnd: 0 }}>移位 {s.misplaced_items}</Tag>
-            ) : null}
-            {s.size_mismatch_items > 0 ? (
-              <Tag color="orange" style={{ marginInlineEnd: 0 }}>大小差 {s.size_mismatch_items}</Tag>
-            ) : null}
-            {s.residual_duplicate_items > 0 ? (
-              <Tag color="magenta" style={{ marginInlineEnd: 0 }}>残留重复 {s.residual_duplicate_items}</Tag>
-            ) : null}
+            {s.missing_items > 0 ? <Tag color="error">缺 {s.missing_items}</Tag> : null}
+            {s.misplaced_items > 0 ? <Tag color="warning">移位 {s.misplaced_items}</Tag> : null}
+            {s.size_mismatch_items > 0 ? <Tag color="orange">差 {s.size_mismatch_items}</Tag> : null}
+            {s.residual_duplicate_items > 0 ? <Tag color="magenta">残留 {s.residual_duplicate_items}</Tag> : null}
           </Space>
         );
       },
     },
     {
-      title: '归类移入 / 移出',
+      title: '归类变动',
       key: 'moved',
-      width: 155,
+      width: 94,
       render: (_, r) => {
         if (!r.summary) {
           return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>;
         }
         const s = r.summary;
-        return s.moved_in_items > 0 || s.moved_out_items > 0 ? (
-          <div className="tabular-nums" style={{ fontSize: 11, lineHeight: 1.45 }}>
-            <div>入 {s.moved_in_items} 条 (<BytesText bytes={s.moved_in_bytes} />)</div>
-            <div>出 {s.moved_out_items} 条 (<BytesText bytes={s.moved_out_bytes} />)</div>
-          </div>
-        ) : (
-          <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>无移动记录</span>
+        if (s.moved_in_items <= 0 && s.moved_out_items <= 0) {
+          return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>无</span>;
+        }
+        return (
+          <Tooltip
+            title={
+              <span className="tabular-nums">
+                移入 {s.moved_in_items} 条 (<BytesText bytes={s.moved_in_bytes} />) · 移出 {s.moved_out_items} 条 (
+                <BytesText bytes={s.moved_out_bytes} />)
+              </span>
+            }
+          >
+            <span className="tabular-nums" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
+              入{s.moved_in_items}/出{s.moved_out_items}
+            </span>
+          </Tooltip>
         );
       },
     },
     {
-      title: '随盘 CSV',
+      title: 'CSV',
       key: 'csv',
-      width: 82,
+      width: 56,
+      align: 'center',
       render: (_, r) => {
         if (!r.summary || !r.summary.online) {
           return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>--</span>;
         }
         if (r.summary.manifest_csv_exists) {
-          return <Tag color="blue" style={{ marginInlineEnd: 0 }}>存在</Tag>;
+          return <Tag color="blue">存在</Tag>;
         }
         if (r.summary.completed_expected_items > 0) {
-          return <Tag color="warning" style={{ marginInlineEnd: 0 }}>缺失</Tag>;
+          return <Tag color="warning">缺失</Tag>;
         }
         return <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>无需</span>;
       },
@@ -674,7 +903,8 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
     {
       title: '操作',
       key: 'act',
-      width: 158,
+      width: 118,
+      align: 'right',
       render: (_, r) => {
         const pureMissing = r.summary && r.summary.online
           ? Math.max(0, r.summary.missing_items - r.summary.misplaced_items)
@@ -685,10 +915,9 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
               size="small"
               type="link"
               disabled={loading || requeueing}
-              style={{ paddingInline: 0 }}
               onClick={() => void handleVerifyOne(r.disk_uuid, !r.verified)}
             >
-              {r.verified ? '重核此盘' : '核对此盘'}
+              {r.verified ? '重核' : '核对'}
             </Button>
             {pureMissing > 0 ? (
               <Popconfirm
@@ -703,7 +932,6 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                   type="link"
                   danger
                   disabled={loading || requeueing}
-                  style={{ paddingInline: 0 }}
                 >
                   重置补下
                 </Button>
@@ -720,26 +948,27 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
       title: '异常类型',
       dataIndex: 'issue_type',
       key: 'issue_type',
-      width: 100,
+      width: 92,
       render: (t: string) => {
         const meta = ISSUE_LABEL_MAP[t] ?? { label: t, color: 'default' };
-        return <Tag color={meta.color} style={{ marginInlineEnd: 0 }}>{meta.label}</Tag>;
+        return <Tag color={meta.color}>{meta.label}</Tag>;
       },
     },
     { title: '所属盘', dataIndex: 'disk_label', key: 'disk_label', width: 150, ellipsis: true },
-    { title: '任务名', dataIndex: 'task_group', key: 'task_group', width: 160, ellipsis: true },
-    { title: '相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 230, ellipsis: true },
+    { title: '任务名', dataIndex: 'task_group', key: 'task_group', width: 150, ellipsis: true },
+    { title: '相对路径', dataIndex: 'local_rel_path', key: 'local_rel_path', width: 220, ellipsis: true },
     {
       title: '应有大小',
       dataIndex: 'expected_bytes',
       key: 'expected_bytes',
-      width: 105,
+      width: 96,
+      align: 'right',
       render: (v: number) => <span className="tabular-nums"><BytesText bytes={v} /></span>,
     },
     { title: '说明', dataIndex: 'message', key: 'message', ellipsis: true },
   ];
 
-  const alertType = totals.verifiedDisks === 0
+  const bannerTone = totals.verifiedDisks === 0
     ? 'info'
     : !hasAnomaly
       ? allDisksVerified
@@ -749,65 +978,105 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
         ? 'error'
         : 'warning';
 
-  const alertMessage = totals.verifiedDisks === 0
-    ? '尚未开始核对：请选择目标磁盘后点击「核对选中盘」，或点击「逐盘顺序核对剩余」按盘逐个核验。'
+  const bannerTitle = totals.verifiedDisks === 0
+    ? '尚未开始核对：可单选磁盘核对或逐盘顺序核对剩余磁盘'
     : allDisksVerified && !hasAnomaly
-      ? `全部 ${sortedDisks.length} 块绑定盘逐盘核对通过，无缺失、无大小异常、无残留重复。`
-      : `已核对 ${totals.verifiedDisks} / ${sortedDisks.length} 块盘：缺失 ${totals.missingItems} 条 · 偏移 ${totals.misplacedItems} 条 · 大小差 ${totals.sizeMismatchItems} 条 · 残留重复 ${totals.residualDuplicateItems} 条 · 离线未验 ${totals.offlineUncheckedItems} 条`;
+      ? `全部 ${sortedDisks.length} 块盘核对通过（无缺失 · 无大小差 · 无残留）`
+      : `已核对 ${totals.verifiedDisks}/${sortedDisks.length} 块盘${hasAnomaly ? ' · 发现待处理异常' : ' · 当前已核盘均通过'}`;
+
+  const bannerIcon = bannerTone === 'success' ? (
+    <CheckCircleOutlined style={{ color: '#52c41a', fontSize: 15 }} />
+  ) : bannerTone === 'error' ? (
+    <ExclamationCircleOutlined style={{ color: '#ff4d4f', fontSize: 15 }} />
+  ) : bannerTone === 'warning' ? (
+    <ExclamationCircleOutlined style={{ color: '#faad14', fontSize: 15 }} />
+  ) : (
+    <InfoCircleOutlined style={{ color: '#1677ff', fontSize: 15 }} />
+  );
 
   return (
     <Modal
       open={open}
       onCancel={handleClose}
-      width={1080}
-      title={`数据核对：${runName}`}
+      className="verify-run-modal"
+      style={{ top: 20 }}
+      width={1180}
+      title={
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, paddingRight: 24, minWidth: 0 }}>
+          <SafetyCertificateOutlined style={{ color: '#1677ff', flexShrink: 0 }} />
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            数据核对：{runName}
+          </span>
+          <Tag color="default" style={{ marginInlineEnd: 0, fontWeight: 400, flexShrink: 0 }}>
+            {sortedDisks.length} 块盘 · {taskDoneDiskCount} 盘任务完成
+          </Tag>
+        </div>
+      }
       destroyOnClose
       footer={[
         <Button
           key="export"
+          size="small"
           icon={<FileExcelOutlined />}
           loading={exporting}
           onClick={() => void handleExportExcel()}
         >
           导出 Excel 统计表
         </Button>,
-        <Button key="close" type="primary" onClick={handleClose}>
+        <Button key="close" size="small" type="primary" onClick={handleClose}>
           关闭
         </Button>,
       ]}
     >
-      <Space direction="vertical" size={12} style={{ width: '100%' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', justifyContent: 'space-between' }}>
-          <Space wrap>
-            <span>指定磁盘：</span>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div className="verify-toolbar">
+          <Space size={8} wrap>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>目标盘</span>
             <Select
               size="small"
-              style={{ width: 310 }}
+              style={{ width: 320 }}
               value={scopeDiskUuid || undefined}
               placeholder="请选择要核对的单块磁盘"
               disabled={loading || sortedDisks.length === 0}
               options={sortedDisks.map((d) => {
-                const statusTag = activeDiskUuid === d.disk_uuid
-                  ? ' [核对中]'
-                  : verifiedMap[d.disk_uuid]
-                    ? ' [已核对]'
+                const summary = verifiedMap[d.disk_uuid] ?? null;
+                const taskInfo = resolveDiskTaskStatus({
+                  assigned: d.assigned_items,
+                  completed: d.completed_items,
+                  runtimeState: d.runtime_state || '',
+                  isLive: false,
+                  summary,
+                });
+                const taskHint = taskInfo.done
+                  ? '已完成'
+                  : taskInfo.remaining > 0
+                    ? `${taskInfo.label}·剩${taskInfo.remaining}`
+                    : '无任务';
+                const verifyHint = activeDiskUuid === d.disk_uuid
+                  ? ' · 核对中'
+                  : summary
+                    ? ' · 已核'
                     : '';
+                const { main, sub } = formatCompactDiskTitle(d.label || d.disk_uuid, d.mount_point || '');
                 return {
-                  label: `${d.label} (${d.mount_point || '未知挂载'})${statusTag}`,
+                  label: `${main}${sub ? ` (${sub})` : ''} [${taskHint}${verifyHint}]`,
                   value: d.disk_uuid,
                 };
               })}
               onChange={(val) => setScopeDiskUuid(val)}
             />
-            <Checkbox
-              checked={deepCheckSize}
-              disabled={loading}
-              onChange={(e) => setDeepCheckSize(e.target.checked)}
-            >
-              深度核对内部文件大小（较慢）
-            </Checkbox>
+            <Tooltip title="开启后递归统计每个目录内所有常规文件的真实字节数，耗时较长">
+              <Checkbox
+                checked={deepCheckSize}
+                disabled={loading}
+                style={{ fontSize: 12 }}
+                onChange={(e) => setDeepCheckSize(e.target.checked)}
+              >
+                深度核对文件大小
+              </Checkbox>
+            </Tooltip>
           </Space>
-          <Space wrap>
+          <Space size={6} wrap>
             <Button
               type="primary"
               size="small"
@@ -836,7 +1105,7 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                 disabled={remainingCount === 0 || loading}
                 onClick={() => void handleVerifyRemainingSequentially()}
               >
-                逐盘顺序核对剩余（{remainingCount}）
+                逐盘核对剩余 ({remainingCount})
               </Button>
             )}
             {totals.verifiedDisks > 0 ? (
@@ -846,7 +1115,7 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                 disabled={loading}
                 onClick={resetRecords}
               >
-                重置记录
+                重置
               </Button>
             ) : null}
           </Space>
@@ -856,81 +1125,70 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
           spinning={loading || requeueing}
           tip={requeueing ? '正在二次复核并重置缺失项、同步统计与随盘 CSV...' : activeDiskLabel ? `正在核验磁盘「${activeDiskLabel}」...` : '正在核验...'}
         >
-          <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <Alert
-              type={alertType}
-              showIcon
-              icon={allDisksVerified && !hasAnomaly ? <CheckCircleOutlined /> : <ExclamationCircleOutlined />}
-              message={alertMessage}
-              description={
-                latestReport ? (
-                  <span className="tabular-nums" style={{ fontSize: 12 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className={`verify-summary-banner verify-summary-banner--${bannerTone}`}>
+              <div className="verify-summary-top">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 600 }}>
+                  {bannerIcon}
+                  <span>{bannerTitle}</span>
+                </div>
+                <div className="verify-summary-kpis tabular-nums">
+                  <span className="verify-kpi-pill">
+                    已核 <strong style={{ color: allDisksVerified ? '#389e0d' : undefined }}>{totals.verifiedDisks}/{sortedDisks.length}</strong> 盘
+                  </span>
+                  <span className="verify-kpi-pill">
+                    实盘 <strong style={{ color: '#389e0d' }}>{totals.verifiedItems.toLocaleString()}</strong> 条 · <BytesText bytes={totals.verifiedBytes} />
+                  </span>
+                  <span className="verify-kpi-pill">
+                    缺 <strong style={{ color: totals.missingItems > 0 ? '#cf1322' : undefined }}>{totals.missingItems}</strong>
+                    {totals.misplacedItems > 0 ? <> · 偏移 <strong style={{ color: '#d46b08' }}>{totals.misplacedItems}</strong></> : null}
+                    {' '}· 大小差 <strong style={{ color: totals.sizeMismatchItems > 0 ? '#d46b08' : undefined }}>{totals.sizeMismatchItems}</strong>
+                  </span>
+                  {totals.residualDuplicateItems > 0 || totals.offlineUncheckedItems > 0 ? (
+                    <span className="verify-kpi-pill">
+                      残留 <strong style={{ color: totals.residualDuplicateItems > 0 ? '#c41d7f' : undefined }}>{totals.residualDuplicateItems}</strong>
+                      {' '}· 离线未验 <strong>{totals.offlineUncheckedItems}</strong>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <div className="verify-summary-meta tabular-nums">
+                {latestReport ? (
+                  <>
                     批次总况：共 {latestReport.run_total_items.toLocaleString()} 条（完成 {latestReport.run_completed_items.toLocaleString()} · 空跳过 {latestReport.run_skipped_empty_items.toLocaleString()} · 失败 {latestReport.run_failed_items.toLocaleString()} · 待处理 {latestReport.run_pending_items.toLocaleString()} · 待分配 {latestReport.unassigned_items.toLocaleString()}）
                     {latestReport.moved_total_items > 0 ? (
-                      <> · 已累计归类移动 {latestReport.moved_total_items.toLocaleString()} 条（<BytesText bytes={latestReport.moved_total_bytes} />）</>
+                      <> · 已归类移动 {latestReport.moved_total_items.toLocaleString()} 条（<BytesText bytes={latestReport.moved_total_bytes} />）</>
                     ) : null}
-                  </span>
+                  </>
                 ) : (
-                  <span style={{ fontSize: 12 }}>
-                    共绑定 {sortedDisks.length} 块磁盘；每次仅扫描当前指定盘，不并发抢占其他磁盘 I/O。
-                  </span>
-                )
-              }
-            />
-
-            <Row gutter={[12, 12]}>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="已核对盘数"
-                  value={`${totals.verifiedDisks} / ${sortedDisks.length}`}
-                  valueStyle={{
-                    color: allDisksVerified ? '#389e0d' : undefined,
-                    fontSize: 20,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="已核实条数 / 大小"
-                  formatter={() => (
-                    <span className="tabular-nums" style={{ fontSize: 18 }}>
-                      <strong style={{ color: '#389e0d' }}>{totals.verifiedItems.toLocaleString()}</strong> 条 · <BytesText bytes={totals.verifiedBytes} />
-                    </span>
-                  )}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="缺失 / 大小异常"
-                  value={`${totals.missingItems} / ${totals.sizeMismatchItems}`}
-                  valueStyle={{
-                    color: totals.missingItems > 0 || totals.sizeMismatchItems > 0 ? '#cf1322' : undefined,
-                    fontSize: 20,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                />
-              </Col>
-              <Col xs={12} md={6}>
-                <Statistic
-                  title="归类残留重复 / 离线未验"
-                  value={`${totals.residualDuplicateItems} / ${totals.offlineUncheckedItems}`}
-                  valueStyle={{
-                    color: totals.residualDuplicateItems > 0 ? '#c41d7f' : undefined,
-                    fontSize: 20,
-                    fontVariantNumeric: 'tabular-nums',
-                  }}
-                />
-              </Col>
-            </Row>
+                  <>
+                    共绑定 {sortedDisks.length} 块磁盘（{taskDoneDiskCount} 块盘任务已完成
+                    {sortedDisks.length - taskDoneDiskCount > 0 ? ` · ${sortedDisks.length - taskDoneDiskCount} 块未完成/无任务` : ''}
+                    ）；单次仅扫描指定盘，不并发抢占其他磁盘 I/O。
+                  </>
+                )}
+              </div>
+            </div>
 
             <Table
+              className="verify-compact-table"
               size="small"
               rowKey="disk_uuid"
               columns={diskColumns}
               dataSource={rows}
               pagination={false}
-              scroll={{ x: 1090 }}
+              rowClassName={(r) => {
+                if (r.checking || r.disk_uuid === scopeDiskUuid) return 'verify-row-active';
+                if (
+                  r.summary &&
+                  r.summary.online &&
+                  (r.summary.missing_items > 0 || r.summary.size_mismatch_items > 0 || r.summary.residual_duplicate_items > 0)
+                ) {
+                  return 'verify-row-anomaly';
+                }
+                return '';
+              }}
+              scroll={{ x: 1080, y: rows.length > 10 ? 330 : undefined }}
             />
 
             {allIssues.length > 0 ? (
@@ -941,11 +1199,11 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: 8,
-                    marginBottom: 6,
+                    marginBottom: 4,
                     flexWrap: 'wrap',
                   }}
                 >
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                  <span style={{ fontWeight: 600, fontSize: 12 }}>
                     异常明细样本（显示 {allIssues.length} 条{totals.hasMoreIssues ? '，部分盘尚有更多未展开' : ''}）
                   </span>
                   {totals.missingItems - totals.misplacedItems > 0 ? (
@@ -970,18 +1228,19 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
                   ) : null}
                 </div>
                 <Table
+                  className="verify-compact-table"
                   size="small"
                   rowKey={(r) => `${r.issue_type}_${r.disk_uuid}_${r.item_id}`}
                   columns={issueColumns}
                   dataSource={allIssues}
-                  pagination={{ pageSize: 8, size: 'small' }}
-                  scroll={{ x: 960 }}
+                  pagination={{ pageSize: 5, size: 'small', hideOnSinglePage: true }}
+                  scroll={{ x: 920, y: 175 }}
                 />
               </div>
             ) : null}
-          </Space>
+          </div>
         </Spin>
-      </Space>
+      </div>
     </Modal>
   );
 });
