@@ -674,6 +674,21 @@ func (w *DiskWorker) DecrementAssigned(n int64, expectedBytes int64) {
 	}
 }
 
+// RollbackCompletedCounters 回滚本盘已完成条数与已写字节计数（用于核对缺失项重置为 PENDING 补下时对齐内存遥测）。
+func (w *DiskWorker) RollbackCompletedCounters(n int64, writtenBytes int64) {
+	if n > 0 {
+		addClampedAtomic(&w.completedItems, -n)
+	}
+	if writtenBytes > 0 {
+		addClampedAtomic(&w.writtenBytes, -writtenBytes)
+	}
+}
+
+// MarkCSVExported 在外部已原子刷新本盘随盘清单后清除脏标，避免重复导出。
+func (w *DiskWorker) MarkCSVExported() {
+	w.csvDirty.Store(false)
+}
+
 // addClampedAtomic 对原子整型执行增量更新并将下限钳制在 0，防止并发回滚出现负值。
 func addClampedAtomic(counter *atomic.Int64, delta int64) int64 {
 	if delta == 0 {

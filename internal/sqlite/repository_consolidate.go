@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"minio-downloader/internal/model"
 )
@@ -632,4 +633,152 @@ func (s *Store) ReassignPendingGroupItemsOnConsolidate(ctx context.Context, in R
 		return 0, 0, err
 	}
 	return movedItems, movedBytes, nil
+}
+
+// MissingItemRequeueTarget 单条确认实盘缺失、待重置为 PENDING 补下的明细更新指令。
+type MissingItemRequeueTarget struct {
+	ItemID          int64  // download_run_items 主键 ID
+	OrigDiskUUID    string // 原本记账归属的磁盘 UUID（防并发篡改）
+	TargetDiskUUID  string // 重置后的目标磁盘 UUID（留原盘 / 改派同批其他盘 / 空串待分配）
+	PrevActualBytes int64  // 原记录的实际字节数
+	ExpectedBytes   int64  // 预估字节数
+}
+
+// RequeuedMissingItemRecord 已在 SQLite 事务内原子重置为 PENDING 的缺失项详情（供内存态与队列同步）。
+type RequeuedMissingItemRecord struct {
+	Item            model.DownloadRunItemView // 重置后的完整明细视图
+	OrigDiskUUID    string                    // 重置前的原磁盘 UUID
+	TargetDiskUUID  string                    // 重置后的目标磁盘 UUID
+	PrevActualBytes int64                     // 重置前的原实际字节数
+}
+
+// RequeueCompletedItemsToPending 在单事务内将确认缺失的 COMPLETED 条目原子重置为 PENDING，
+// 并以覆盖索引同步刷新 download_run_disks 与 download_runs 统计（若批次原为已完成/部分失败，自动回退为 PAUSED 并清空完结时间）。
+func (s *Store) RequeueCompletedItemsToPending(
+	ctx context.Context,
+	runID string,
+	targets []MissingItemRequeueTarget,
+) ([]RequeuedMissingItemRecord, error) {
+	if runID == "" || len(targets) == 0 {
+		return nil, nil
+	}
+
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE download_run_items
+		SET status = 'PENDING',
+			assigned_disk_uuid = ?,
+			file_count = 0,
+			actual_bytes = 0,
+			retry_count = 0,
+			reassign_count = reassign_count + ?,
+			error_msg = '',
+			updated_at = ?
+		WHERE id = ? AND run_id = ? AND status = 'COMPLETED' AND assigned_disk_uuid = ?
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = stmt.Close() }()
+
+	now := nowRFC3339()
+	confirmed := make([]MissingItemRequeueTarget, 0, len(targets))
+	targetByID := make(map[int64]MissingItemRequeueTarget, len(targets))
+	for _, tg := range targets {
+		if tg.ItemID <= 0 || tg.OrigDiskUUID == "" {
+			continue
+		}
+		reassignInc := 0
+		if tg.TargetDiskUUID != tg.OrigDiskUUID {
+			reassignInc = 1
+		}
+		res, execErr := stmt.ExecContext(ctx, tg.TargetDiskUUID, reassignInc, now, tg.ItemID, runID, tg.OrigDiskUUID)
+		if execErr != nil {
+			return nil, execErr
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			confirmed = append(confirmed, tg)
+			targetByID[tg.ItemID] = tg
+		}
+	}
+	if len(confirmed) == 0 {
+		return nil, nil
+	}
+
+	// 按每批 400 个主键批量回查完整 DownloadRunItemView（避免触碰 SQLite 参数上限）
+	viewsByID := make(map[int64]model.DownloadRunItemView, len(confirmed))
+	const chunkSize = 400
+	for start := 0; start < len(confirmed); start += chunkSize {
+		end := start + chunkSize
+		if end > len(confirmed) {
+			end = len(confirmed)
+		}
+		batch := confirmed[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, runID)
+		for i, tg := range batch {
+			placeholders[i] = "?"
+			args = append(args, tg.ItemID)
+		}
+		q := selectRunItemViewColumns + ` WHERE i.run_id = ? AND i.id IN (` + strings.Join(placeholders, ",") + `) ORDER BY i.id ASC`
+		rows, qErr := tx.QueryContext(ctx, q, args...)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for rows.Next() {
+			it, sErr := scanRunItemView(rows)
+			if sErr != nil {
+				_ = rows.Close()
+				return nil, sErr
+			}
+			viewsByID[it.ID] = it
+		}
+		if cErr := rows.Close(); cErr != nil {
+			return nil, cErr
+		}
+		if rErr := rows.Err(); rErr != nil {
+			return nil, rErr
+		}
+	}
+
+	// 同事务内同步重算各绑定盘与批次总计，已完结批次清空 finished_at 并回退为 PAUSED
+	agg, err := queryAndSyncRunDisksTx(ctx, tx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE download_runs
+		SET completed_items = ?,
+			skipped_empty_items = ?,
+			failed_items = ?,
+			downloaded_bytes = ?,
+			status = CASE WHEN status IN ('COMPLETED', 'PARTIAL_FAILED') THEN 'PAUSED' ELSE status END,
+			finished_at = CASE WHEN status IN ('COMPLETED', 'PARTIAL_FAILED') THEN '' ELSE finished_at END
+		WHERE run_id = ?
+	`, agg.completed, agg.skipped, agg.failed, agg.downloadedBytes, runID); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	out := make([]RequeuedMissingItemRecord, 0, len(confirmed))
+	for _, tg := range confirmed {
+		if view, ok := viewsByID[tg.ItemID]; ok {
+			out = append(out, RequeuedMissingItemRecord{
+				Item:            view,
+				OrigDiskUUID:    tg.OrigDiskUUID,
+				TargetDiskUUID:  tg.TargetDiskUUID,
+				PrevActualBytes: tg.PrevActualBytes,
+			})
+		}
+	}
+	return out, nil
 }

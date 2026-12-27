@@ -631,6 +631,7 @@ export const ConsolidatePage: React.FC = () => {
         runId={consolidateRunId}
         runName={detail?.run.run_name || consolidateRunId}
         disks={detail?.disks ?? []}
+        onRunMutated={() => void loadDetail()}
         onClose={() => setVerifyOpen(false)}
       />
     </div>

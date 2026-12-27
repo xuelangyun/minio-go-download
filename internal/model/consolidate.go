@@ -30,6 +30,28 @@ type VerifyRunDataRequest struct {
 	DeepCheckSize bool   `json:"deep_check_size,omitempty"` // true 时递归统计目录内真实文件总字节，false 仅校验文件夹存在性
 }
 
+// RequeueMissingItemsRequest 将核对确认实盘缺失的 COMPLETED 条目重置为 PENDING 补下的请求参数。
+type RequeueMissingItemsRequest struct {
+	DiskUUID  string  `json:"disk_uuid,omitempty"`  // 指定单盘 UUID（为空表示全批次全部在线绑定盘）
+	ItemIDs   []int64 `json:"item_ids,omitempty"`   // 可选限定仅复核并重置指定 item_id（为空则扫描范围内全部实盘缺失项）
+	AutoStart bool    `json:"auto_start,omitempty"` // 已完结批次重置后是否自动拉起补下（暂停批次严格保持暂停）
+}
+
+// RequeueMissingItemsResult 核对缺失项一键重置补下操作结果。
+type RequeueMissingItemsResult struct {
+	RequeuedCount          int64    `json:"requeued_count"`                    // 实际重置为 PENDING 待补下的条数
+	RequeuedBytes          int64    `json:"requeued_bytes"`                    // 本次重置涉及的原记账字节数
+	KeptOnOriginalDisk     int64    `json:"kept_on_original_disk"`             // 原盘空间充足、留在原盘补下的条数
+	ReassignedToOtherDisk  int64    `json:"reassigned_to_other_disk"`          // 原盘空间不足、已改派到本批次其他健康盘的条数
+	UnassignedCount        int64    `json:"unassigned_count"`                  // 全部在线绑定盘空间不足、转待分配挂起的条数
+	SkippedPresentCount    int64    `json:"skipped_present_count,omitempty"`   // 二次实时复核发现实盘已存在而跳过的条数
+	SkippedMisplacedCount  int64    `json:"skipped_misplaced_count,omitempty"` // 二次实时复核发现落在其他在线盘（跨盘偏移）而跳过的条数
+	SkippedOfflineDisks    []string `json:"skipped_offline_disks,omitempty"`   // 因磁盘离线未执行重置的磁盘名称列表
+	CSVSynchedDisks        []string `json:"csv_synched_disks,omitempty"`       // 已同步刷新（或移空删除）随盘 CSV 的磁盘名称列表
+	RunStatus              string   `json:"run_status"`                        // 操作后的批次状态
+	AutoStarted            bool     `json:"auto_started,omitempty"`            // 是否已自动拉起或注入运行中批次开始补下
+}
+
 // VerifyIssueSample 核对发现的单条异常样本明细。
 type VerifyIssueSample struct {
 	IssueType        string `json:"issue_type"`                    // 异常类型：MISSING/MISPLACED/SIZE_MISMATCH/DUPLICATE_RESIDUAL

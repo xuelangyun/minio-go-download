@@ -237,6 +237,21 @@ func (s *Server) handleVerifyDownloadRun(c *gin.Context) {
 	writeOK(c, report)
 }
 
+// handleRequeueMissingItems 二次实时复核确认实盘缺失的 COMPLETED 条目并一键重置为 PENDING 补下（同步统计与随盘 CSV）。
+func (s *Server) handleRequeueMissingItems(c *gin.Context) {
+	var req model.RequeueMissingItemsRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(c, http.StatusBadRequest, "重置缺失项参数错误: "+err.Error())
+		return
+	}
+	res, err := s.dlMgr.RequeueVerifiedMissingItems(c.Request.Context(), c.Param("runId"), req)
+	if err != nil {
+		writeErr(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(c, res)
+}
+
 // handleExportDownloadRunExcel 导出包含各盘任务明细、盘小计与全批次合计的原生 .xlsx 报表。
 func (s *Server) handleExportDownloadRunExcel(c *gin.Context) {
 	data, filename, err := s.dlMgr.ExportRunReportExcel(c.Request.Context(), c.Param("runId"))

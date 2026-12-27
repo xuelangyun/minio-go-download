@@ -888,6 +888,7 @@ export const DownloadsPage: React.FC = () => {
         runName={detail?.run.run_name || activeRunId}
         disks={detail?.disks ?? []}
         initialDiskUuid={verifyState.diskUuid}
+        onRunMutated={handleDiskTopologyChanged}
         onClose={handleCloseVerify}
       />
     </div>

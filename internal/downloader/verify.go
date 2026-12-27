@@ -588,3 +588,523 @@ func measureDirTotalBytes(ctx context.Context, dir string) (int64, error) {
 	})
 	return total, err
 }
+
+// RequeueVerifiedMissingItems 二次实时核验批次/单盘上确认纯缺失（排除实盘已存在与跨盘偏移）的 COMPLETED 条目，
+// 原子重置为 PENDING 补下，按剩余空间优先留原盘、原盘满则亲和改派至同批其他在线健康盘（均满则转待分配），
+// 并同步刷新 download_run_disks/download_runs 统计与变动盘的随盘 manifest_<run_id>.csv。
+func (m *Manager) RequeueVerifiedMissingItems(
+	ctx context.Context,
+	runID string,
+	req model.RequeueMissingItemsRequest,
+) (model.RequeueMissingItemsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return model.RequeueMissingItemsResult{}, err
+	}
+	if m.shuttingDown.Load() {
+		return model.RequeueMissingItemsResult{}, fmt.Errorf("服务正在安全退出，已禁止重置缺失项")
+	}
+	if m.IsRunLockedByConsolidation(runID) {
+		return model.RequeueMissingItemsResult{}, fmt.Errorf("该批次正在执行或暂停盘间任务归类，请先完成或取消归类后再重置缺失项")
+	}
+
+	detail, err := m.store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		return model.RequeueMissingItemsResult{}, err
+	}
+	if detail.Run.Status == model.RunStatusCancelled {
+		return model.RequeueMissingItemsResult{}, fmt.Errorf("已取消的下载批次不支持重置缺失项补下")
+	}
+
+	scopeDisk := strings.TrimSpace(req.DiskUUID)
+	orderedDisks := make([]model.DownloadRunDisk, len(detail.Disks))
+	copy(orderedDisks, detail.Disks)
+	sort.SliceStable(orderedDisks, func(i, j int) bool {
+		return orderedDisks[i].PriorityOrder < orderedDisks[j].PriorityOrder
+	})
+
+	prioByUUID := make(map[string]int, len(orderedDisks))
+	var scopedRunDisks []model.DownloadRunDisk
+	var otherRunDisks []model.DownloadRunDisk
+	for _, d := range orderedDisks {
+		prioByUUID[d.DiskUUID] = d.PriorityOrder
+		if scopeDisk != "" {
+			if d.DiskUUID == scopeDisk {
+				scopedRunDisks = append(scopedRunDisks, d)
+			} else {
+				otherRunDisks = append(otherRunDisks, d)
+			}
+		}
+	}
+	if scopeDisk != "" && len(scopedRunDisks) == 0 {
+		return model.RequeueMissingItemsResult{}, fmt.Errorf("批次未绑定该磁盘: %s", scopeDisk)
+	}
+
+	targetRunDisks := orderedDisks
+	if scopeDisk != "" {
+		targetRunDisks = scopedRunDisks
+	}
+	locations := m.resolveRunDiskLocations(ctx, detail.Run.RunID, targetRunDisks)
+	onlineLocByUUID := make(map[string]verifiedDiskLocation, len(locations))
+	var skippedOfflineDisks []string
+	for _, loc := range locations {
+		if !loc.online || loc.dataRoot == "" {
+			if scopeDisk != "" {
+				return model.RequeueMissingItemsResult{}, fmt.Errorf("磁盘「%s」当前离线或身份不匹配，无法安全复核并重置缺失项: %s", loc.label, loc.offlineReason)
+			}
+			skippedOfflineDisks = append(skippedOfflineDisks, loc.label)
+			continue
+		}
+		if st, sErr := os.Stat(disk.ToOSSafePath(loc.dataRoot)); sErr != nil || !st.IsDir() {
+			if scopeDisk != "" {
+				return model.RequeueMissingItemsResult{}, fmt.Errorf("磁盘「%s」数据根目录不可访问，已中止重置以防误判整盘缺失: %v", loc.label, sErr)
+			}
+			skippedOfflineDisks = append(skippedOfflineDisks, loc.label)
+			continue
+		}
+		onlineLocByUUID[loc.diskUUID] = loc
+	}
+	if len(onlineLocByUUID) == 0 {
+		return model.RequeueMissingItemsResult{
+			SkippedOfflineDisks: skippedOfflineDisks,
+			RunStatus:           detail.Run.Status,
+		}, nil
+	}
+
+	var itemIDFilter map[int64]struct{}
+	if len(req.ItemIDs) > 0 {
+		itemIDFilter = make(map[int64]struct{}, len(req.ItemIDs))
+		for _, id := range req.ItemIDs {
+			if id > 0 {
+				itemIDFilter[id] = struct{}{}
+			}
+		}
+	}
+
+	completedByDisk := make(map[string][]sqlite.RunVerifyItemRow)
+	if err := m.store.StreamRunVerifyItems(ctx, runID, scopeDisk, func(row sqlite.RunVerifyItemRow) error {
+		if row.Status != model.ItemStatusCompleted || row.AssignedDiskUUID == "" {
+			return nil
+		}
+		if _, ok := onlineLocByUUID[row.AssignedDiskUUID]; !ok {
+			return nil
+		}
+		if itemIDFilter != nil {
+			if _, ok := itemIDFilter[row.ItemID]; !ok {
+				return nil
+			}
+		}
+		completedByDisk[row.AssignedDiskUUID] = append(completedByDisk[row.AssignedDiskUUID], row)
+		return nil
+	}); err != nil {
+		return model.RequeueMissingItemsResult{}, err
+	}
+
+	// 懒加载本批次全部在线绑定盘（供跨盘偏移检测与满盘改派目标选择共用）
+	allOnlineLoaded := scopeDisk == ""
+	allOnlineLocs := make([]verifiedDiskLocation, 0, len(orderedDisks))
+	if allOnlineLoaded {
+		for _, loc := range locations {
+			if _, ok := onlineLocByUUID[loc.diskUUID]; ok {
+				allOnlineLocs = append(allOnlineLocs, loc)
+			}
+		}
+	}
+	getAllOnlineDisks := func() []verifiedDiskLocation {
+		if !allOnlineLoaded {
+			allOnlineLoaded = true
+			for _, loc := range locations {
+				if _, ok := onlineLocByUUID[loc.diskUUID]; ok {
+					allOnlineLocs = append(allOnlineLocs, loc)
+				}
+			}
+			if len(otherRunDisks) > 0 {
+				resolvedOthers := m.resolveRunDiskLocations(ctx, detail.Run.RunID, otherRunDisks)
+				for _, loc := range resolvedOthers {
+					if loc.online && loc.dataRoot != "" {
+						allOnlineLocs = append(allOnlineLocs, loc)
+					}
+				}
+			}
+			sort.SliceStable(allOnlineLocs, func(i, j int) bool {
+				return prioByUUID[allOnlineLocs[i].diskUUID] < prioByUUID[allOnlineLocs[j].diskUUID]
+			})
+		}
+		return allOnlineLocs
+	}
+
+	// 二次实时复核：严格排除实盘已存在或已偏移至其他在线盘（MISPLACED）的条目
+	var (
+		confirmedMissing []sqlite.RunVerifyItemRow
+		skippedPresent   int64
+		skippedMisplaced int64
+	)
+	for _, dLoc := range locations {
+		if _, ok := onlineLocByUUID[dLoc.diskUUID]; !ok {
+			continue
+		}
+		items := completedByDisk[dLoc.diskUUID]
+		if len(items) == 0 {
+			continue
+		}
+		consecutiveMissing := 0
+		for idx, it := range items {
+			if err := ctx.Err(); err != nil {
+				return model.RequeueMissingItemsResult{}, err
+			}
+			if idx > 0 && idx%verifyRootCheckInterval == 0 {
+				if rootSt, rootErr := os.Stat(disk.ToOSSafePath(dLoc.dataRoot)); rootErr != nil || !rootSt.IsDir() {
+					return model.RequeueMissingItemsResult{}, fmt.Errorf("复核期间检测到磁盘「%s」数据根目录不可访问（可能已掉线或拔出）: %v", dLoc.label, rootErr)
+				}
+			}
+			targetDir, pErr := resolveSafeEpisodeDir(dLoc.dataRoot, it.LocalRelPath)
+			if pErr != nil {
+				continue
+			}
+			if st, sErr := os.Stat(disk.ToOSSafePath(targetDir)); sErr == nil && st.IsDir() {
+				consecutiveMissing = 0
+				skippedPresent++
+				continue
+			}
+			consecutiveMissing++
+			if consecutiveMissing >= verifyConsecutiveMissingLimit {
+				if rootSt, rootErr := os.Stat(disk.ToOSSafePath(dLoc.dataRoot)); rootErr != nil || !rootSt.IsDir() {
+					return model.RequeueMissingItemsResult{}, fmt.Errorf("复核期间检测到磁盘「%s」数据根目录不可访问（可能已掉线或拔出）: %v", dLoc.label, rootErr)
+				}
+				consecutiveMissing = 0
+			}
+
+			// 若该目录实际存在于其他在线绑定盘，视为跨盘偏移而非真缺失，跳过以避免重复下载
+			foundElsewhere := false
+			for _, other := range getAllOnlineDisks() {
+				if other.diskUUID == dLoc.diskUUID {
+					continue
+				}
+				candDir, cErr := resolveSafeEpisodeDir(other.dataRoot, it.LocalRelPath)
+				if cErr != nil {
+					continue
+				}
+				if ost, oErr := os.Stat(disk.ToOSSafePath(candDir)); oErr == nil && ost.IsDir() {
+					foundElsewhere = true
+					break
+				}
+			}
+			if foundElsewhere {
+				skippedMisplaced++
+				continue
+			}
+			confirmedMissing = append(confirmedMissing, it)
+		}
+	}
+
+	if len(confirmedMissing) == 0 {
+		return model.RequeueMissingItemsResult{
+			SkippedPresentCount:   skippedPresent,
+			SkippedMisplacedCount: skippedMisplaced,
+			SkippedOfflineDisks:   skippedOfflineDisks,
+			RunStatus:             detail.Run.Status,
+		}, nil
+	}
+
+	// 若批次处于活跃运行中，持拓扑互斥锁串行化改派/移出盘/失败重试，杜绝并发覆盖
+	m.mu.RLock()
+	ar, running := m.activeRuns[runID]
+	m.mu.RUnlock()
+	if running && ar != nil {
+		ar.topoMu.Lock()
+		defer ar.topoMu.Unlock()
+		m.mu.RLock()
+		running = m.activeRuns[runID] == ar
+		m.mu.RUnlock()
+	}
+
+	// 评估所有在线绑定盘实时可写空间与任务组亲和（原盘够装优先留原盘，原盘满则亲和改派至同批其他在线健康盘）
+	allOnline := getAllOnlineDisks()
+	activePending, _ := m.store.GetRunActivePendingStatsByDisk(ctx, runID)
+	otherReservations := m.collectOtherActivePendingReservations(ctx, runID)
+	otherPendingByDisk := make(map[string]int64, len(otherReservations))
+	for _, r := range otherReservations {
+		otherPendingByDisk[r.diskUUID] = r.pendingBytes
+	}
+	diskGroupsRaw, _ := m.store.GetRunTaskGroupsByDisk(ctx, runID)
+	diskGroupAff := make(map[string]map[string]bool, len(diskGroupsRaw))
+	for du, list := range diskGroupsRaw {
+		set := make(map[string]bool, len(list))
+		for _, tg := range list {
+			set[tg] = true
+		}
+		diskGroupAff[du] = set
+	}
+
+	diskWritable := make(map[string]bool, len(allOnline))
+	diskAvail := make(map[string]int64, len(allOnline))
+	for _, loc := range allOnline {
+		du := loc.diskUUID
+		sp, sErr := disk.GetDiskSpace(loc.mountPoint)
+		if sErr != nil {
+			continue
+		}
+		var reserve int64
+		if reg, exists, _ := m.store.GetRegisteredDisk(ctx, du); exists {
+			reserve = reg.ReserveBytes
+		}
+		reservedPending := activePending[du].ExpectedBytes
+		writable := true
+		if running && ar != nil {
+			ar.mu.Lock()
+			w := ar.workers[du]
+			ar.mu.Unlock()
+			if w == nil {
+				writable = false
+			} else {
+				st, _, _, _ := w.StateSnapshot()
+				if st != model.DiskStateOnline && st != model.DiskStatePaused {
+					writable = false
+				}
+				if memP := w.InMemoryPendingBytes(); memP > reservedPending {
+					reservedPending = memP
+				}
+				if r := w.ReserveBytes(); r > reserve {
+					reserve = r
+				}
+			}
+		}
+		diskWritable[du] = writable
+		diskAvail[du] = maxInt64Zero(sp.FreeBytes - reserve - reservedPending - otherPendingByDisk[du])
+	}
+
+	targets := make([]sqlite.MissingItemRequeueTarget, 0, len(confirmedMissing))
+	for _, it := range confirmedMissing {
+		need := it.ExpectedBytes
+		if it.ActualBytes > need {
+			need = it.ActualBytes
+		}
+		origDU := it.AssignedDiskUUID
+		targetDU := ""
+		if diskWritable[origDU] && diskAvail[origDU] >= need {
+			targetDU = origDU
+		} else {
+			// 原盘空间不足或已 FULL：优先选已有同组亲和且余量最大的在线绑定盘，其次按优先级选首个装得下的盘
+			var bestAffFree int64 = -1
+			for _, loc := range allOnline {
+				du := loc.diskUUID
+				if du == origDU || !diskWritable[du] || diskAvail[du] < need {
+					continue
+				}
+				if it.TaskGroup != "" && diskGroupAff[du][it.TaskGroup] {
+					if diskAvail[du] > bestAffFree {
+						bestAffFree = diskAvail[du]
+						targetDU = du
+					}
+				}
+			}
+			if targetDU == "" {
+				for _, loc := range allOnline {
+					du := loc.diskUUID
+					if du == origDU || !diskWritable[du] || diskAvail[du] < need {
+						continue
+					}
+					targetDU = du
+					break
+				}
+			}
+		}
+		if targetDU != "" {
+			diskAvail[targetDU] = maxInt64Zero(diskAvail[targetDU] - need)
+			if it.TaskGroup != "" {
+				if diskGroupAff[targetDU] == nil {
+					diskGroupAff[targetDU] = make(map[string]bool)
+				}
+				diskGroupAff[targetDU][it.TaskGroup] = true
+			}
+		}
+		targets = append(targets, sqlite.MissingItemRequeueTarget{
+			ItemID:          it.ItemID,
+			OrigDiskUUID:    origDU,
+			TargetDiskUUID:  targetDU,
+			PrevActualBytes: it.ActualBytes,
+			ExpectedBytes:   it.ExpectedBytes,
+		})
+	}
+
+	requeued, err := m.store.RequeueCompletedItemsToPending(ctx, runID, targets)
+	if err != nil {
+		return model.RequeueMissingItemsResult{}, err
+	}
+	if len(requeued) == 0 {
+		return model.RequeueMissingItemsResult{
+			SkippedPresentCount:   skippedPresent,
+			SkippedMisplacedCount: skippedMisplaced,
+			SkippedOfflineDisks:   skippedOfflineDisks,
+			RunStatus:             detail.Run.Status,
+		}, nil
+	}
+
+	var (
+		requeuedBytes         int64
+		keptOnOriginal        int64
+		reassignedToOtherDisk int64
+		unassignedCount       int64
+	)
+	affectedOrigDisks := make(map[string]struct{})
+	for _, rec := range requeued {
+		effB := rec.PrevActualBytes
+		if effB <= 0 {
+			effB = rec.Item.ExpectedBytes
+		}
+		requeuedBytes += effB
+		affectedOrigDisks[rec.OrigDiskUUID] = struct{}{}
+		switch {
+		case rec.TargetDiskUUID == rec.OrigDiskUUID:
+			keptOnOriginal++
+		case rec.TargetDiskUUID != "":
+			reassignedToOtherDisk++
+		default:
+			unassignedCount++
+		}
+	}
+
+	// 原子同步变动源盘的随盘 manifest_<run_id>.csv（移除已重置的缺失记录；若该盘已无完成项则删旧 CSV）
+	var csvSynchedDisks []string
+	for _, dLoc := range locations {
+		if _, touched := affectedOrigDisks[dLoc.diskUUID]; !touched {
+			continue
+		}
+		if dLoc.dataRoot == "" {
+			continue
+		}
+		writer := NewDiskCSVWriter(dLoc.dataRoot, runID)
+		exported, csvErr := writer.ExportAtomicFromStore(context.Background(), m.store, runID, dLoc.diskUUID)
+		if csvErr == nil {
+			if exported == 0 {
+				_ = os.Remove(disk.ToOSSafePath(writer.FilePath()))
+			}
+			csvSynchedDisks = append(csvSynchedDisks, dLoc.label)
+		}
+	}
+
+	res := model.RequeueMissingItemsResult{
+		RequeuedCount:         int64(len(requeued)),
+		RequeuedBytes:         requeuedBytes,
+		KeptOnOriginalDisk:    keptOnOriginal,
+		ReassignedToOtherDisk: reassignedToOtherDisk,
+		UnassignedCount:       unassignedCount,
+		SkippedPresentCount:   skippedPresent,
+		SkippedMisplacedCount: skippedMisplaced,
+		SkippedOfflineDisks:   skippedOfflineDisks,
+		CSVSynchedDisks:       csvSynchedDisks,
+	}
+
+	if running && ar != nil {
+		// 精准校准批次级内存原子计数，杜绝统计漂移
+		if agg, aErr := m.store.GetRunAggregatedCounts(ctx, runID); aErr == nil {
+			ar.completedItems.Store(agg.Completed)
+			ar.skippedEmptyItems.Store(agg.Skipped)
+			ar.failedItems.Store(agg.Failed)
+			ar.downloadedBytes.Store(agg.DownloadedBytes)
+		} else {
+			addClampedAtomic(&ar.completedItems, -res.RequeuedCount)
+			addClampedAtomic(&ar.downloadedBytes, -requeuedBytes)
+		}
+
+		var needReassign []model.DownloadRunItemView
+		enqueuedDirect := 0
+
+		ar.mu.Lock()
+		for du := range affectedOrigDisks {
+			if w := ar.workers[du]; w != nil {
+				w.MarkCSVExported()
+			}
+		}
+		for _, rec := range requeued {
+			origW := ar.workers[rec.OrigDiskUUID]
+			if origW != nil {
+				origW.RollbackCompletedCounters(1, rec.PrevActualBytes)
+			}
+			if rec.TargetDiskUUID == rec.OrigDiskUUID {
+				if origW != nil {
+					st, _, _, _ := origW.StateSnapshot()
+					if st == model.DiskStateOnline || st == model.DiskStatePaused {
+						origW.RequeueLocal(rec.Item)
+						enqueuedDirect++
+						continue
+					}
+					origW.DecrementAssigned(1, rec.Item.ExpectedBytes)
+				}
+				it := rec.Item
+				it.AssignedDiskUUID = ""
+				needReassign = append(needReassign, it)
+				continue
+			}
+
+			if origW != nil {
+				origW.DecrementAssigned(1, rec.Item.ExpectedBytes)
+			}
+			if rec.TargetDiskUUID != "" {
+				if dstW := ar.workers[rec.TargetDiskUUID]; dstW != nil {
+					dstSt, _, _, _ := dstW.StateSnapshot()
+					if dstSt == model.DiskStateOnline || dstSt == model.DiskStatePaused {
+						dstW.Enqueue(rec.Item)
+						enqueuedDirect++
+						continue
+					}
+				}
+			}
+			it := rec.Item
+			it.AssignedDiskUUID = ""
+			needReassign = append(needReassign, it)
+		}
+		if enqueuedDirect > 0 && ar.status == model.RunStatusPausedWaitDisk && ar.unassignedTotalLocked() == 0 && len(needReassign) == 0 {
+			ar.status = model.RunStatusRunning
+			ar.lastError = ""
+		}
+		nextStatus := ar.status
+		nextErr := ar.lastError
+		ar.mu.Unlock()
+
+		if len(needReassign) > 0 {
+			reassignRes := ar.reassignItemsFromDiskLocked(ctx, "", needReassign, "核对缺失项重置改派")
+			res.RunStatus = reassignRes.RunStatus
+		} else {
+			ar.bumpTopologyVersion()
+			_ = m.store.SyncDownloadRunStats(ctx, runID, nextStatus, nextErr, false)
+			res.RunStatus = nextStatus
+		}
+		res.AutoStarted = true
+		return res, nil
+	}
+
+	// 非活跃批次：暂停批次严格保持暂停不误拉起；已完结批次按 AutoStart 决定自动拉起补下或停留 PAUSED
+	if detail.Run.Status == model.RunStatusPaused || detail.Run.Status == model.RunStatusPausedWaitDisk {
+		nextStatus := detail.Run.Status
+		if unassignedCount > 0 {
+			nextStatus = model.RunStatusPausedWaitDisk
+		}
+		_ = m.store.SyncDownloadRunStats(ctx, runID, nextStatus, detail.Run.LastError, false)
+		res.RunStatus = nextStatus
+		res.AutoStarted = false
+		return res, nil
+	}
+
+	if req.AutoStart {
+		if startErr := m.startRunByID(ctx, runID, startRunOptions{}); startErr != nil {
+			res.RunStatus = model.RunStatusPaused
+			return res, startErr
+		}
+		finalStatus := model.RunStatusRunning
+		if latest, dErr := m.store.GetDownloadRunDetail(ctx, runID); dErr == nil {
+			finalStatus = latest.Run.Status
+		}
+		res.RunStatus = finalStatus
+		res.AutoStarted = true
+		return res, nil
+	}
+
+	nextStatus := model.RunStatusPaused
+	if unassignedCount > 0 {
+		nextStatus = model.RunStatusPausedWaitDisk
+	}
+	_ = m.store.SyncDownloadRunStats(ctx, runID, nextStatus, "", false)
+	res.RunStatus = nextStatus
+	res.AutoStarted = false
+	return res, nil
+}

@@ -6,6 +6,42 @@ export interface VerifyRunDataRequest {
   deep_check_size?: boolean;
 }
 
+/** 核对缺失项一键重置补下请求参数 */
+export interface RequeueMissingItemsRequest {
+  /** 指定单盘 UUID（为空表示全批次全部在线绑定盘） */
+  disk_uuid?: string;
+  /** 可选限定仅复核并重置指定 item_id（为空则扫描范围内全部实盘缺失项） */
+  item_ids?: number[];
+  /** 已完结批次重置后是否自动拉起补下（暂停批次严格保持暂停） */
+  auto_start?: boolean;
+}
+
+/** 核对缺失项一键重置补下结果 */
+export interface RequeueMissingItemsResult {
+  /** 实际重置为 PENDING 待补下的条数 */
+  requeued_count: number;
+  /** 本次重置涉及的原记账字节数 */
+  requeued_bytes: number;
+  /** 原盘空间充足、留在原盘补下的条数 */
+  kept_on_original_disk: number;
+  /** 原盘空间不足、已改派到本批次其他健康盘的条数 */
+  reassigned_to_other_disk: number;
+  /** 全部在线绑定盘空间不足、转待分配挂起的条数 */
+  unassigned_count: number;
+  /** 二次实时复核发现实盘已存在而跳过的条数 */
+  skipped_present_count?: number;
+  /** 二次实时复核发现落在其他在线盘（跨盘偏移）而跳过的条数 */
+  skipped_misplaced_count?: number;
+  /** 因磁盘离线未执行重置的磁盘名称列表 */
+  skipped_offline_disks?: string[];
+  /** 已同步刷新（或移空删除）随盘 CSV 的磁盘名称列表 */
+  csv_synched_disks?: string[];
+  /** 操作后的批次状态 */
+  run_status: string;
+  /** 是否已自动拉起或注入运行中批次开始补下 */
+  auto_started?: boolean;
+}
+
 /** 核对异常样本项 */
 export interface VerifyIssueSample {
   /** 异常类型：MISSING / MISPLACED / SIZE_MISMATCH / DUPLICATE_RESIDUAL */

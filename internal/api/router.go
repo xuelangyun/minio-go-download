@@ -202,6 +202,7 @@ func (s *Server) NewRouter() (*gin.Engine, error) {
 		v1.POST("/downloads/runs/:runId/disks/:diskUuid/remove", s.handleRemoveDisk)
 		v1.POST("/downloads/runs/:runId/retry-failed", s.handleRetryFailed)
 		v1.POST("/downloads/runs/:runId/verify", s.handleVerifyDownloadRun)
+		v1.POST("/downloads/runs/:runId/verify/requeue-missing", s.handleRequeueMissingItems)
 		v1.GET("/downloads/runs/:runId/export-excel", s.handleExportDownloadRunExcel)
 
 		// 5.1 盘间任务归类移动

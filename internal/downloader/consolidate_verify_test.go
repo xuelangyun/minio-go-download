@@ -769,3 +769,183 @@ func TestConsolidation3GiBBudgetAndQuotaReservation(t *testing.T) {
 		t.Fatalf("7 MiB Episode 超出 6 MiB 预算上限，应自动降级流式模式")
 	}
 }
+
+func TestRequeueVerifiedMissingItemsRoutingStatsAndCSVSync(t *testing.T) {
+	ctx, store, diskMgr, dlMgr := setupDiskOpsTestEnv(t)
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "disk_req_a")
+	dirB := filepath.Join(tmp, "disk_req_b")
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dA, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirA, Label: "核对盘A", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dB, err := diskMgr.RegisterDisk(ctx, model.RegisterDiskRequest{
+		MountPoint: dirB, Label: "核对盘B", DataSubdir: "minio_data", ReserveBytes: 0, MaxConcurrency: 2, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 盘A：ep_ok 实盘存在；ep_miss_1/ep_miss_2/ep_miss_3 实盘缺失；ep_misplaced 实际目录在盘B（跨盘偏移不应重置）
+	szOK := writeEpisodePayload(t, dA.DataRoot, "tg_requeue/ep_ok", "a.bin", 16*1024, 1)
+	szMis := writeEpisodePayload(t, dB.DataRoot, "tg_requeue/ep_misplaced", "b.bin", 12*1024, 2)
+	const szMiss int64 = 32 * 1024
+
+	now := time.Now().Format(time.RFC3339)
+	man, err := store.CreateManifestWithItems(ctx, model.ManifestSummary{
+		ManifestID: "man_req_miss", Name: "缺失重置测试清单", SourceSQL: "SELECT 1", CreatedAt: now, UpdatedAt: now,
+	}, []model.ManifestItem{
+		{EpisodeID: "ep_ok", Bucket: "b", MinioPrefix: "p/ok/", TaskGroup: "tg_requeue", FolderName: "ep_ok", LocalRelPath: "tg_requeue/ep_ok", ExpectedSize: szOK},
+		{EpisodeID: "ep_misplaced", Bucket: "b", MinioPrefix: "p/mis/", TaskGroup: "tg_requeue", FolderName: "ep_misplaced", LocalRelPath: "tg_requeue/ep_misplaced", ExpectedSize: szMis},
+		{EpisodeID: "ep_miss_1", Bucket: "b", MinioPrefix: "p/m1/", TaskGroup: "tg_requeue", FolderName: "ep_miss_1", LocalRelPath: "tg_requeue/ep_miss_1", ExpectedSize: szMiss},
+		{EpisodeID: "ep_miss_2", Bucket: "b", MinioPrefix: "p/m2/", TaskGroup: "tg_requeue", FolderName: "ep_miss_2", LocalRelPath: "tg_requeue/ep_miss_2", ExpectedSize: szMiss},
+		{EpisodeID: "ep_miss_3", Bucket: "b", MinioPrefix: "p/m3/", TaskGroup: "tg_requeue", FolderName: "ep_miss_3", LocalRelPath: "tg_requeue/ep_miss_3", ExpectedSize: szMiss},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := store.ListManifestItems(ctx, man.ManifestID, "", "", 1, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byEp := make(map[string]int64, len(listed.Items))
+	for _, it := range listed.Items {
+		byEp[it.EpisodeID] = it.ID
+	}
+
+	runID := "run_req_miss"
+	totalExp := szOK + szMis + 3*szMiss
+	if err := store.CreateDownloadRun(ctx, model.DownloadRunSummary{
+		RunID: runID, ManifestID: man.ManifestID, ManifestName: man.Name, RunName: "缺失重置测试批次",
+		Status: model.RunStatusCompleted, TotalItems: 5, CompletedItems: 5,
+		ExpectedBytes: totalExp, DownloadedBytes: totalExp, CreatedAt: now, StartedAt: now, FinishedAt: now,
+	}, []model.DownloadRunDisk{
+		{RunID: runID, DiskUUID: dA.DiskUUID, Label: dA.Label, MountPoint: dA.MountPoint, DataRoot: dA.DataRoot, PriorityOrder: 0, RuntimeState: model.DiskStateOnline, AssignedItems: 5, CompletedItems: 5, AssignedBytes: totalExp, WrittenBytes: totalExp},
+		{RunID: runID, DiskUUID: dB.DiskUUID, Label: dB.Label, MountPoint: dB.MountPoint, DataRoot: dB.DataRoot, PriorityOrder: 1, RuntimeState: model.DiskStateOnline, AssignedItems: 0, CompletedItems: 0, AssignedBytes: 0, WrittenBytes: 0},
+	}, []model.DownloadRunItemView{
+		{RunID: runID, ManifestItemID: byEp["ep_ok"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_requeue/ep_ok", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: szOK, ActualBytes: szOK, TaskGroup: "tg_requeue"},
+		{RunID: runID, ManifestItemID: byEp["ep_misplaced"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_requeue/ep_misplaced", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: szMis, ActualBytes: szMis, TaskGroup: "tg_requeue"},
+		{RunID: runID, ManifestItemID: byEp["ep_miss_1"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_requeue/ep_miss_1", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: szMiss, ActualBytes: szMiss, TaskGroup: "tg_requeue"},
+		{RunID: runID, ManifestItemID: byEp["ep_miss_2"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_requeue/ep_miss_2", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: szMiss, ActualBytes: szMiss, TaskGroup: "tg_requeue"},
+		{RunID: runID, ManifestItemID: byEp["ep_miss_3"], AssignedDiskUUID: dA.DiskUUID, LocalRelPath: "tg_requeue/ep_miss_3", Status: model.ItemStatusCompleted, FileCount: 1, ExpectedBytes: szMiss, ActualBytes: szMiss, TaskGroup: "tg_requeue"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 先导出初始随盘 CSV（包含全部 5 条）
+	csvWriterA := NewDiskCSVWriter(dA.DataRoot, runID)
+	if _, err := csvWriterA.ExportAtomicFromStore(ctx, store, runID, dA.DiskUUID); err != nil {
+		t.Fatal(err)
+	}
+	allRunItems, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idByEp := make(map[string]int64, len(allRunItems.Items))
+	for _, it := range allRunItems.Items {
+		idByEp[it.EpisodeID] = it.ID
+	}
+
+	// 场景 1：原盘空间充足，指定重置 ep_ok + ep_misplaced + ep_miss_1
+	// 期望仅 ep_miss_1 被重置且留在盘A，跳过 ep_ok 与 ep_misplaced，随盘 CSV 移除 ep_miss_1，批次从 COMPLETED 回退为 PAUSED
+	res1, err := dlMgr.RequeueVerifiedMissingItems(ctx, runID, model.RequeueMissingItemsRequest{
+		DiskUUID:  dA.DiskUUID,
+		ItemIDs:   []int64{idByEp["ep_ok"], idByEp["ep_misplaced"], idByEp["ep_miss_1"]},
+		AutoStart: false,
+	})
+	if err != nil {
+		t.Fatalf("场景 1 重置缺失项失败: %v", err)
+	}
+	if res1.RequeuedCount != 1 || res1.KeptOnOriginalDisk != 1 || res1.SkippedPresentCount != 1 || res1.SkippedMisplacedCount != 1 {
+		t.Fatalf("场景 1 返回计数不符预期: %+v", res1)
+	}
+	if res1.RunStatus != model.RunStatusPaused || len(res1.CSVSynchedDisks) != 1 {
+		t.Fatalf("场景 1 批次状态或 CSV 同步结果异常: %+v", res1)
+	}
+	csvRaw, err := os.ReadFile(csvWriterA.FilePath())
+	if err != nil {
+		t.Fatalf("读取同步后的随盘 CSV 失败: %v", err)
+	}
+	if strings.Contains(string(csvRaw), "ep_miss_1") || !strings.Contains(string(csvRaw), "ep_ok") {
+		t.Fatalf("随盘 CSV 应已移除 ep_miss_1 并保留 ep_ok，实际内容=%s", string(csvRaw))
+	}
+	detail1, err := store.GetDownloadRunDetail(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail1.Run.CompletedItems != 4 || detail1.Run.Status != model.RunStatusPaused || detail1.Run.FinishedAt != "" {
+		t.Fatalf("批次汇总统计未同步更新: %+v", detail1.Run)
+	}
+
+	// 场景 2：盘A 已满（ReserveBytes=FreeBytes）、盘B 有空间，重置 ep_miss_2 应自动改派到盘B
+	spA, err := disk.GetDiskSpace(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.UpdateDisk(ctx, dA.DiskUUID, model.UpdateDiskRequest{
+		Label: dA.Label, DataSubdir: "minio_data", ReserveBytes: spA.FreeBytes, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := dlMgr.RequeueVerifiedMissingItems(ctx, runID, model.RequeueMissingItemsRequest{
+		DiskUUID:  dA.DiskUUID,
+		ItemIDs:   []int64{idByEp["ep_miss_2"]},
+		AutoStart: false,
+	})
+	if err != nil {
+		t.Fatalf("场景 2 满盘改派失败: %v", err)
+	}
+	if res2.RequeuedCount != 1 || res2.ReassignedToOtherDisk != 1 || res2.KeptOnOriginalDisk != 0 {
+		t.Fatalf("场景 2 期望改派到盘B，实际=%+v", res2)
+	}
+
+	// 场景 3：盘A 与盘B 均已满，重置 ep_miss_3 应转待分配（assigned_disk_uuid=''）并置为 PAUSED_WAIT_DISK
+	spB, err := disk.GetDiskSpace(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := diskMgr.UpdateDisk(ctx, dB.DiskUUID, model.UpdateDiskRequest{
+		Label: dB.Label, DataSubdir: "minio_data", ReserveBytes: spB.FreeBytes, MaxConcurrency: 2, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := dlMgr.RequeueVerifiedMissingItems(ctx, runID, model.RequeueMissingItemsRequest{
+		DiskUUID:  dA.DiskUUID,
+		ItemIDs:   []int64{idByEp["ep_miss_3"]},
+		AutoStart: false,
+	})
+	if err != nil {
+		t.Fatalf("场景 3 全满转待分配失败: %v", err)
+	}
+	if res3.RequeuedCount != 1 || res3.UnassignedCount != 1 || res3.RunStatus != model.RunStatusPausedWaitDisk {
+		t.Fatalf("场景 3 期望转待分配并置 PAUSED_WAIT_DISK，实际=%+v", res3)
+	}
+
+	afterItems, err := store.ListDownloadRunItems(ctx, model.DownloadItemFilter{RunID: runID, Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byEpAfter := make(map[string]model.DownloadRunItemView, len(afterItems.Items))
+	for _, it := range afterItems.Items {
+		byEpAfter[it.EpisodeID] = it
+	}
+	if byEpAfter["ep_miss_1"].Status != model.ItemStatusPending || byEpAfter["ep_miss_1"].AssignedDiskUUID != dA.DiskUUID {
+		t.Fatalf("ep_miss_1 应为 PENDING 且留在盘A: %+v", byEpAfter["ep_miss_1"])
+	}
+	if byEpAfter["ep_miss_2"].Status != model.ItemStatusPending || byEpAfter["ep_miss_2"].AssignedDiskUUID != dB.DiskUUID || byEpAfter["ep_miss_2"].ReassignCount != 1 {
+		t.Fatalf("ep_miss_2 应为 PENDING 且改派至盘B(reassign=1): %+v", byEpAfter["ep_miss_2"])
+	}
+	if byEpAfter["ep_miss_3"].Status != model.ItemStatusPending || byEpAfter["ep_miss_3"].AssignedDiskUUID != "" {
+		t.Fatalf("ep_miss_3 应为 PENDING 且转待分配: %+v", byEpAfter["ep_miss_3"])
+	}
+	if byEpAfter["ep_misplaced"].Status != model.ItemStatusCompleted {
+		t.Fatalf("跨盘偏移项 ep_misplaced 不应被误重置: %+v", byEpAfter["ep_misplaced"])
+	}
+}

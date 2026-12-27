@@ -4,6 +4,7 @@ import {
   Button,
   Checkbox,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Spin,
@@ -17,6 +18,7 @@ import {
 } from 'antd';
 import {
   CheckCircleOutlined,
+  CloudDownloadOutlined,
   ExclamationCircleOutlined,
   FileExcelOutlined,
   ReloadOutlined,
@@ -24,10 +26,15 @@ import {
   StopOutlined,
 } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
-import { downloadRunExcelReport, verifyDownloadRunData } from '../../api/downloadApi';
+import {
+  downloadRunExcelReport,
+  requeueMissingRunItems,
+  verifyDownloadRunData,
+} from '../../api/downloadApi';
 import { isRequestCancelledError } from '../../api/http';
 import type {
   DiskVerificationSummary,
+  RequeueMissingItemsResult,
   RunVerificationReport,
   VerifyIssueSample,
 } from '../../types/consolidate';
@@ -46,6 +53,8 @@ export interface VerifyRunModalProps {
   disks: DownloadRunDisk[];
   /** 初始指定的单盘 UUID（为空表示全批次） */
   initialDiskUuid?: string;
+  /** 缺失项重置补下后通知父页面刷新批次与明细 */
+  onRunMutated?: () => void;
   /** 关闭回调 */
   onClose: () => void;
 }
@@ -129,11 +138,13 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
   runName,
   disks,
   initialDiskUuid = '',
+  onRunMutated,
   onClose,
 }) => {
   const [scopeDiskUuid, setScopeDiskUuid] = React.useState('');
   const [deepCheckSize, setDeepCheckSize] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
+  const [requeueing, setRequeueing] = React.useState(false);
   const [runningSeq, setRunningSeq] = React.useState(false);
   const [activeDiskUuid, setActiveDiskUuid] = React.useState('');
   const [exporting, setExporting] = React.useState(false);
@@ -337,6 +348,97 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
       setExporting(false);
     }
   };
+
+  /** 格式化缺失项一键重置补下的中文反馈摘要 */
+  const formatRequeueFeedback = (res: RequeueMissingItemsResult): string => {
+    const parts: string[] = [`已重置 ${res.requeued_count} 条实盘缺失项待补下`];
+    const routeParts: string[] = [];
+    if (res.kept_on_original_disk > 0) routeParts.push(`留原盘 ${res.kept_on_original_disk} 条`);
+    if (res.reassigned_to_other_disk > 0) routeParts.push(`改派其他健康盘 ${res.reassigned_to_other_disk} 条`);
+    if (res.unassigned_count > 0) routeParts.push(`空间不足转待分配 ${res.unassigned_count} 条`);
+    if (routeParts.length > 0) parts.push(`（${routeParts.join('，')}）`);
+    if (res.csv_synched_disks && res.csv_synched_disks.length > 0) {
+      parts.push(`，已同步随盘 CSV：${res.csv_synched_disks.join('、')}`);
+    }
+    if (res.auto_started) {
+      parts.push('，已加入补下队列');
+    } else if (res.run_status === 'PAUSED' || res.run_status === 'PAUSED_WAIT_DISK') {
+      parts.push('，批次保持暂停，恢复批次即可补下');
+    }
+    if ((res.skipped_misplaced_count ?? 0) > 0) {
+      parts.push(`；跳过跨盘偏移 ${res.skipped_misplaced_count} 条`);
+    }
+    return parts.join('');
+  };
+
+  /** 二次实时复核并重置指定盘（或全部已核出纯缺失盘）的纯缺失项待补下，同步统计与随盘 CSV 后自动重核刷新 */
+  const handleRequeueMissing = React.useCallback(
+    async (targetDiskUuid?: string) => {
+      if (!runId || loading || requeueing) return;
+      const diskUuids = targetDiskUuid
+        ? [targetDiskUuid]
+        : sortedDisks
+            .filter((d) => {
+              const s = verifiedMap[d.disk_uuid];
+              return Boolean(s && s.online && s.missing_items > s.misplaced_items);
+            })
+            .map((d) => d.disk_uuid);
+      if (diskUuids.length === 0) return;
+
+      setRequeueing(true);
+      try {
+        const merged: RequeueMissingItemsResult = {
+          requeued_count: 0,
+          requeued_bytes: 0,
+          kept_on_original_disk: 0,
+          reassigned_to_other_disk: 0,
+          unassigned_count: 0,
+          skipped_present_count: 0,
+          skipped_misplaced_count: 0,
+          csv_synched_disks: [],
+          run_status: '',
+          auto_started: false,
+        };
+        const syncedCsvSet = new Set<string>();
+        for (const du of diskUuids) {
+          const res = await requeueMissingRunItems(runId, {
+            disk_uuid: du,
+            auto_start: true,
+          });
+          merged.requeued_count += res.requeued_count;
+          merged.requeued_bytes += res.requeued_bytes;
+          merged.kept_on_original_disk += res.kept_on_original_disk;
+          merged.reassigned_to_other_disk += res.reassigned_to_other_disk;
+          merged.unassigned_count += res.unassigned_count;
+          merged.skipped_present_count = (merged.skipped_present_count ?? 0) + (res.skipped_present_count ?? 0);
+          merged.skipped_misplaced_count = (merged.skipped_misplaced_count ?? 0) + (res.skipped_misplaced_count ?? 0);
+          merged.run_status = res.run_status || merged.run_status;
+          merged.auto_started = Boolean(merged.auto_started || res.auto_started);
+          for (const lbl of res.csv_synched_disks ?? []) {
+            syncedCsvSet.add(lbl);
+          }
+        }
+        merged.csv_synched_disks = Array.from(syncedCsvSet);
+
+        if (merged.requeued_count > 0) {
+          message.success(formatRequeueFeedback(merged), 6);
+          onRunMutated?.();
+          for (const du of diskUuids) {
+            await verifySingleDisk(du, Boolean(deepByDisk[du]));
+          }
+        } else {
+          message.info(
+            `二次复核未发现需要重置的纯缺失项（实盘已存在 ${merged.skipped_present_count ?? 0} 条，跨盘偏移 ${merged.skipped_misplaced_count ?? 0} 条）`,
+          );
+        }
+      } catch (err) {
+        message.error(err instanceof Error ? err.message : '重置缺失项失败');
+      } finally {
+        setRequeueing(false);
+      }
+    },
+    [deepByDisk, loading, onRunMutated, requeueing, runId, sortedDisks, verifiedMap, verifySingleDisk],
+  );
 
   const rows: VerifyDiskRow[] = React.useMemo(
     () =>
@@ -572,18 +674,44 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
     {
       title: '操作',
       key: 'act',
-      width: 86,
-      render: (_, r) => (
-        <Button
-          size="small"
-          type="link"
-          disabled={loading}
-          style={{ paddingInline: 0 }}
-          onClick={() => void handleVerifyOne(r.disk_uuid, !r.verified)}
-        >
-          {r.verified ? '重核此盘' : '核对此盘'}
-        </Button>
-      ),
+      width: 158,
+      render: (_, r) => {
+        const pureMissing = r.summary && r.summary.online
+          ? Math.max(0, r.summary.missing_items - r.summary.misplaced_items)
+          : 0;
+        return (
+          <Space size={8} wrap={false}>
+            <Button
+              size="small"
+              type="link"
+              disabled={loading || requeueing}
+              style={{ paddingInline: 0 }}
+              onClick={() => void handleVerifyOne(r.disk_uuid, !r.verified)}
+            >
+              {r.verified ? '重核此盘' : '核对此盘'}
+            </Button>
+            {pureMissing > 0 ? (
+              <Popconfirm
+                title={`重置「${r.label}」的 ${pureMissing} 条纯缺失项补下？`}
+                description="后端将实时二次复核确认缺失（自动跳过跨盘偏移项），原盘满盘时自动改派至其他健康盘或待分配，并同步更新统计与随盘 CSV；暂停批次保持暂停，已完结批次自动拉起补下。"
+                okText="确认重置补下"
+                cancelText="取消"
+                onConfirm={() => void handleRequeueMissing(r.disk_uuid)}
+              >
+                <Button
+                  size="small"
+                  type="link"
+                  danger
+                  disabled={loading || requeueing}
+                  style={{ paddingInline: 0 }}
+                >
+                  重置补下
+                </Button>
+              </Popconfirm>
+            ) : null}
+          </Space>
+        );
+      },
     },
   ];
 
@@ -724,7 +852,10 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
           </Space>
         </div>
 
-        <Spin spinning={loading} tip={activeDiskLabel ? `正在核验磁盘「${activeDiskLabel}」...` : '正在核验...'}>
+        <Spin
+          spinning={loading || requeueing}
+          tip={requeueing ? '正在二次复核并重置缺失项、同步统计与随盘 CSV...' : activeDiskLabel ? `正在核验磁盘「${activeDiskLabel}」...` : '正在核验...'}
+        >
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
             <Alert
               type={alertType}
@@ -799,13 +930,44 @@ export const VerifyRunModal: React.FC<VerifyRunModalProps> = React.memo(({
               columns={diskColumns}
               dataSource={rows}
               pagination={false}
-              scroll={{ x: 1020 }}
+              scroll={{ x: 1090 }}
             />
 
             {allIssues.length > 0 ? (
               <div>
-                <div style={{ fontWeight: 600, marginBottom: 6, fontSize: 13 }}>
-                  异常明细样本（显示 {allIssues.length} 条{totals.hasMoreIssues ? '，部分盘尚有更多未展开' : ''}）
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    marginBottom: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                    异常明细样本（显示 {allIssues.length} 条{totals.hasMoreIssues ? '，部分盘尚有更多未展开' : ''}）
+                  </span>
+                  {totals.missingItems - totals.misplacedItems > 0 ? (
+                    <Popconfirm
+                      title={`一键重置全部 ${totals.missingItems - totals.misplacedItems} 条纯缺失项补下？`}
+                      description="将逐盘实时二次复核确认缺失（自动跳过跨盘偏移项），原盘已满时自动改派到同批其他有空间盘，并同步刷新统计与随盘 CSV。"
+                      okText="确认重置补下"
+                      cancelText="取消"
+                      onConfirm={() => void handleRequeueMissing()}
+                    >
+                      <Button
+                        size="small"
+                        type="primary"
+                        danger
+                        icon={<CloudDownloadOutlined />}
+                        loading={requeueing}
+                        disabled={loading}
+                      >
+                        一键重置缺失项补下（{totals.missingItems - totals.misplacedItems} 条）
+                      </Button>
+                    </Popconfirm>
+                  ) : null}
                 </div>
                 <Table
                   size="small"

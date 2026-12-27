@@ -1,6 +1,11 @@
 import { requestJson } from './http';
 import type { ApiResponse, EmptyResult, PageResult } from '../types/common';
-import type { RunVerificationReport, VerifyRunDataRequest } from '../types/consolidate';
+import type {
+  RequeueMissingItemsRequest,
+  RequeueMissingItemsResult,
+  RunVerificationReport,
+  VerifyRunDataRequest,
+} from '../types/consolidate';
 import type { DownloadPlanPreview, PlanDownloadRequest } from '../types/disk';
 import type {
   CreateDownloadRunRequest,
@@ -162,6 +167,19 @@ export function verifyDownloadRunData(
     req,
     300000,
     signal,
+  );
+}
+
+/** 二次实时复核并一键将实盘纯缺失的 COMPLETED 条目重置为 PENDING 补下（同步统计与随盘 CSV） */
+export function requeueMissingRunItems(
+  runId: string,
+  req: RequeueMissingItemsRequest,
+): Promise<RequeueMissingItemsResult> {
+  return requestJson<RequeueMissingItemsResult, RequeueMissingItemsRequest>(
+    `/downloads/runs/${encodeURIComponent(runId)}/verify/requeue-missing`,
+    'POST',
+    req,
+    300000,
   );
 }
 
